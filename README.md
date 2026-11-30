@@ -1,0 +1,113 @@
+# Steve
+
+Steve (Neobotix MPO-700 base + UR5e + Robotiq 2F-85) in Isaac Lab. A scripted expert with privileged information
+(cuRobo whole-body MPC) moves base and arm together in simulation; its demonstrations will train a whole-body policy
+that runs on the real robot.
+
+Started from the `steve_il` project (branch `whole-body-wip` plus the uncommitted base response model), keeping only
+what the whole-body pipeline needs. `steve_il/` next to this README is the old project, ignored by git and kept
+for reference.
+
+**Status.** The expert picks a cube from a table while driving up to it, in Isaac Sim, against a randomised model
+of the swerve base. Not yet: the policy interface (relative arm joint targets), recording demonstrations, training.
+
+## Setup
+Isaac Sim 5.1, Isaac Lab 2.3, [cuRobo](https://github.com/NVlabs/curobo) v2 at commit `78fd485` (main, 2026-09-10;
+the tag `v0.8.0` lacks `MotionPlannerCfg.create(interpolation_dt=...)`), an NVIDIA GPU.
+
+On this machine: `~/isaac/envs/steve_curobo` is a venv on top of `~/isaac/envs/env_a2world` (Isaac Sim / Isaac Lab /
+torch) with only cuRobo installed in it. Do not install into `env_a2world`; it belongs to another project. Run
+Isaac Sim pinned to cores 16-31 (`~/isaac/env.sh`).
+```bash
+export OMNI_KIT_ACCEPT_EULA=YES
+PY="taskset -c 16-31 $HOME/isaac/envs/steve_curobo/bin/python"
+
+# how steve_curobo was made (once)
+~/isaac/envs/env_a2world/bin/python -m venv --system-site-packages ~/isaac/envs/steve_curobo
+git clone https://github.com/NVlabs/curobo ~/isaac/src/curobo_steve && git -C ~/isaac/src/curobo_steve checkout 78fd485
+$PY -m pip install ~/isaac/src/curobo_steve   # kernels are compiled at run time (warp), no nvcc needed
+$PY -m pip install websockets==12.0           # cuRobo's viser pulls a newer one, which breaks Isaac Sim
+
+$PY scripts/convert_urdf.py --headless        # once: builds assets/steve/usd/holonomic/ (not committed)
+```
+cuRobo cannot run inside the Isaac Sim process (Kit loads its own warp, cuRobo needs a newer one), so the scripts
+start it as a separate process (`planning/server.py`) and talk to it over a Unix socket (`planning/client.py`). Its
+output goes to `logs/planner_server.log`. The first start compiles kernels (~1 min).
+
+## Run
+```bash
+python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
+$PY -m unittest discover -s tests -v           # everything (82 tests), no Isaac Sim or GPU needed
+
+$PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
+
+$PY scripts/whole_body_demo.py --headless --episodes 3                        # MP4s in logs/videos/
+$PY scripts/whole_body_demo.py --headless --episodes 30 --no-video            # pass / fail only
+$PY scripts/whole_body_demo.py --headless --episodes 30 --no-video --base ideal
+$PY scripts/whole_body_demo.py --headless --episodes 1 --seed 7 --max-time 60 # replay one episode
+$PY scripts/whole_body_demo.py --episodes 1 --seed 7                          # watch it in the viewer
+
+# only when the robot description or the base limits change
+python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
+python3 tools/make_whole_body_planning_urdf.py       # steve_holonomic.urdf -> steve_whole_body_planning.urdf
+PYTHONPATH=<dir with websockets>=13> $PY tools/build_curobo_robot.py   # -> curobo/steve_whole_body.yml (GPU)
+```
+
+## Layout
+```
+assets/steve/      urdf/  steve_minimal (the robot), steve_holonomic (+ virtual x/y/yaw base, simulated),
+                          steve_whole_body_planning (cuRobo's 9-joint model)
+                   curobo/steve_whole_body.yml (collision spheres, limits), meshes/, README.md (URDF provenance)
+source/steve_il/
+  robots/          steve_names (joint / link names, poses), steve_cfg (Isaac Lab articulation), gripper,
+                   base_limits, base_response (swerve base response model, pure torch)
+  mdp/             actions (base twist -> virtual joints via the response model; per-finger gripper), observations
+  envs/            steve_env_cfg (robot alone, action layout), whole_body_pick_env_cfg (table + cube),
+                   whole_body_scene (sizes and scenario sampler, plain numpy)
+  planning/        whole_body_mpc (cuRobo MPC), whole_body_control (task logic, numpy), whole_body_pick (expert),
+                   grasps, geometry, world, server / client (the cuRobo process)
+scripts/           convert_urdf, base_response_check, whole_body_demo
+tools/             derive the URDFs and the cuRobo model
+tests/             test_urdf, test_planning, test_base_response
+```
+
+## How it fits together
+- **Simulated base.** The base moves on three velocity-driven virtual joints (x, y prismatic; yaw) under a
+  world-welded anchor, like Isaac Lab's Ridgeback-Franka. The policy never sees them: it commands a body twist
+  (vx, vy, wz).
+- **Base response model** (`robots/base_response.py`). Sits between the twist command and the virtual joints:
+  delay -> acceleration ramps -> each module steers towards its direction at a limited rate (or drives backwards) ->
+  wheels push along where the modules point now -> wheel deadband / speed limit -> rigid-body fit = **wheel
+  odometry** -> x gain error + noise = **true motion**. Every parameter is a range drawn per env at each reset;
+  `BaseResponseCfg.nominal()` is one fixed plausible base, `.ideal()` the plain command + ramp. **No value is measured
+  yet**: the command sequence of `scripts/base_response_check.py` is the test to repeat on the real base (mocap).
+  Not modelled: the 5 cm castor offset, steering acceleration, base dynamics or contact (the virtual drive pushes
+  with up to 10 kN; a blocked base keeps "driving" in its odometry).
+- **Action** (`envs/steve_env_cfg.py`, dim 10): base twist 3 (normalised) | 6 absolute arm joint targets | finger
+  angle. **Observations**: arm joints, gripper, TCP pose, true base pose / twist (privileged), wheel odometry.
+- **Expert** (`planning/`). cuRobo's `ModelPredictiveControl` on 9 joints (virtual base + arm), world frame, one
+  solve every 3 control steps (10 Hz, 2 s horizon), ~19 ms per solve; between solves the arm follows the plan's
+  joint positions and the base gets the plan's velocity as a body twist. Task logic as functions of the measured
+  state: grasp latched at the start, funnel goal that comes down as the gripper gets over the cube, cost weights
+  that shift from "where to stand" to "hold the base, place the gripper", then close and lift 20 cm. Details and
+  the cuRobo pitfalls are in the module docstrings.
+- **Demo** (`scripts/whole_body_demo.py`). Every episode samples a cube and a base start pose from its seed and
+  reseeds the base model with the same seed, so `--seed N --episodes 1` replays episode N. The gripper closes fast to
+  just before contact, then slowly, while the expert holds still.
+
+## Results (seeds 0-29, `--headless --episodes 30 --no-video`)
+| base | success | time to close (median / max) | TCP sideways at close (median / max) |
+|---|---|---|---|
+| `--base ideal` | 30/30 | 9.4 / 11.4 s | 2.0 / 5.2 mm |
+| `--base random` | 29/30 | 12.8 / 29.6 s | 2.0 / 5.6 mm |
+
+The failure (seed 7) ran out of the 30 s limit; replayed alone with `--max-time 60` it succeeds (closes at 21.8 s):
+the expert is not deterministic between runs. Slow episodes have a large wheel deadband and a long delay (deadband
+< 5 mm/s: median 11.2 s, >= 5 mm/s: 14.6 s): near the cube the MPC asks for base corrections the base ignores. The
+expert does not know about the deadband or the delay yet.
+
+## Next
+1. Expert aware of the base: hold the base near the grasp and let the arm correct, no commands inside the deadband.
+2. Policy action: relative arm joint targets; a model of the arm interface (latency, interpolation) on the real UR5e.
+3. Split policy observations (wrist camera, lidar, odometry) from the expert's privileged ones; record demos.
+4. Measure the real base (step responses with mocap) and narrow the randomisation ranges.
