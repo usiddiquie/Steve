@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (100 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (106 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -46,7 +46,8 @@ $PY scripts/whole_body_demo.py --headless --episodes 30 --no-video            # 
 $PY scripts/whole_body_demo.py --headless --episodes 30 --no-video --base ideal
 $PY scripts/whole_body_demo.py --headless --episodes 1 --seed 7 --max-time 60 # replay one episode
 $PY scripts/whole_body_demo.py --episodes 1 --seed 7                          # watch it in the viewer
-$PY scripts/pick_place_demo.py --headless --episodes 3   # pick-place room, overview + wrist RGB-D videos (pick only so far)
+$PY scripts/pick_place_demo.py --headless --episodes 3               # pick and place: overview + wrist RGB-D videos
+$PY scripts/pick_place_demo.py --headless --episodes 30 --no-video   # pass / fail, phase times, base speeds
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -68,6 +69,7 @@ source/steve_il/
                    whole_body_scene (sizes and scenario sampler, plain numpy), pick_place_scene (room, two tables,
                    fixed place pose, sampler; plain numpy)
   planning/        whole_body_mpc (cuRobo MPC), whole_body_control (task logic, numpy), whole_body_pick (expert),
+                   whole_body_pick_place (expert: pick, carry, place),
                    grasps, geometry, world, server / client (the cuRobo process)
 scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo
 tools/             derive the URDFs and the cuRobo model
@@ -97,6 +99,13 @@ tests/             test_urdf, test_planning, test_base_response
 - **Demo** (`scripts/whole_body_demo.py`). Every episode samples a cube and a base start pose from its seed and
   reseeds the base model with the same seed, so `--seed N --episodes 1` replays episode N. The gripper closes fast to
   just before contact, then slowly, while the expert holds still.
+- **Pick and place** (`envs/pick_place_*`, `planning/whole_body_pick_place.py`, `scripts/pick_place_demo.py`). A 5 x 5 m
+  room, the pick table at +y, the place table at -y (so no heading the expert needs is on the planner's +-pi yaw
+  limit), the cube to a fixed pose on the place table. After the pick: measure where the cube sits in the hand, latch
+  the TCP pose that puts it on the target; carry: a carrot pose runs ahead of the base towards a waypoint in front of
+  the place table, the base is pulled to it (joint-target term on the base joints) and the TCP goal is a fixed pose
+  relative to it, so the arm keeps one pose while the base drives; place through a funnel, open, retreat 10 cm.
+  Ideal base. Wrist RGB-D camera (`robots/wrist_camera.py`) in the videos.
 
 ## Results (seeds 0-29, `--headless --episodes 30 --no-video`)
 | base | success | time to close (median / max) | TCP sideways at close (median / max) |
@@ -108,6 +117,13 @@ The failure (seed 7) ran out of the 30 s limit; replayed alone with `--max-time 
 the expert is not deterministic between runs. Slow episodes have a large wheel deadband and a long delay (deadband
 < 5 mm/s: median 11.2 s, >= 5 mm/s: 14.6 s): near the cube the MPC asks for base corrections the base ignores. The
 expert does not know about the deadband or the delay yet.
+
+Pick and place (`scripts/pick_place_demo.py --headless --episodes 30 --no-video`, ideal base, seeds 0-29): **30/30**.
+Episode 31.8 s median (37.9 max): approach to close 10.4 s, carry 4.9 s, place to opening 7.8 s (medians). Cube on
+the target within 4.5 mm median (14 max), 0.6 deg; it moves at most 18 mm in the hand while carried. The carry drives
+the base at up to 0.8 m/s and 0.95 rad/s (the simulator's limits: 0.8 m/s per axis, 1.0 rad/s; the planner's own
+limits, 0.6 m/s and 0.75 rad/s, are soft and the carry's base pull goes past them). 1.4 s of wall clock per simulated
+second (one env, no cameras).
 
 ## Next
 1. Expert aware of the base: hold the base near the grasp and let the arm correct, no commands inside the deadband.

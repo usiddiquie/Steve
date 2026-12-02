@@ -59,6 +59,9 @@ CUBE_YAW = (0.0, np.pi / 2)
 # where the cube goes: the middle of the place table, edges along the table's
 PLACE_XY_YAW = (0.0, float(PLACE_TABLE.pose[1]), 0.0)
 MARKER = ObjectSpec("place_marker", "box", (0.09, 0.09, 0.002), (0.15, 0.65, 0.25))  # drawn only
+# where the expert drives the cube to before it puts it down: in front of the place table, facing it, 1.0 m from the
+# place pose (the base then moves up to it with the arm reaching out, like the pick's approach)
+PLACE_WAYPOINT = (PLACE_XY_YAW[0], PLACE_NEAR_EDGE_Y + 0.60, PLACE_HEADING)
 
 # where the base (base_link origin) starts, and how it faces
 START_X = (-1.0, 1.0)

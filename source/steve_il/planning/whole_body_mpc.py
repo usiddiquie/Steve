@@ -17,7 +17,8 @@ a *comfort* part pulls the six arm joints towards a ready-like pose whose TCP is
 base at the goal's height, tool pointing down; the trade-off between it and the pose term is what puts the base in
 front of the cube, facing it. (``ARM_READY`` itself holds the TCP 0.8 m high; pulling towards it would fight the
 pose term at grasp height, so the comfort pose follows the goal height.) A *base hold* part pulls the base joints
-towards the measured base pose, i.e. makes moving the base expensive. The caller sets these weights and the pose
+towards the measured base pose, i.e. makes moving the base expensive, or towards a base target
+(``set_base_target``: the base drives there). The caller sets these weights and the pose
 weights every step (``whole_body_control.WeightSchedule``).
 
 Timing: cuRobo shifts its warm start by one B-spline knot per call, so one knot is one solve period:
@@ -251,6 +252,13 @@ class WholeBodyMpc:
             self.mpc.update_current_state(state)
             self.mpc.reset_robot(state)
         self._goal_q = np.asarray(q, dtype=np.float32).copy()
+        self._base_target = None
+
+    def set_base_target(self, base_xy_yaw=None) -> None:
+        """Base part of the joint-target term: towards ``base_xy_yaw`` (x, y, yaw in [-pi, pi]), or, with None, towards
+        the measured base pose (``base_hold``: stay where you are). Weighted by ``set_target_weights``'s
+        ``base_hold``. The yaw target is a joint target: the base turns the plain difference, never across +-pi."""
+        self._base_target = None if base_xy_yaw is None else np.asarray(base_xy_yaw, dtype=np.float32).copy()
 
     def reset_warm_start(self, q) -> None:
         """Throw the optimiser's warm start away (the next ``step`` is a cold start from ``q``, at rest); for when it is
@@ -277,7 +285,8 @@ class WholeBodyMpc:
         """One solve from the measured configuration ``q`` [9] with the reference velocity / acceleration ``v``, ``a``
         (from the previous plan, at the current time). Returns the plan from now on."""
         T = self.knot_dt
-        self._goal_q[:3] = q[:3]  # base part of the joint target: stay where the base is (weighted by base_hold)
+        # base part of the joint target: stay where the base is, or go to the base target (weighted by base_hold)
+        self._goal_q[:3] = q[:3] if self._base_target is None else self._base_target
         self.mpc.update_goal_state(self._js(self._goal_q))
         q_in, v_in, a_in = back_extrapolate(np.asarray(q, float), np.asarray(v, float), np.asarray(a, float), T)
         torch.cuda.synchronize()

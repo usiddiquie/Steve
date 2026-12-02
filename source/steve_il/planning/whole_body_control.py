@@ -8,6 +8,8 @@ step, so the same observation maps to the same kind of action:
   gripper gets over the cube, so the approach is from above without a separate "descend" phase
 * ``WeightSchedule``: cost weights as smooth functions of the distance to the grasp
 * ``PickTask``: the few discrete events (close the gripper, then lift) and the contact-collision switch
+* ``held_offset`` / ``place_tcp_poses`` / ``Carry`` / ``PlaceTask``: where the TCP has to go to put the held object
+  down at a target pose, how it is carried there, and the events of placing it (carry, place, open, retreat)
 * ``StallDetector``: notices when the optimiser has stopped making progress far from the goal
 * ``body_twist``: the base part of the planned velocity as a body-frame twist (vx, vy, wz)
 
@@ -195,6 +197,115 @@ class PickTask:
     @property
     def gripper_closed(self) -> bool:
         return self.phase in (CLOSING, LIFT, DONE)
+
+
+CARRY, PLACE, OPENING, RETREAT = "carry", "place", "opening", "retreat"
+PICK_PHASES = (APPROACH, CLOSING, LIFT)
+PLACE_PHASES = (CARRY, PLACE, OPENING, RETREAT)
+
+
+def held_offset(tcp_pose: np.ndarray, obj_pose: np.ndarray) -> tuple[np.ndarray, float]:
+    """Where a held object sits in the hand: its position in the TCP frame [3] and its heading minus the heading of
+    the finger-closing line [rad]. Measured once the object is lifted (a top-down grasp: only the headings matter)."""
+    p = geo.quat_rotate(geo.quat_conj(tcp_pose[3:]), obj_pose[:3] - tcp_pose[:3])
+    return p, geo.wrap_angle(geo.quat_to_yaw(obj_pose[3:]) - grasps.closing_yaw_of(tcp_pose[3:]))
+
+
+def place_tcp_poses(obj_xyz, obj_yaw: float, offset: np.ndarray, yaw_offset: float, symmetry: int = 4) -> np.ndarray:
+    """Top-down TCP poses [symmetry, 7] that put an object held with (``offset``, ``yaw_offset``) at ``obj_xyz`` with
+    heading ``obj_yaw``, one per heading the object looks the same in (a cube: every 90 degrees)."""
+    out = []
+    for k in range(symmetry):
+        q = grasps.topdown_quat(geo.wrap_angle(obj_yaw + 2 * np.pi * k / symmetry - yaw_offset))
+        out.append([*(np.asarray(obj_xyz, dtype=float) - geo.quat_rotate(q, offset)), *q])
+    return np.array(out)
+
+
+@dataclass(frozen=True)
+class Carry:
+    """How the held object is carried to the place table: the TCP is held at ``tcp_offset`` (a pose in the base frame)
+    relative to a "carrot" base pose that runs ahead of the measured base towards ``waypoint`` (x, y, yaw), at most
+    ``step`` ahead and ``turn`` turned. The goal is therefore never behind the arm (a goal metres away pulls the arm
+    towards it, out of its carrying pose), and the base drives the way because the carrot keeps moving on.
+
+    Headings: the turn to the waypoint's heading is the plain difference of the two headings, both in [-pi, pi), so
+    it never crosses +-pi (the planner's yaw joint stops there)."""
+
+    waypoint: tuple[float, float, float]
+    tcp_offset: np.ndarray  # [7] base frame
+    step: float = 0.4  # [m]
+    turn: float = 0.5  # [rad]
+    arrive: float = 0.25  # [m] the base counts as at the waypoint this close ...
+    arrive_yaw: float = 0.3  # [rad] ... and turned this close to its heading
+
+    def carrot(self, base_xy_yaw) -> np.ndarray:
+        b = np.asarray(base_xy_yaw, dtype=float)
+        w = np.asarray(self.waypoint, dtype=float)
+        d = w[:2] - b[:2]
+        dist = float(np.hypot(*d))
+        xy = w[:2] if dist <= self.step else b[:2] + d * (self.step / dist)
+        dyaw = geo.wrap_angle(w[2]) - geo.wrap_angle(b[2])  # no wrap: stays inside (-pi, pi)
+        return np.array([*xy, geo.wrap_angle(b[2]) + float(np.clip(dyaw, -self.turn, self.turn))])
+
+    def goal(self, base_xy_yaw) -> np.ndarray:
+        return geo.base_to_world(self.tcp_offset, self.carrot(base_xy_yaw))
+
+    def arrived(self, base_xy_yaw) -> bool:
+        b, w = np.asarray(base_xy_yaw, dtype=float), np.asarray(self.waypoint, dtype=float)
+        return bool(np.hypot(*(w[:2] - b[:2])) < self.arrive and abs(geo.wrap_angle(w[2] - b[2])) < self.arrive_yaw)
+
+
+@dataclass
+class PlaceTask:
+    """Discrete events of putting a held object down at the TCP pose ``place`` (``place_tcp_poses``): ``carry`` it to
+    the waypoint in front of the place table (``Carry``), ``place`` it (the goal is the place pose seen through a funnel,
+    like the pick's approach: above it while the gripper is off to the side, coming down as it gets over it), open
+    the gripper when the TCP is there and still, hold for ``open_time``, then retreat straight up by
+    ``retreat_height``. Fed the measured base pose, TCP pose and speed every control step; returns the MPC goal."""
+
+    place: np.ndarray
+    carry: Carry | None = None  # None: straight to the funnel
+    # wider than the pick's: the cube may come down while it is still centring over a large table (the pick's fingers
+    # have to clear the cube, so it comes down only once within 8 mm)
+    funnel: Funnel = field(default_factory=lambda: Funnel(height=0.15, inner=0.02, outer=0.06))
+    place_tol: float = 0.006  # [m]
+    place_yaw_tol: float = np.radians(5.0)
+    still_speed: float = 0.02  # [m/s]
+    open_time: float = 0.6  # [s]
+    retreat_height: float = 0.10  # [m]
+    retreat_tol: float = 0.02  # [m]
+    phase: str = CARRY
+    _opening_left: float = 0.0
+
+    @property
+    def retreat_pose(self) -> np.ndarray:
+        g = np.array(self.place, dtype=float)
+        g[2] += self.retreat_height
+        return g
+
+    def step(self, base_xy_yaw, tcp_pose: np.ndarray, tcp_speed: float, dt: float) -> np.ndarray:
+        if self.phase == CARRY:
+            if self.carry is not None and not self.carry.arrived(base_xy_yaw):
+                return self.carry.goal(base_xy_yaw)
+            self.phase = PLACE
+        if self.phase == PLACE:
+            err = float(np.linalg.norm(tcp_pose[:3] - self.place[:3]))
+            at = err < self.place_tol and yaw_error(tcp_pose[3:], self.place[3:]) < self.place_yaw_tol
+            if not (at and tcp_speed < self.still_speed):
+                return self.funnel.goal(tcp_pose, self.place)
+            self.phase, self._opening_left = OPENING, self.open_time
+        if self.phase == OPENING:
+            self._opening_left -= dt
+            if self._opening_left > 0:
+                return np.array(self.place, dtype=float)
+            self.phase = RETREAT
+        if self.phase == RETREAT and np.linalg.norm(tcp_pose[:3] - self.retreat_pose[:3]) < self.retreat_tol:
+            self.phase = DONE
+        return self.retreat_pose
+
+    @property
+    def gripper_open(self) -> bool:
+        return self.phase in (OPENING, RETREAT, DONE)
 
 
 @dataclass

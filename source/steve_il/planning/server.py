@@ -1,5 +1,6 @@
 """Process that owns the cuRobo expert and answers requests from its client in the Isaac Sim process:
-``whole_body_pick`` -> ``WholeBodyPickController`` on a ``WholeBodyMpc`` (client ``WholeBodyPickClient``).
+``whole_body_pick`` -> ``WholeBodyPickController`` on a ``WholeBodyMpc`` (client ``WholeBodyPickClient``),
+``whole_body_pick_place`` -> ``WholeBodyPickPlaceController`` (client ``WholeBodyPickPlaceClient``).
 
 Started by the client (never by hand); one client per server. Protocol over a
 ``multiprocessing.connection`` Unix socket: the client sends ``(method, args, kwargs)`` and gets
@@ -19,6 +20,7 @@ from multiprocessing.connection import Listener
 # methods a client may call, per kind of server (everything else is refused)
 METHODS = {
     "whole_body_pick": frozenset({"reset", "act", "tcp_pose", "ping"}),
+    "whole_body_pick_place": frozenset({"reset", "act", "tcp_pose", "ping"}),
 }
 
 
@@ -28,6 +30,13 @@ def _build(kind: str):
         from steve_il.planning.whole_body_pick import WholeBodyPickController
 
         ctrl = WholeBodyPickController(WholeBodyMpc())
+        ctrl.tcp_pose = ctrl.mpc.tcp_pose
+        return ctrl
+    if kind == "whole_body_pick_place":
+        from steve_il.planning.whole_body_mpc import WholeBodyMpc
+        from steve_il.planning.whole_body_pick_place import WholeBodyPickPlaceController
+
+        ctrl = WholeBodyPickPlaceController(WholeBodyMpc())
         ctrl.tcp_pose = ctrl.mpc.tcp_pose
         return ctrl
     raise ValueError(f"unknown server kind {kind!r}")

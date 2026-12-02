@@ -1,6 +1,7 @@
 """Client of the cuRobo server process (no cuRobo / warp in this process):
 
     with WholeBodyPickClient() as expert:                    # same API as WholeBodyPickController; starts the server
+                                                             # (WholeBodyPickPlaceClient: WholeBodyPickPlaceController)
         grasp = expert.reset(prims, cube, base_xy_yaw, arm_q, support_z)
         cmd = expert.act(base_xy_yaw, arm_q)                 # every control step
 
@@ -144,6 +145,27 @@ class WholeBodyPickClient(_ServerClient):
     def act(self, base_xy_yaw, arm_q):
         """One control step; returns a ``whole_body_pick.PickCommand``."""
         return self._call("act", np.asarray(base_xy_yaw, dtype=float), np.asarray(arm_q, dtype=float))
+
+    def tcp_pose(self, q9) -> np.ndarray:
+        return self._call("tcp_pose", np.asarray(q9, dtype=float))
+
+
+class WholeBodyPickPlaceClient(_ServerClient):
+    """``WholeBodyPickPlaceController`` (pick, carry, place) in the server process."""
+
+    KIND = "whole_body_pick_place"
+
+    def reset(self, prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, place_xy_yaw, carry_waypoint,
+              close_time: float | None = None) -> np.ndarray:
+        return self._call(
+            "reset", prims, cube, tuple(float(v) for v in base_xy_yaw), np.asarray(arm_q, dtype=float), float(support_z),
+            tuple(float(v) for v in place_xy_yaw), tuple(float(v) for v in carry_waypoint), close_time,
+        )
+
+    def act(self, base_xy_yaw, arm_q, cube_pose):
+        """One control step with the measured cube pose [7] (world frame); returns a ``whole_body_pick.PickCommand``."""
+        return self._call("act", np.asarray(base_xy_yaw, dtype=float), np.asarray(arm_q, dtype=float),
+                          np.asarray(cube_pose, dtype=float))
 
     def tcp_pose(self, q9) -> np.ndarray:
         return self._call("tcp_pose", np.asarray(q9, dtype=float))

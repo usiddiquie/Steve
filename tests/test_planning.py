@@ -355,6 +355,94 @@ class WholeBodyControlTest(unittest.TestCase):
         task.step(task.lift_pose, 0.0, dt)
         self.assertEqual(task.phase, wbc.DONE)
 
+    def test_place_poses_put_the_held_object_at_the_target(self):
+        rng = np.random.default_rng(3)
+        for _ in range(50):
+            tcp = np.array([*rng.uniform(-1, 1, 2), 0.7, *grasps.topdown_quat(rng.uniform(-np.pi, np.pi))])
+            # an object held a little off the TCP, turned against the closing line
+            obj_yaw = grasps.closing_yaw_of(tcp[3:]) + rng.uniform(-0.3, 0.3)
+            obj_pos = tcp[:3] + geo.quat_rotate(tcp[3:], rng.uniform(-0.01, 0.01, 3) + [0, 0, 0.005])
+            offset, yaw_off = wbc.held_offset(tcp, np.array([*obj_pos, *geo.quat_from_yaw(obj_yaw)]))
+            target, target_yaw = np.array([0.2, -2.0, 0.478]), rng.uniform(-np.pi, np.pi)
+            cands = wbc.place_tcp_poses(target, target_yaw, offset, yaw_off)
+            self.assertEqual(cands.shape, (4, 7))
+            for c in cands:  # where the object ends up with the TCP at the candidate
+                np.testing.assert_allclose(c[:3] + geo.quat_rotate(c[3:], offset), target, atol=1e-9)
+                yaw = grasps.closing_yaw_of(c[3:]) + yaw_off
+                self.assertAlmostEqual(np.cos(4 * (yaw - target_yaw)), 1.0)  # same heading, up to the cube's symmetry
+                self.assertAlmostEqual(geo.quat_tilt(c[3:]), np.pi)  # tool pointing straight down
+            yaws = sorted(geo.wrap_angle(grasps.closing_yaw_of(c[3:]) - grasps.closing_yaw_of(cands[0][3:])) for c in cands)
+            np.testing.assert_allclose(np.diff(yaws), np.pi / 2, atol=1e-9)  # four headings 90 degrees apart
+
+    PLACE = np.array([0.0, -2.05, 0.48, *grasps.topdown_quat(-np.pi / 2)])
+    CARRY_TCP = np.array([0.6, 0.0, 0.75, *names.READY_TCP_QUAT])
+
+    def test_carry_carrot_runs_ahead_of_the_base(self):
+        c = wbc.Carry((0.0, -0.95, -np.pi / 2), self.CARRY_TCP)
+        base = np.array([0.0, 1.0, np.pi / 2])  # at the pick table, facing it: the waypoint is 1.95 m behind
+        carrot = c.carrot(base)
+        self.assertAlmostEqual(np.hypot(*(carrot[:2] - base[:2])), c.step)
+        self.assertAlmostEqual(carrot[1], 1.0 - c.step)
+        self.assertAlmostEqual(carrot[2], np.pi / 2 - c.turn)  # turns through 0, not through +-pi
+        goal = c.goal(base)
+        np.testing.assert_allclose(goal, geo.base_to_world(self.CARRY_TCP, carrot))
+        self.assertLess(np.hypot(*(goal[:2] - base[:2])), 0.6 + c.step + 1e-9)  # never far from the base
+        self.assertFalse(c.arrived(base))
+        # close to the waypoint: the carrot is the waypoint itself
+        near = np.array([0.05, -0.90, -np.pi / 2 + 0.1])
+        np.testing.assert_allclose(c.carrot(near), c.waypoint)
+        self.assertTrue(c.arrived(near))
+        self.assertFalse(c.arrived(np.array([0.05, -0.90, -np.pi / 2 + c.arrive_yaw + 0.05])))  # not turned to it yet
+
+    def test_carry_never_turns_across_the_yaw_seam(self):
+        c = wbc.Carry((0.0, -0.95, -np.pi / 2), self.CARRY_TCP)
+        for yaw in np.linspace(-np.pi + 0.01, np.pi - 0.01, 50):
+            b = np.array([0.0, 0.0, yaw])
+            for _ in range(20):  # follow the carrot's heading all the way
+                nxt = c.carrot(b)[2]
+                self.assertTrue(-np.pi < nxt < np.pi)
+                self.assertLessEqual(abs(nxt - b[2]), c.turn + 1e-9)  # plain difference: no wrap through +-pi
+                b[2] = nxt
+            self.assertAlmostEqual(b[2], -np.pi / 2)
+
+    def test_place_task_events(self):
+        dt = 1 / 30
+        place = self.PLACE
+        carry = wbc.Carry((0.0, -0.95, -np.pi / 2), self.CARRY_TCP)
+        task = wbc.PlaceTask(place, carry)
+        tcp = np.array([0.5, 0.0, 0.7, *place[3:]])
+        far_base = np.array([0.0, 1.0, np.pi / 2])
+        goal = task.step(far_base, tcp, 0.4, dt)
+        self.assertEqual(task.phase, wbc.CARRY)
+        np.testing.assert_allclose(goal, carry.goal(far_base))
+        self.assertFalse(task.gripper_open)
+        at_waypoint = np.array(carry.waypoint)
+        goal = task.step(at_waypoint, tcp, 0.2, dt)
+        self.assertEqual(task.phase, wbc.PLACE)
+        self.assertAlmostEqual(goal[2], place[2] + task.funnel.height)  # above the table until over the place pose
+        task.step(far_base, tcp, 0.2, dt)
+        self.assertEqual(task.phase, wbc.PLACE)  # does not fall back to carry
+        task.step(at_waypoint, place, 0.1, dt)  # there, but still moving: hold on
+        self.assertEqual(task.phase, wbc.PLACE)
+        np.testing.assert_allclose(task.step(at_waypoint, place, 0.0, dt), place)
+        self.assertEqual(task.phase, wbc.OPENING)
+        self.assertTrue(task.gripper_open)
+        for _ in range(int(task.open_time / dt) + 2):
+            goal = task.step(at_waypoint, place, 0.0, dt)
+        self.assertEqual(task.phase, wbc.RETREAT)
+        np.testing.assert_allclose(goal[:3], place[:3] + [0, 0, task.retreat_height])
+        task.step(at_waypoint, task.retreat_pose, 0.0, dt)
+        self.assertEqual(task.phase, wbc.DONE)
+        self.assertTrue(task.gripper_open)
+
+    def test_place_needs_the_heading_too(self):
+        place = self.PLACE
+        task = wbc.PlaceTask(place, phase=wbc.PLACE)
+        turned = np.array([*place[:3], *grasps.topdown_quat(-np.pi / 2 + np.radians(30))])
+        goal = task.step((0.0, -1.0, -np.pi / 2), turned, 0.0, 1 / 30)
+        self.assertEqual(task.phase, wbc.PLACE)
+        self.assertGreater(goal[2], place[2])  # the funnel keeps the cube up until it is turned
+
 
 class StallDetectorTest(unittest.TestCase):
     def test_fires_only_after_a_run_of_stuck_solves(self):

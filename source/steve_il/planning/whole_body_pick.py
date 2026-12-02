@@ -63,23 +63,41 @@ class WholeBodyPickController:
         return self.grasp
 
     def act(self, base_xy_yaw, arm_q) -> PickCommand:
-        dt = self.dt
-        q = np.array([*base_xy_yaw, *arm_q], dtype=float)
-        tcp, tcp_ahead = self.mpc.tcp_poses(np.stack([q, q + self.v_ref * dt]))
-        speed = float(np.linalg.norm(tcp_ahead[:3] - tcp[:3]) / dt)  # commanded TCP speed
+        q, tcp, speed = self._measure(base_xy_yaw, arm_q)
         task = self.task
-        goal = task.step(tcp, speed, dt)
-        if task.contact_collision != self._contact_on:
-            self._contact_on = task.contact_collision
-            self.mpc.enable_obstacle(self.cube_name, self._contact_on)
-            self.mpc.enable_finger_collision(self._contact_on)
+        goal = task.step(tcp, speed, self.dt)
+        self._set_contact(task.contact_collision)
+        # the weights follow how far the gripper is off the grasp sideways (the funnel offset: hovering right above
+        # the cube counts as near); once the gripper closes they stay at their "near" values
+        d = task.funnel.offset(tcp, self.grasp) if task.phase == wbc.APPROACH else 0.0
+        return self._track(q, tcp, speed, goal, d, task.phase)
 
+    # -- shared with the pick-and-place controller --------------------------------------------
+    def _measure(self, base_xy_yaw, arm_q) -> tuple[np.ndarray, np.ndarray, float]:
+        """Configuration [9], TCP pose [7] and commanded TCP speed [m/s] of the measured state."""
+        q = np.array([*base_xy_yaw, *arm_q], dtype=float)
+        tcp, tcp_ahead = self.mpc.tcp_poses(np.stack([q, q + self.v_ref * self.dt]))
+        return q, tcp, float(np.linalg.norm(tcp_ahead[:3] - tcp[:3]) / self.dt)
+
+    def _set_contact(self, on: bool) -> None:
+        """Contact collision: the cube as an obstacle and the fingers' collision spheres."""
+        if on != self._contact_on:
+            self._contact_on = on
+            self.mpc.enable_obstacle(self.cube_name, on)
+            self.mpc.enable_finger_collision(on)
+
+    def _track(self, q, tcp, speed: float, goal: np.ndarray, d: float, phase: str, base_target=None,
+               base_weight: float | None = None, schedule: wbc.WeightSchedule | None = None) -> PickCommand:
+        """Solve (every ``steps_per_solve`` steps) towards ``goal`` with the weights for distance ``d`` and follow the
+        latest plan one control step. ``base_target`` (x, y, yaw) with ``base_weight``: pull the base there instead of
+        holding it (``WholeBodyMpc.set_base_target``). ``schedule``: other weights than the controller's."""
+        dt = self.dt
         cmd_extra = {}
         if self.k % self.mpc.steps_per_solve == 0 or self.plan is None:
-            # the weights follow how far the gripper is off the grasp sideways (the funnel offset: hovering right
-            # above the cube counts as near); once the gripper closes they stay at their "near" values
-            d = task.funnel.offset(tcp, self.grasp) if task.phase == wbc.APPROACH else 0.0
-            w = self.schedule(d)
+            w = (schedule or self.schedule)(d)
+            if base_target is not None:
+                w["base_hold"] = base_weight
+            self.mpc.set_base_target(base_target)
             self.mpc.set_target_weights(w["comfort"], w["base_hold"])
             self.mpc.set_pose_weight(w["position"], w["orientation"], w["non_terminal"])
             self.mpc.set_goal(goal)
@@ -98,7 +116,7 @@ class WholeBodyPickController:
         return PickCommand(
             arm_target=q_next[3:].copy(),
             base_twist=wbc.body_twist(v_mid[:3], q[2]),
-            phase=task.phase,
+            phase=phase,
             goal=goal,
             tcp=tcp,
             **cmd_extra,

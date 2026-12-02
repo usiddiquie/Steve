@@ -1,12 +1,16 @@
-"""Pick-and-place room in Isaac Sim: the cuRobo MPC expert picks the cube off the pick table; videos with the wrist camera.
+"""Pick and place in Isaac Sim: the cuRobo MPC expert takes the cube from the pick table to the marker on the place table.
 
     OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_place_demo.py --headless --episodes 3          # MP4s in logs/videos/
-    OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_place_demo.py --headless --episodes 10 --no-video
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_place_demo.py --headless --episodes 30 --no-video
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_place_demo.py --headless --episodes 1 --seed 9 --trace   # one episode
 
-So far the expert only picks (approach, close, lift 20 cm: ``WholeBodyPickController``); carrying the cube to the place
-table comes next. Each episode samples a scenario from its seed (``envs/pick_place_scene``: base start, arm start,
-cube pose). Videos: overview of the room | wrist camera RGB | wrist camera depth (0 - 2 m, turbo colour map), the
-wrist images scaled up from 128 x 128 without smoothing, so every camera pixel shows.
+Expert: ``WholeBodyPickPlaceController`` (approach, close, lift 20 cm, carry, place, open, retreat 10 cm), fed the
+measured base pose, arm joints and (privileged) cube pose every control step (30 Hz). Each episode samples a
+scenario from its seed (``envs/pick_place_scene``: base start, arm start, cube pose); the place pose is fixed.
+Success: after the retreat (and 1 s more), the cube rests on the place table within ``PLACE_TOL`` of the target and
+``PLACE_YAW_TOL`` of its heading (the cube looks the same every 90 degrees), out of the gripper.
+Videos: overview of the room | wrist camera RGB | wrist camera depth (0 - 2 m, turbo colour map), the wrist images
+scaled up from 128 x 128 without smoothing, so every camera pixel shows.
 """
 
 import argparse
@@ -25,7 +29,8 @@ parser.add_argument("--episodes", type=int, default=3)
 parser.add_argument("--seed", type=int, default=0, help="seed of the first episode (episode i uses seed + i)")
 parser.add_argument("--video-dir", type=Path, default=None, help="where to write the MP4s (default logs/videos)")
 parser.add_argument("--no-video", action="store_true")
-parser.add_argument("--max-time", type=float, default=40.0, help="[s] per episode")
+parser.add_argument("--max-time", type=float, default=60.0, help="[s] per episode")
+parser.add_argument("--trace", action="store_true", help="print the TCP's distance to its goal every 0.5 s (approach, place)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if not args.no_video:
@@ -52,7 +57,7 @@ from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER  # noqa: 
 from steve_il.planning import geometry as geo  # noqa: E402
 from steve_il.planning import grasps  # noqa: E402
 from steve_il.planning import whole_body_control as wbc  # noqa: E402
-from steve_il.planning.client import WholeBodyPickClient  # noqa: E402
+from steve_il.planning.client import WholeBodyPickPlaceClient  # noqa: E402
 from steve_il.planning.world import Prim  # noqa: E402
 from steve_il.robots import base_limits as lim  # noqa: E402
 from steve_il.robots import gripper  # noqa: E402
@@ -63,8 +68,9 @@ from steve_il.robots.gripper import GRIP_CLOSE_RATE, GRIP_OPEN, GRIP_PRE_CLOSE, 
 BASE_SCALE = np.array(lim.SIM_MAX_SPEED)  # normalised base action 1.0 = this twist (steve_env_cfg.ActionsCfg)
 FAST_CLOSE = 0.5  # [s] close quickly to just before contact ...
 CLOSED_HOLD = 0.5  # [s] ... ramp slowly to GRIP_TARGET, then hold this long before lifting
-LIFTED = 0.10  # [m] the cube must end at least this far above its resting height
-HELD_RADIUS = 0.03  # [m] ... and this close to the TCP (sideways)
+PLACE_TOL = 0.03  # [m] success: the cube's centre this close to the target (sideways) ...
+PLACE_YAW_TOL = np.radians(10.0)  # ... its heading this close (modulo 90 degrees) ...
+REST_TOL = 0.01  # [m] ... and resting on the table (centre height)
 
 
 class Episode:
@@ -150,44 +156,69 @@ class Episode:
         expected = gripper.finger_angle_for_width(grasps.grasp_width(cube, grasps.topdown_quat(0.0)))
         pre = expected - GRIP_PRE_CLOSE
         close_time = FAST_CLOSE + (GRIP_TARGET - pre) / GRIP_CLOSE_RATE + CLOSED_HOLD
-        self.expert.reset([*pps.STATIC_PRIMS, cube], cube, self.base_pose, self.arm_q, pps.TABLE_TOP_Z, close_time)
-        log.update(cube=sc.cube_xy_yaw, start=sc.base_start, phase=wbc.APPROACH, t_close=None)
+        self.expert.reset([*pps.STATIC_PRIMS, cube], cube, self.base_pose, self.arm_q, pps.TABLE_TOP_Z,
+                          pps.PLACE_XY_YAW, pps.PLACE_WAYPOINT, close_time)
+        log.update(cube=sc.cube_xy_yaw, start=sc.base_start, phase=wbc.APPROACH, phase_start={wbc.APPROACH: 0.0},
+                   stall_resets=0, twist=[], cube_in_hand=[])
         t_closing = None
         phase = wbc.APPROACH
         while self.t < max_time:
             t0 = time.perf_counter()
-            cmd = self.expert.act(self.base_pose, self.arm_q)
+            cmd = self.expert.act(self.base_pose, self.arm_q, self.cube_pose())
             log["act"].append(time.perf_counter() - t0)
             if cmd.solve_time is not None:
                 log["solve"].append(cmd.solve_time)
-            if phase == wbc.APPROACH and cmd.phase == wbc.CLOSING:
-                log["t_close"] = self.t
-                t_closing = 0.0
+            log["stall_resets"] += bool(cmd.stall_reset)
+            if cmd.phase != phase:
+                log["phase_start"][cmd.phase] = self.t
             phase = log["phase"] = cmd.phase
             if phase == wbc.DONE:
                 break
-            if t_closing is None:
-                grip = GRIP_OPEN
-            else:
-                t_closing += self.dt
+            if phase == wbc.CLOSING:  # fast to just before contact, then slowly to the holding angle
+                t_closing = 0.0 if t_closing is None else t_closing + self.dt
                 grip = pre * min(t_closing / FAST_CLOSE, 1.0) + max(0.0, t_closing - FAST_CLOSE) * GRIP_CLOSE_RATE
                 grip = min(grip, GRIP_TARGET)
+            elif phase in (wbc.LIFT, wbc.CARRY, wbc.PLACE):
+                grip = GRIP_TARGET
+            else:  # approach, and from opening on
+                grip = GRIP_OPEN
             self.prev_target = cmd.arm_target
+            self.grip = grip
+            log["twist"].append(np.asarray(cmd.base_twist, dtype=float))
+            log.setdefault("twist_phase", []).append(phase)
+            if args.trace and phase in (wbc.PLACE, wbc.APPROACH) and round(self.t / self.dt) % 15 == 0:
+                d = cmd.tcp[:3] - cmd.goal[:3]
+                print(f"  t {self.t:5.1f} {phase:8s} tcp-goal xy {np.hypot(d[0], d[1]) * 1000:6.1f} mm z {d[2] * 1000:+6.1f} mm "
+                      f"yaw {np.degrees(wbc.yaw_error(cmd.tcp[3:], cmd.goal[3:])):5.1f} deg goal z {cmd.goal[2]:.3f} "
+                      f"twist {np.round(cmd.base_twist, 2)} w {({k: round(v, 3) for k, v in cmd.weights.items()} if cmd.weights else '')}", flush=True)
+            if phase in (wbc.CARRY, wbc.PLACE):  # how far the cube moves in the hand while it is carried
+                log["cube_in_hand"].append(geo.quat_rotate(geo.quat_conj(cmd.tcp[3:]), self.cube_pose()[:3] - cmd.tcp[:3]))
             tw = cmd.base_twist
             self.step(cmd.base_twist, cmd.arm_target, grip, [
                 f"phase {phase}",
                 f"base twist vx {tw[0]:+.2f} vy {tw[1]:+.2f} m/s  wz {tw[2]:+.2f} rad/s",
                 f"TCP to goal {np.linalg.norm(cmd.tcp[:3] - cmd.goal[:3]) * 100:5.1f} cm",
             ])
-        for _ in range(round(1.0 / self.dt)):  # hold the cube up for a moment, then check it is in the hand
-            grip = GRIP_TARGET if t_closing is not None else GRIP_OPEN
-            self.step(np.zeros(3), self.prev_target, grip, [f"phase {phase} (holding)"])
+        for _ in range(round(1.0 / self.dt)):  # let it settle, then check where the cube is
+            self.step(np.zeros(3), self.prev_target, getattr(self, "grip", GRIP_OPEN), [f"phase {phase} (settling)"])
         c = self.cube_pose()
-        tcp = self.expert.tcp_pose(np.array([*self.base_pose, *self.arm_q]))
-        log["lift"] = float(c[2] - sc.cube_prim().pose[2])
-        log["cube_off_tcp"] = float(np.hypot(*(c[:2] - tcp[:2])))
-        log["success"] = phase == wbc.DONE and log["lift"] >= LIFTED and log["cube_off_tcp"] <= HELD_RADIUS
+        target = pps.PickPlaceScenario.place_prim().pose
+        log["place_err"] = float(np.hypot(*(c[:2] - target[:2])))
+        log["yaw_err"] = float(abs(geo.wrap_angle(4 * (geo.quat_to_yaw(c[3:]) - pps.PLACE_XY_YAW[2]))) / 4)
+        log["height_err"] = float(c[2] - target[2])
+        log["tilt"] = float(geo.cube_tilt(c[3:]))
+        log["success"] = (phase == wbc.DONE and log["place_err"] <= PLACE_TOL and log["yaw_err"] <= PLACE_YAW_TOL
+                          and abs(log["height_err"]) <= REST_TOL)
         log["time"] = self.t
+        tw = np.array(log["twist"])
+        log["max_speed"] = float(np.hypot(tw[:, 0], tw[:, 1]).max())
+        log["max_turn"] = float(np.abs(tw[:, 2]).max())
+        ph = np.array(log["twist_phase"])
+        log["max_by_phase"] = {k: (float(np.hypot(tw[ph == k, 0], tw[ph == k, 1]).max()), float(np.abs(tw[ph == k, 2]).max()))
+                               for k in dict.fromkeys(ph)}
+        log["max_acc"] = float((np.hypot(*np.diff(tw[:, :2], axis=0).T) / self.dt).max())
+        hand = np.array(log["cube_in_hand"])
+        log["slip"] = float(np.linalg.norm(hand - hand[0], axis=1).max()) if len(hand) else 0.0
         return log
 
 
@@ -205,7 +236,7 @@ def main() -> int:
     video_dir.mkdir(parents=True, exist_ok=True)
     print("starting the cuRobo MPC process (first run compiles CUDA kernels, ~1 min) ...", flush=True)
     results = []
-    with WholeBodyPickClient() as expert:
+    with WholeBodyPickPlaceClient() as expert:
         for i in range(args.episodes):
             seed = args.seed + i
             writer = None
@@ -223,13 +254,23 @@ def main() -> int:
                     writer.close()
             results.append(r)
             solve = np.array(r["solve"][1:]) * 1000
-            close = f"closed at {r['t_close']:.1f}s" if r["t_close"] is not None else "never closed"
-            print(f"[{'PASS' if r['success'] else 'FAIL'}] seed {seed}: start {np.round(r['start'], 2)}, cube "
-                  f"{np.round(r['cube'], 2)}; {close}; cube lifted {r['lift'] * 100:.1f} cm, {r['cube_off_tcp'] * 1000:.0f} mm "
-                  f"off the TCP; warm solves median {np.median(solve):.1f} ms; {r['time']:.1f} s sim in {r['wall']:.1f} s wall"
+            phases = " ".join(f"{k} {v:.1f}" for k, v in r["phase_start"].items())
+            print(f"[{'PASS' if r['success'] else 'FAIL'}] seed {seed}: ended in {r['phase']}; cube {r['place_err'] * 1000:.0f} mm "
+                  f"/ {np.degrees(r['yaw_err']):.1f} deg off the target, {r['height_err'] * 1000:+.0f} mm high, tilted "
+                  f"{np.degrees(r['tilt']):.1f} deg; phases from [s]: {phases}; stall resets {r['stall_resets']}; "
+                  f"base max {r['max_speed']:.2f} m/s, {r['max_turn']:.2f} rad/s, {r['max_acc']:.1f} m/s^2; "
+                  f"cube slipped {r['slip'] * 1000:.0f} mm in the hand; "
+                  f"max m/s, rad/s by phase: { {k: (round(a, 2), round(b, 2)) for k, (a, b) in r['max_by_phase'].items()} }; "
+                  f"warm solves median {np.median(solve):.1f} ms; {r['time']:.1f} s sim in {r['wall']:.1f} s wall"
                   + ("" if args.no_video else f"; video {path}"), flush=True)
     ok = sum(r["success"] for r in results)
     print(f"\n{ok}/{len(results)} episodes succeeded")
+    times = [r["time"] for r in results if r["success"]]
+    if times:
+        print(f"episode time (successes): median {np.median(times):.1f} s, max {max(times):.1f} s")
+    failed = [r["seed"] for r in results if not r["success"]]
+    if failed:
+        print(f"failed seeds: {failed}")
     return 0 if ok == len(results) else 1
 
 

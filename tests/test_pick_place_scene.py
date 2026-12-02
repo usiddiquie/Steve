@@ -123,6 +123,13 @@ class ScenarioTest(unittest.TestCase):
         self.assertGreater(marker, ws.CUBE.size[0])  # a border shows around the placed cube
         self.assertTrue(inside(square_corners(x, y, yaw, marker), pps.PLACE_TABLE, margin=0.05))
 
+    def test_place_waypoint_faces_the_place_pose_clear_of_the_table(self):
+        x, y, yaw = pps.PLACE_WAYPOINT
+        self.assertAlmostEqual(np.arctan2(pps.PLACE_XY_YAW[1] - y, pps.PLACE_XY_YAW[0] - x), yaw)
+        # clear even with the swerve modules turned the worst way (BASE_RADIUS)
+        self.assertGreater(circle_clearance((x, y), pps.BASE_RADIUS, pps.PLACE_TABLE), 0.1)
+        self.assertLess(abs(yaw), np.pi - 0.5)  # off the planner's yaw seam
+
     def test_base_starts_clear_of_everything_facing_the_pick_table(self):
         reach = np.hypot(*names.READY_TCP_POS[:2]) + 0.15  # arm in the ready pose, gripper included
         for seed in SEEDS:
