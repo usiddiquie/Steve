@@ -68,3 +68,9 @@ def base_odom_pose(env: ManagerBasedEnv, action_name: str = "base") -> torch.Ten
     ``base_pose_xy_yaw`` with the response model's gain error and noise; equals it without the model."""
     pose = env.action_manager.get_term(action_name).odom_pose
     return base_pose_xy_yaw(env) if pose is None else pose
+
+
+def object_pose_env(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("cube")) -> torch.Tensor:
+    """Pose of a rigid object in the environment frame [x, y, z, qw, qx, qy, qz] (privileged)."""
+    obj = env.scene[asset_cfg.name]
+    return torch.cat([obj.data.root_pos_w - env.scene.env_origins, obj.data.root_quat_w], dim=-1)

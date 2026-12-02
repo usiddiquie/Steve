@@ -36,6 +36,26 @@ def quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     return quat_mul(quat_mul(q, qv), quat_conj(q))[1:]
 
 
+def quat_from_matrix(m: np.ndarray) -> np.ndarray:
+    """(w, x, y, z) of a 3x3 rotation matrix (columns = the rotated frame's axes), w >= 0."""
+    m = np.asarray(m, dtype=float)
+    # the largest of 4w^2, 4x^2, 4y^2, 4z^2 decides which formula is well conditioned
+    t = np.array([1 + m[0, 0] + m[1, 1] + m[2, 2], 1 + m[0, 0] - m[1, 1] - m[2, 2],
+                  1 - m[0, 0] + m[1, 1] - m[2, 2], 1 - m[0, 0] - m[1, 1] + m[2, 2]])
+    i = int(np.argmax(t))
+    s = 2 * np.sqrt(t[i])  # = 4 * (the component i)
+    if i == 0:
+        q = [s / 4, (m[2, 1] - m[1, 2]) / s, (m[0, 2] - m[2, 0]) / s, (m[1, 0] - m[0, 1]) / s]
+    elif i == 1:
+        q = [(m[2, 1] - m[1, 2]) / s, s / 4, (m[0, 1] + m[1, 0]) / s, (m[0, 2] + m[2, 0]) / s]
+    elif i == 2:
+        q = [(m[0, 2] - m[2, 0]) / s, (m[0, 1] + m[1, 0]) / s, s / 4, (m[1, 2] + m[2, 1]) / s]
+    else:
+        q = [(m[1, 0] - m[0, 1]) / s, (m[0, 2] + m[2, 0]) / s, (m[1, 2] + m[2, 1]) / s, s / 4]
+    q = np.array(q)
+    return q if q[0] >= 0 else -q
+
+
 def quat_from_yaw(yaw: float) -> np.ndarray:
     return np.array([np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)])
 

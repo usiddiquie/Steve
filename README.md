@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (93 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (100 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -46,6 +46,7 @@ $PY scripts/whole_body_demo.py --headless --episodes 30 --no-video            # 
 $PY scripts/whole_body_demo.py --headless --episodes 30 --no-video --base ideal
 $PY scripts/whole_body_demo.py --headless --episodes 1 --seed 7 --max-time 60 # replay one episode
 $PY scripts/whole_body_demo.py --episodes 1 --seed 7                          # watch it in the viewer
+$PY scripts/pick_place_demo.py --headless --episodes 3   # pick-place room, overview + wrist RGB-D videos (pick only so far)
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -60,14 +61,15 @@ assets/steve/      urdf/  steve_minimal (the robot), steve_holonomic (+ virtual 
                    curobo/steve_whole_body.yml (collision spheres, limits), meshes/, README.md (URDF provenance)
 source/steve_il/
   robots/          steve_names (joint / link names, poses), steve_cfg (Isaac Lab articulation), gripper,
-                   base_limits, base_response (swerve base response model, pure torch)
+                   base_limits, base_response (swerve base response model, pure torch), wrist_camera (RGB-D mount)
   mdp/             actions (base twist -> virtual joints via the response model; per-finger gripper), observations
   envs/            steve_env_cfg (robot alone, action layout), whole_body_pick_env_cfg (table + cube),
+                   pick_place_env_cfg (room; policy / privileged observations; wrist and video cameras),
                    whole_body_scene (sizes and scenario sampler, plain numpy), pick_place_scene (room, two tables,
                    fixed place pose, sampler; plain numpy)
   planning/        whole_body_mpc (cuRobo MPC), whole_body_control (task logic, numpy), whole_body_pick (expert),
                    grasps, geometry, world, server / client (the cuRobo process)
-scripts/           convert_urdf, base_response_check, whole_body_demo
+scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo
 tools/             derive the URDFs and the cuRobo model
 tests/             test_urdf, test_planning, test_base_response
 ```

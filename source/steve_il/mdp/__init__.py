@@ -13,5 +13,6 @@ from .observations import (  # noqa: F401
     base_odom_velocity,
     base_pose_xy_yaw,
     base_velocity_body,
+    object_pose_env,
     tcp_pose_in_base,
 )
