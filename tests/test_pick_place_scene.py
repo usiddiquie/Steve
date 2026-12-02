@@ -60,15 +60,22 @@ class RoomTest(unittest.TestCase):
         np.testing.assert_allclose([lo, hi], [[-2.6, -2.6], [2.6, 2.6]])
 
     def test_tables_against_opposite_walls(self):
-        self.assertEqual(pps.PICK_TABLE.size, ws.TABLE.size)  # the table the pick expert was tuned on
-        self.assertEqual(pps.PLACE_TABLE.size, ws.TABLE.size)
-        for t, back in ((pps.PICK_TABLE, 0), (pps.PLACE_TABLE, 1)):
+        for t, back in ((pps.PICK_TABLE, 1), (pps.PLACE_TABLE, 0)):
+            # the table the pick expert was tuned on, turned so its depth is along y
+            self.assertEqual(t.size, (ws.TABLE.size[1], ws.TABLE.size[0], ws.TABLE.size[2]))
             lo, hi = footprint(t)
-            self.assertAlmostEqual(pps.ROOM_HALF - abs((lo, hi)[back][0]), pps.WALL_GAP)  # back edge to the wall
+            self.assertAlmostEqual(pps.ROOM_HALF - abs((lo, hi)[back][1]), pps.WALL_GAP)  # back edge to the wall
             self.assertTrue(np.all(np.abs(lo) < pps.ROOM_HALF) and np.all(np.abs(hi) < pps.ROOM_HALF))
             self.assertAlmostEqual(t.pose[2] + t.size[2] / 2, pps.TABLE_TOP_Z)
-        self.assertAlmostEqual(footprint(pps.PICK_TABLE)[1][0], pps.PICK_NEAR_EDGE_X)
-        self.assertAlmostEqual(footprint(pps.PLACE_TABLE)[0][0], pps.PLACE_NEAR_EDGE_X)
+            self.assertAlmostEqual(t.pose[0], 0.0)
+        self.assertAlmostEqual(footprint(pps.PICK_TABLE)[0][1], pps.PICK_NEAR_EDGE_Y)
+        self.assertAlmostEqual(footprint(pps.PLACE_TABLE)[1][1], pps.PLACE_NEAR_EDGE_Y)
+
+    def test_headings_avoid_the_yaw_seam(self):
+        """The planner's yaw joint stops at +-pi: facing either table, and the turn between them, stay off it."""
+        for h, t in ((pps.PICK_HEADING, pps.PICK_TABLE), (pps.PLACE_HEADING, pps.PLACE_TABLE)):
+            self.assertAlmostEqual(np.arctan2(t.pose[1], t.pose[0]), h)  # the table is straight ahead
+            self.assertLess(abs(h), np.pi - 0.5)
 
     def test_planner_world(self):
         prims = pps.sample_scenario(np.random.default_rng(0)).prims()
@@ -88,8 +95,8 @@ class ScenarioTest(unittest.TestCase):
     def test_cube_region_is_the_one_the_pick_expert_was_tuned_on(self):
         near = ws.TABLE.pose[0] - ws.TABLE.size[0] / 2  # whole_body_scene: the table's edge facing the robot
         np.testing.assert_allclose(np.subtract(ws.CUBE_X, near), pps.CUBE_DEPTH)
-        np.testing.assert_allclose(pps.CUBE_X, (pps.PICK_NEAR_EDGE_X - 0.40, pps.PICK_NEAR_EDGE_X - 0.15))
-        self.assertEqual(pps.CUBE_Y, ws.CUBE_Y)
+        np.testing.assert_allclose(pps.CUBE_Y, (pps.PICK_NEAR_EDGE_Y + 0.15, pps.PICK_NEAR_EDGE_Y + 0.40))
+        self.assertEqual(pps.CUBE_X, ws.CUBE_Y)  # sideways along the table
 
     def test_cube_on_the_pick_table(self):
         for seed in SEEDS:
@@ -106,10 +113,11 @@ class ScenarioTest(unittest.TestCase):
         place = pps.PickPlaceScenario.place_prim()
         x, y, yaw = pps.PLACE_XY_YAW
         np.testing.assert_allclose(place.pose[:2], (x, y))
+        np.testing.assert_allclose((x, y), pps.PLACE_TABLE.pose[:2])  # the middle of the table
         self.assertAlmostEqual(place.pose[2], pps.TABLE_TOP_Z + place.height / 2)
         self.assertEqual(yaw, 0.0)  # edges along the table's
         # as far in from the near edge as the farthest cube on the pick table: within what the expert reaches
-        depth = x - pps.PLACE_NEAR_EDGE_X
+        depth = pps.PLACE_NEAR_EDGE_Y - y
         self.assertTrue(pps.CUBE_DEPTH[0] <= depth <= pps.CUBE_DEPTH[1] + 1e-9)
         marker = pps.MARKER.size[0]
         self.assertGreater(marker, ws.CUBE.size[0])  # a border shows around the placed cube
@@ -121,8 +129,8 @@ class ScenarioTest(unittest.TestCase):
             sc = pps.sample_scenario(np.random.default_rng(seed))
             x, y, yaw = sc.base_start
             self.assertTrue(pps.START_X[0] <= x <= pps.START_X[1] and pps.START_Y[0] <= y <= pps.START_Y[1])
-            self.assertTrue(-np.pi <= yaw < np.pi)
-            self.assertLessEqual(abs(geo.wrap_angle(yaw - np.pi)), np.pi / 2 + 1e-9)  # pick table is at -x
+            self.assertTrue(0.1 - 1e-9 <= yaw <= np.pi - 0.1 + 1e-9)  # off the planner's yaw limits
+            self.assertLessEqual(abs(yaw - pps.PICK_HEADING), np.pi / 2)
             for t in pps.TABLES:
                 self.assertGreater(circle_clearance((x, y), pps.BASE_RADIUS, t), 0.15, (seed, t.name))
             for w in pps.WALLS:  # walls are tall: the arm must clear them too
@@ -136,7 +144,7 @@ class ScenarioTest(unittest.TestCase):
 
     def test_samples_cover_the_ranges(self):
         s = [pps.sample_scenario(np.random.default_rng(seed)) for seed in SEEDS]
-        yaw_off = np.array([geo.wrap_angle(sc.base_start[2] - np.pi) for sc in s])
+        yaw_off = np.array([sc.base_start[2] - pps.PICK_HEADING for sc in s])
         cube_yaw = np.array([sc.cube_xy_yaw[2] for sc in s])
         self.assertLess(yaw_off.min(), -1.3)
         self.assertGreater(yaw_off.max(), 1.3)
