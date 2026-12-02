@@ -76,7 +76,7 @@ class Episode:
         self.obs = None
         self.t = 0.0
         self.prev_target = np.array(n.ARM_READY, dtype=float)  # last arm command
-        self.log = dict(seed=seed, solve=[], act=[], track=0.0)
+        self.log = dict(seed=seed, solve=[], act=[], track=0.0, sim_wall=0.0)
 
     # -- sim access --------------------------------------------------------------------------
     @property
@@ -98,7 +98,9 @@ class Episode:
         act[0, BASE] = torch.as_tensor(np.clip(np.asarray(twist) / BASE_SCALE, -1, 1), device=self.device)
         act[0, ARM] = torch.as_tensor(np.asarray(arm_target), dtype=torch.float32, device=self.device)
         act[0, GRIPPER] = grip
+        t0 = time.perf_counter()
         self.obs, *_ = self.env.step(act)
+        self.log["sim_wall"] += time.perf_counter() - t0
         self.t += self.dt
         if self.writer is not None:
             self.writer.append_data(self.frame(text or []))
@@ -214,9 +216,11 @@ def main() -> int:
             if not args.no_video:
                 writer = imageio.get_writer(path, fps=round(1 / env.step_dt), codec="libx264", quality=7, macro_block_size=8)
             try:
+                t_wall = time.perf_counter()
                 ep = Episode(env, expert, seed, writer)
                 ep.reset()
                 r = ep.run(args.max_time)
+                r["wall"] = time.perf_counter() - t_wall
             finally:
                 if writer is not None:
                     writer.close()
@@ -228,10 +232,15 @@ def main() -> int:
             print(f"[{'PASS' if r['success'] else 'FAIL'}] seed {seed}: {close}; cube lifted {r['lift'] * 100:.1f} cm, "
                   f"{r['cube_off_tcp'] * 1000:.0f} mm off the TCP; warm solves median {np.median(solve):.1f}, max {solve.max():.1f} ms, "
                   f"act round trip median {np.median(act):.1f} ms; arm tracking error max {r['track']:.3f} rad"
+                  f"\n       timing: {r['time']:.1f} s sim in {r['wall']:.1f} s wall (incl. 0.5 s settle; x{r['time'] / r['wall']:.2f} real time): "
+                  f"expert {act.sum() / 1000:.1f} s, env.step {r['sim_wall']:.1f} s"
                   + ("" if ep.base_model is None else f"\n       base: {ep.base_model.describe()}")
                   + ("" if args.no_video else f"; video {path}"), flush=True)
     ok = sum(r["success"] for r in results)
     print(f"\n{ok}/{len(results)} episodes succeeded")
+    sim, wall = sum(r["time"] for r in results), sum(r["wall"] for r in results)
+    print(f"timing: {sim:.1f} s sim in {wall:.1f} s wall (x{sim / wall:.2f} real time), "
+          f"{3600 / (wall / len(results)):.0f} episodes / hour at this episode length")
     return 0 if ok == len(results) else 1
 
 
