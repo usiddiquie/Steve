@@ -90,6 +90,12 @@ tests/             test_urdf, test_planning, test_base_response
   with up to 10 kN; a blocked base keeps "driving" in its odometry).
 - **Action** (`envs/steve_env_cfg.py`, dim 10): base twist 3 (normalised) | 6 absolute arm joint targets | finger
   angle. **Observations**: arm joints, gripper, TCP pose, true base pose / twist (privileged), wheel odometry.
+- **Gripper** (Robotiq 2F-85, `mdp/actions.py`, `robots/steve_cfg.py`). The URDF's four-bar linkage is six joints, five
+  of them `<mimic>`; they are imported as ordinary driven joints, not as PhysX mimic joints (those got no drive force:
+  the pads folded back under a grasp). The action drives the two outer knuckles like the real gripper's one motor: a
+  squeeze towards the command (15 Nm/rad) and a stiff pull (1000 Nm/rad) holding the fingers symmetric; the
+  inner-finger joints keep the pads parallel. If an old USD is still in `assets/`, the action refuses to start:
+  rerun `scripts/convert_urdf.py`.
 - **Expert** (`planning/`). cuRobo's `ModelPredictiveControl` on 9 joints (virtual base + arm), world frame, one
   solve every 3 control steps (10 Hz, 2 s horizon), ~19 ms per solve; between solves the arm follows the plan's
   joint positions and the base gets the plan's velocity as a body twist. Task logic as functions of the measured
@@ -119,11 +125,12 @@ the expert is not deterministic between runs. Slow episodes have a large wheel d
 expert does not know about the deadband or the delay yet.
 
 Pick and place (`scripts/pick_place_demo.py --headless --episodes 30 --no-video`, ideal base, seeds 0-29): **30/30**.
-Episode 31.8 s median (37.9 max): approach to close 10.4 s, carry 4.9 s, place to opening 7.8 s (medians). Cube on
-the target within 4.5 mm median (14 max), 0.6 deg; it moves at most 18 mm in the hand while carried. The carry drives
-the base at up to 0.8 m/s and 0.95 rad/s (the simulator's limits: 0.8 m/s per axis, 1.0 rad/s; the planner's own
-limits, 0.6 m/s and 0.75 rad/s, are soft and the carry's base pull goes past them). 1.4 s of wall clock per simulated
-second (one env, no cameras).
+Episode 30.6 s median (42.0 max): approach to close 9.9 s, carry 4.7 s, place to opening 7.8 s (medians). Cube on
+the target within 2.5 mm median (5 max), 0.6 deg; in the hand (simulator's poses) it moves 0 mm median while carried
+(20 max: an edge of the cube touching the table first while placing). The tool tilts up to 9 deg median (27 max) in
+the carry. The carry drives the base at up to 0.8 m/s and 1.0 rad/s (the simulator's limits: 0.8 m/s per axis,
+1.0 rad/s; the planner's own limits, 0.6 m/s and 0.75 rad/s, are soft and the carry's base pull goes past them).
+1.2 s of wall clock per simulated second (one env, no cameras).
 
 ## Next
 1. Expert aware of the base: hold the base near the grasp and let the arm correct, no commands inside the deadband.

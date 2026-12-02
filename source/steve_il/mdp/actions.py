@@ -164,24 +164,34 @@ class HolonomicBaseVelocityActionCfg(ActionTermCfg):
 
 
 # ----------------------------------------------------------------------------------------------
-# Gripper: both fingers driven, the rest of each linkage follows its own finger
+# Gripper: both fingers driven, kept symmetric; the rest of each linkage follows its own finger
 # ----------------------------------------------------------------------------------------------
 class MimicGripperPositionAction(ActionTerm):
-    """Finger angle command -> position targets for all six Robotiq joints, each finger independent.
+    """Finger angle command -> position targets for all six Robotiq joints.
 
-    In the imported model only ``finger_joint`` is driven; the other five joints stand in for the real
-    four-bar linkage and follow it through PhysX mimic constraints whose stiffness scales with the (tiny)
-    link inertia. Under load the linkage gives way: the pads pitch, the finger over-closes and a grasped
-    object tilts and slides out. Making every follower chase the *left* finger fails differently: when the
-    object blocks one side, the stiff followers on that side fight their own mismatch.
+    The URDF's four-bar linkage is six revolute joints, five of them ``<mimic>`` of ``finger_joint``. They are
+    imported as ordinary driven joints (``scripts/convert_urdf.py``), not as PhysX mimic constraints: those are
+    springs whose stiffness scales with the (tiny) link inertia, and the importer gives the mimic joints no drive
+    force, so under load the linkage gives way: the far finger stops short, the pads fold back to their joint
+    limits and a grasped object tilts and slides out. Making every follower chase the *left* finger fails
+    differently: when the object blocks one side, the stiff followers on that side fight their own mismatch.
 
-    Here each finger is handled on its own. The two outer knuckles (``driven_joints``) both get the
-    commanded angle, with a low actuator gain that sets the squeeze force of that finger (gain x remaining
-    error; a stiff gain squeezes a 0.1 kg cube with >100 N and the linkage gives way); at
-    equilibrium the object is centred and squeezed equally from both sides. Every other joint is a
-    follower: it is position-driven to ``multiplier * measured angle`` of the outer knuckle of *its own
-    side* (``followers``: joint -> (leader, multiplier)). With a high gain on the inner-finger joints each
-    pad stays parallel to the palm under contact loads.
+    The two outer knuckles (``driven_joints``) are handled in two modes, like the real gripper, whose one motor
+    drives both fingers:
+
+    * squeeze (both fingers together): ``squeeze_gain`` x (command - mean finger angle), so a fixed, large command
+      presses the object with a roughly constant force, whatever angle the fingers stop at
+    * centring (one finger against the other): stiff, the actuator stiffness K of the outer knuckles. Without it
+      the held object has no restoring force sideways and wanders between the fingers (one finger opens as the
+      other closes) whenever the arm accelerates. It must be stiff and damped: swinging both fingers to one side
+      moves one pad up and the other down, so any play shears the object and can roll it out of the pads.
+
+    Both outer knuckles get the same target, the measured mean angle m plus ``squeeze_gain / K * (command - m)``:
+    the drive torque on each is then K * (target - own angle) = squeeze_gain * (command - m) -+ K * (half the
+    difference between the fingers). The target is updated every physics step. Every other joint is a follower:
+    it is position-driven to ``multiplier * measured angle`` of the outer knuckle of *its own side*
+    (``followers``: joint -> (leader, multiplier)). With a high gain on the inner-finger joints each pad stays
+    parallel to the palm under contact loads.
 
     The action is the commanded finger angle [rad], 0 (open) ... 0.8 (closed).
     """
@@ -196,8 +206,15 @@ class MimicGripperPositionAction(ActionTerm):
         if list(found) != names:
             raise ValueError(f"expected joints {names}, found {found}")
         self._joint_ids = ids
+        weak = [j for j, f in zip(names, self._asset.data.joint_effort_limits[0, ids].tolist()) if f <= 0.0]
+        if weak:  # a USD converted with PhysX mimic joints: their drives get no force, the targets do nothing
+            raise ValueError(f"gripper joints {weak} have no drive force; reconvert the robot (scripts/convert_urdf.py)")
         n_driven = len(cfg.driven_joints)
         self._n_driven = n_driven
+        stiffness = self._asset.data.joint_stiffness[:, ids[:n_driven]]
+        if not torch.all(stiffness > cfg.squeeze_gain):
+            raise ValueError(f"outer knuckle stiffness {stiffness[0].tolist()} must exceed squeeze_gain {cfg.squeeze_gain}")
+        self._squeeze_ratio = cfg.squeeze_gain / stiffness  # [num_envs, n_driven]
         leader_index = [cfg.driven_joints.index(leader) for leader, _ in cfg.followers.values()]
         self._leader_ids = [ids[i] for i in leader_index]
         self._multipliers = torch.tensor([m for _, m in cfg.followers.values()], device=self.device)
@@ -222,7 +239,9 @@ class MimicGripperPositionAction(ActionTerm):
         self._processed_actions[:] = torch.clamp(actions, self.cfg.min_angle, self.cfg.max_angle)
 
     def apply_actions(self):
-        self._targets[:, : self._n_driven] = self._processed_actions
+        driven = self._asset.data.joint_pos[:, self._joint_ids[: self._n_driven]]
+        mean = driven.mean(dim=1, keepdim=True)
+        self._targets[:, : self._n_driven] = mean + self._squeeze_ratio * (self._processed_actions - mean)
         leader_angle = self._asset.data.joint_pos[:, self._leader_ids]
         self._targets[:, self._n_driven :] = leader_angle * self._multipliers
         self._asset.set_joint_position_target(self._targets, joint_ids=self._joint_ids)
@@ -237,7 +256,10 @@ class MimicGripperPositionActionCfg(ActionTermCfg):
     class_type: type[ActionTerm] = MimicGripperPositionAction
 
     driven_joints: list[str] = MISSING
-    """Joints that all receive the commanded angle (the two outer knuckles)."""
+    """The two outer knuckles: squeezed together towards the commanded angle, kept symmetric."""
+    squeeze_gain: float = 4.0
+    """[Nm/rad] torque on each outer knuckle per radian of (command - mean finger angle); must be below the
+    knuckles' actuator stiffness, which sets how stiffly the fingers are kept symmetric."""
     followers: dict[str, tuple[str, float]] = MISSING
     """Follower joint -> (driven joint it follows, multiplier)."""
     min_angle: float = 0.0

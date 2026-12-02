@@ -6,7 +6,11 @@ Settings that matter for this robot:
   * merge_fixed_joints=False  keeps frames such as ``ur5e_tool0`` / ``ur5e_flange`` (the
     default would collapse them and break name-based lookups).
   * fix_base=True             welds ``world_anchor`` (the root of the virtual base joints) to the world.
-  * mimic parsing on          the 5 Robotiq mimic joints become PhysX mimic joints.
+  * mimic parsing off         the 5 Robotiq mimic joints become ordinary driven joints. The coupling is done by
+                              ``MimicGripperPositionAction`` (position targets per finger). As PhysX mimic joints
+                              they would be soft springs to ``finger_joint`` and the importer gives them a drive
+                              force limit of 0: under a grasp the far finger stops short and both pads fold back
+                              to their joint limits.
   * joint drives are zeroed   actuator gains come from the ArticulationCfg at spawn time.
 """
 
@@ -22,10 +26,6 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("--urdf", type=Path, default=None, help="input URDF (default: assets/steve/urdf/steve_holonomic.urdf)")
 parser.add_argument("--usd", type=Path, default=None,
                     help="output USD (default: assets/steve/usd/holonomic/steve_holonomic.usd)")
-parser.add_argument("--mimic-freq", type=float, default=200.0,
-                    help="PhysX mimic-joint natural frequency [rad/s] (importer default 25)")
-parser.add_argument("--mimic-damping-ratio", type=float, default=1.0,
-                    help="PhysX mimic-joint damping ratio (importer default 0.005)")
 parser.add_argument(
     "--merge-fixed", action="store_true", help="merge links joined by fixed joints (importer default)"
 )
@@ -38,27 +38,12 @@ from isaaclab.sim.converters import UrdfConverter, UrdfConverterCfg  # noqa: E40
 from steve_il import HOLONOMIC_URDF_PATH, HOLONOMIC_USD_PATH  # noqa: E402
 
 
-def tune_mimic_joints(usd_path: Path, natural_frequency: float, damping_ratio: float) -> int:
-    """Stiffen the PhysX mimic constraints written by the importer.
-
-    The importer leaves naturalFrequency=25 / dampingRatio=0.005. The constraint stiffness
-    scales with link inertia; the gripper links are very light, so with the defaults the inner
-    fingers sag 0.06-0.13 rad off finger_joint under gravity. 200 rad/s, critically damped,
-    brings that to ~0 without jitter at 120 Hz.
-    """
+def count_mimic_joints(usd_path: Path) -> int:
+    """PhysX mimic joints in the written USD (expected: none)."""
     from pxr import Usd
 
     stage = Usd.Stage.Open(str(usd_path))
-    count = 0
-    for prim in stage.Traverse():
-        for schema in prim.GetAppliedSchemas():
-            if schema.startswith("PhysxMimicJointAPI:"):
-                axis = schema.split(":")[1]
-                prim.GetAttribute(f"physxMimicJoint:{axis}:naturalFrequency").Set(natural_frequency)
-                prim.GetAttribute(f"physxMimicJoint:{axis}:dampingRatio").Set(damping_ratio)
-                count += 1
-    stage.GetRootLayer().Save()
-    return count
+    return sum(s.startswith("PhysxMimicJointAPI") for prim in stage.Traverse() for s in prim.GetAppliedSchemas())
 
 
 def main() -> None:
@@ -71,9 +56,9 @@ def main() -> None:
         usd_file_name=usd.name,
         fix_base=True,  # welds world_anchor to the world
         merge_fixed_joints=args.merge_fixed,
-        # Isaac Lab forwards this flag to the importer's set_parse_mimic(): True = import <mimic>
-        # as PhysX mimic joints (the flag name is misleading; False silently drops the coupling).
-        convert_mimic_joints_to_normal_joints=True,
+        # Isaac Lab forwards this flag to the importer's set_parse_mimic() (the name is misleading): True would
+        # import <mimic> as PhysX mimic joints; False gives ordinary joints, coupled by MimicGripperPositionAction
+        convert_mimic_joints_to_normal_joints=False,
         self_collision=False,
         collider_type="convex_hull",
         force_usd_conversion=True,
@@ -84,8 +69,10 @@ def main() -> None:
         ),
     )
     converter = UrdfConverter(cfg)
-    n_mimic = tune_mimic_joints(Path(converter.usd_path), args.mimic_freq, args.mimic_damping_ratio)
-    print(f"[convert_urdf] {urdf} -> {converter.usd_path} (mimic joints tuned: {n_mimic})", flush=True)
+    n_mimic = count_mimic_joints(Path(converter.usd_path))
+    if n_mimic:
+        raise RuntimeError(f"{n_mimic} PhysX mimic joints in {converter.usd_path}; expected none")
+    print(f"[convert_urdf] {urdf} -> {converter.usd_path} (no mimic joints)", flush=True)
 
 
 if __name__ == "__main__":

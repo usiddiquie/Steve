@@ -15,10 +15,13 @@ from isaaclab.assets import ArticulationCfg
 from steve_il import HOLONOMIC_USD_PATH
 from steve_il.robots import steve_names as n
 
-# Gripper (see MimicGripperPositionAction): the two outer knuckles are driven and set the squeeze force of each
-# finger; the inner-finger joints hold the pads parallel to the palm; the inner knuckles just follow.
-GRIPPER_STIFFNESS = 4.0  # [Nm/rad] outer knuckles: with a ~0.3 rad error the pads press ~10-20 N
-GRIPPER_DAMPING = 0.3
+# Gripper (see MimicGripperPositionAction): the two outer knuckles are driven: a soft squeeze towards the command
+# (GRIPPER_SQUEEZE) and a stiff pull keeping the fingers symmetric (their actuator stiffness, GRIPPER_STIFFNESS);
+# the inner-finger joints hold the pads parallel to the palm; the inner knuckles just follow.
+# 4 Nm/rad let a 0.1 kg cube creep out of the (parallel) pads while carried; 15 holds it within ~1 mm
+GRIPPER_SQUEEZE = 15.0  # [Nm/rad] squeeze per rad of (command - mean finger angle)
+GRIPPER_STIFFNESS = 1000.0  # [Nm/rad] outer knuckles: finger against finger (the real fingers share one motor)
+GRIPPER_DAMPING = 2.0
 GRIPPER_INNER_FINGER_STIFFNESS = 300.0
 GRIPPER_INNER_FINGER_DAMPING = 15.0
 GRIPPER_KNUCKLE_STIFFNESS = 20.0

@@ -2,10 +2,10 @@
 
 The pad centre distance as a function of the driven ``finger_joint`` angle was measured in the
 simulator by ramping the finger target from 0 to 0.8 rad with nothing between the pads (the
-four-bar linkage is imported as mimic joints, so there is no closed form to rely on). The pick
+four-bar linkage is six separate joints in the model, so there is no closed form to rely on). The pick
 controller uses it to close quickly to just before the pads should touch an object of known width and
 only then ramp slowly, so the object is not shoved: the finger target ramps (fast, then slowly) to ``GRIP_TARGET``;
-with the low actuator gain of the outer knuckles (``steve_cfg``) this holds the object with a moderate, roughly
+with the squeeze gain of the outer knuckles (``steve_cfg.GRIPPER_SQUEEZE``) this holds the object with a roughly
 constant force (see ``MimicGripperPositionAction``).
 """
 
@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import numpy as np
 
-# finger_joint targets [rad]. The squeeze force of each finger is gain * (target - angle), so a fixed, large target
-# with a low actuator gain gives a roughly constant force whatever angle the finger stops at
+# finger_joint targets [rad]. The squeeze torque is gain * (target - angle), so a fixed, large target gives a roughly
+# constant force whatever angle the fingers stop at
 GRIP_OPEN = 0.0
 GRIP_TARGET = 0.75  # while holding
 GRIP_PRE_CLOSE = 0.15  # close quickly to this far before the expected contact angle ...

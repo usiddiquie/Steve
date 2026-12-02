@@ -30,7 +30,7 @@ parser.add_argument("--seed", type=int, default=0, help="seed of the first episo
 parser.add_argument("--video-dir", type=Path, default=None, help="where to write the MP4s (default logs/videos)")
 parser.add_argument("--no-video", action="store_true")
 parser.add_argument("--max-time", type=float, default=60.0, help="[s] per episode")
-parser.add_argument("--trace", action="store_true", help="print the TCP's distance to its goal every 0.5 s (approach, place)")
+parser.add_argument("--trace", action="store_true", help="print the cube in the hand and the fingers (closing, lift, carry), the TCP to its goal (approach, place)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if not args.no_video:
@@ -80,6 +80,8 @@ class Episode:
         self.device = env.device
         self.robot = env.scene["robot"]
         self.cube = env.scene["cube"]
+        self.tool_id = self.robot.find_bodies("ur5e_tool0")[0][0]
+        self.finger_ids = self.robot.find_joints([n.GRIPPER_DRIVEN_JOINT, "right_outer_knuckle_joint"], preserve_order=True)[0]
         self.origin = env.scene.env_origins[0]
         self.sc = pps.sample_scenario(np.random.default_rng(seed))
         self.obs = None
@@ -100,6 +102,12 @@ class Episode:
 
     def cube_pose(self) -> np.ndarray:
         return self.obs["privileged"]["cube_pose"][0].cpu().numpy().astype(float)
+
+    def cube_in_hand(self) -> np.ndarray:
+        """Where the cube is in the ``ur5e_tool0`` frame [m], from the simulator's poses (not the planner's model)."""
+        tool = self.robot.data.body_pose_w[0, self.tool_id].cpu().numpy().astype(float)
+        cube = self.cube.data.root_pos_w[0].cpu().numpy().astype(float)
+        return geo.quat_rotate(geo.quat_conj(tool[3:]), cube - tool[:3])
 
     def step(self, twist, arm_target, grip: float, text: list[str] | None = None) -> None:
         act = torch.zeros(1, ACTION_DIM, device=self.device)
@@ -186,13 +194,23 @@ class Episode:
             self.grip = grip
             log["twist"].append(np.asarray(cmd.base_twist, dtype=float))
             log.setdefault("twist_phase", []).append(phase)
+            if args.trace and phase in (wbc.CLOSING, wbc.LIFT, wbc.CARRY) and round(self.t / self.dt) % 6 == 0:
+                tool = self.robot.data.body_pose_w[0, self.tool_id].cpu().numpy().astype(float)
+                cq = self.cube.data.root_quat_w[0].cpu().numpy().astype(float)
+                rel_yaw = np.degrees(geo.wrap_angle(4 * (geo.quat_to_yaw(cq) - geo.quat_to_yaw(tool[3:])))) / 4
+                fingers = self.robot.data.joint_pos[0, self.finger_ids].cpu().numpy()
+                print(f"  t {self.t:5.1f} {phase:8s} cube in tool0 [mm] {np.round(self.cube_in_hand() * 1000, 1)} "
+                      f"cube yaw to tool (mod 90) {rel_yaw:+5.1f} deg fingers {np.round(fingers, 3)} grip cmd {grip:.2f}", flush=True)
             if args.trace and phase in (wbc.PLACE, wbc.APPROACH) and round(self.t / self.dt) % 15 == 0:
                 d = cmd.tcp[:3] - cmd.goal[:3]
                 print(f"  t {self.t:5.1f} {phase:8s} tcp-goal xy {np.hypot(d[0], d[1]) * 1000:6.1f} mm z {d[2] * 1000:+6.1f} mm "
                       f"yaw {np.degrees(wbc.yaw_error(cmd.tcp[3:], cmd.goal[3:])):5.1f} deg goal z {cmd.goal[2]:.3f} "
                       f"twist {np.round(cmd.base_twist, 2)} w {({k: round(v, 3) for k, v in cmd.weights.items()} if cmd.weights else '')}", flush=True)
             if phase in (wbc.CARRY, wbc.PLACE):  # how far the cube moves in the hand while it is carried
-                log["cube_in_hand"].append(geo.quat_rotate(geo.quat_conj(cmd.tcp[3:]), self.cube_pose()[:3] - cmd.tcp[:3]))
+                log["cube_in_hand"].append(self.cube_in_hand())
+            if phase == wbc.CARRY:  # tool tilt from straight down, TCP height
+                log.setdefault("carry_tcp", []).append((float(np.arccos(np.clip(-geo.quat_rotate(cmd.tcp[3:], np.array([0.0, 0.0, 1.0]))[2], -1, 1))),
+                                                        float(cmd.tcp[2])))
             tw = cmd.base_twist
             self.step(cmd.base_twist, cmd.arm_target, grip, [
                 f"phase {phase}",
@@ -219,6 +237,8 @@ class Episode:
         log["max_acc"] = float((np.hypot(*np.diff(tw[:, :2], axis=0).T) / self.dt).max())
         hand = np.array(log["cube_in_hand"])
         log["slip"] = float(np.linalg.norm(hand - hand[0], axis=1).max()) if len(hand) else 0.0
+        carry = np.array(log.get("carry_tcp", [(0.0, np.nan)]))
+        log["carry_tilt"], log["carry_low"] = float(carry[:, 0].max()), float(carry[:, 1].min())
         return log
 
 
@@ -259,7 +279,8 @@ def main() -> int:
                   f"/ {np.degrees(r['yaw_err']):.1f} deg off the target, {r['height_err'] * 1000:+.0f} mm high, tilted "
                   f"{np.degrees(r['tilt']):.1f} deg; phases from [s]: {phases}; stall resets {r['stall_resets']}; "
                   f"base max {r['max_speed']:.2f} m/s, {r['max_turn']:.2f} rad/s, {r['max_acc']:.1f} m/s^2; "
-                  f"cube slipped {r['slip'] * 1000:.0f} mm in the hand; "
+                  f"cube slipped {r['slip'] * 1000:.0f} mm in the hand; carry: tool tilt max {np.degrees(r['carry_tilt']):.1f} "
+                  f"deg, TCP down to {r['carry_low']:.2f} m; "
                   f"max m/s, rad/s by phase: { {k: (round(a, 2), round(b, 2)) for k, (a, b) in r['max_by_phase'].items()} }; "
                   f"warm solves median {np.median(solve):.1f} ms; {r['time']:.1f} s sim in {r['wall']:.1f} s wall"
                   + ("" if args.no_video else f"; video {path}"), flush=True)

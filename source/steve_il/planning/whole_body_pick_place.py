@@ -9,7 +9,8 @@
 
 Pick: ``WholeBodyPickController`` unchanged (approach through the funnel, close, lift 20 cm). Once the cube is up,
 the controller measures where it sits in the hand (``whole_body_control.held_offset``; the expert may use the true
-cube pose) and latches the TCP pose that puts it at the target, of the four (the cube looks the same every 90
+cube pose) and latches the TCP pose that puts it at the target (measured again when the carry ends: the cube creeps a
+few millimetres in the pads while carried, enough to land it on the table short of the pose), of the four (the cube looks the same every 90
 degrees) the one whose finger-closing line points most nearly away from the base, like the grasp
 (``place_tcp_poses``, ``choose_grasp``). From there ``PlaceTask``:
 
@@ -17,7 +18,7 @@ degrees) the one whose finger-closing line points most nearly away from the base
   front of the place table, facing it); the base is pulled to it by the MPC's joint-target term on the base joints,
   and the TCP goal is ``CARRY_TCP`` relative to it (0.6 m ahead of the base, 0.75 m high, tool down, the wrist
   turned as the place pose needs it once the base is at the waypoint), so the arm keeps one pose while the base
-  drives
+  drives; the pose term counts along the whole plan (``CARRY_SCHEDULE``), so the tool stays level and high
 * place: the goal is the place pose seen through a funnel (15 cm above it while the gripper is off to the side,
   coming down as it gets over it); as in the pick, the base holds near the end and the arm puts the cube down
   (``PLACE_SCHEDULE``)
@@ -49,6 +50,10 @@ CARRY_TCP = np.array([COMFORT_REACH, 0.0, CARRY_HEIGHT, *n.READY_TCP_QUAT])  # b
 # placing: the pose term counts more along the plan than in the pick's approach (0.02), so the plan gets there early
 # instead of at the end of every horizon; the base is already in front of the table, its path needs no shaping
 PLACE_SCHEDULE = wbc.WeightSchedule(non_terminal_far=0.1)
+# carrying: the goal is the carrot, which moves with the base; with the pick's "far" weights (pose term at the end of
+# the plan only, weak orientation) the plan let the tool tip 35 deg and ride 20 cm low, and the cube clipped the edge
+# of the place table. Track the pose along the whole plan, orientation as near the grasp
+CARRY_SCHEDULE = wbc.WeightSchedule(orientation_far=2000.0, non_terminal_far=0.3)
 # joint-target weight pulling the base to the carrot (base_hold near the grasp: 1000). Pulling it to the waypoint
 # itself instead, metres away, overrides cuRobo's (soft) velocity limits: 2.4 m/s, 3.3 rad/s, the cube flies off.
 CARRY_BASE_WEIGHT = 50.0
@@ -73,6 +78,11 @@ class WholeBodyPickPlaceController(WholeBodyPickController):
         self.held = None
         return grasp
 
+    def _place_candidates(self, tcp, cube_pose) -> np.ndarray:
+        """The four TCP place poses [4, 7] for the cube where it sits in the hand now."""
+        self.held = wbc.held_offset(tcp, np.asarray(cube_pose, dtype=float))
+        return wbc.place_tcp_poses(self.place_xyz, self.place_yaw, *self.held)
+
     @property
     def place_pose(self) -> np.ndarray | None:
         """The latched TCP place pose [7] (None until the cube is lifted)."""
@@ -90,9 +100,9 @@ class WholeBodyPickPlaceController(WholeBodyPickController):
                 return self._track(q, tcp, speed, goal, d, task.phase)
             if cube_pose is None:
                 raise ValueError("act() needs the measured cube pose once the cube is lifted")
-            self.held = wbc.held_offset(tcp, np.asarray(cube_pose, dtype=float))
-            cands = wbc.place_tcp_poses(self.place_xyz, self.place_yaw, *self.held)
-            place = cands[wbc.choose_grasp(cands, self.carry.waypoint)]
+            cands = self._place_candidates(tcp, cube_pose)
+            self._place_index = wbc.choose_grasp(cands, self.carry.waypoint)
+            place = cands[self._place_index]
             # carry with the wrist already turned the way the place pose needs it at the waypoint
             turn = geo.wrap_angle(grasps.closing_yaw_of(place[3:]) - self.carry.waypoint[2])
             tcp_offset = np.array([*CARRY_TCP[:3], *grasps.topdown_quat(turn)])
@@ -100,8 +110,13 @@ class WholeBodyPickPlaceController(WholeBodyPickController):
             self.stall = wbc.StallDetector()
         self._set_contact(False)
         task = self.place_task
+        if task.phase == wbc.CARRY and task.carry.arrived(base_xy_yaw):  # measure the cube in the hand again
+            if cube_pose is None:
+                raise ValueError("act() needs the measured cube pose once the cube is lifted")
+            task.place = self._place_candidates(tcp, cube_pose)[self._place_index]
         goal = task.step(base_xy_yaw, tcp, speed, self.dt)
         d = task.funnel.offset(tcp, task.place) if task.phase in (wbc.CARRY, wbc.PLACE) else 0.0
         if task.phase == wbc.CARRY:  # base and TCP both go for the carrot: the base drives, the arm keeps its pose
-            return self._track(q, tcp, speed, goal, d, task.phase, task.carry.carrot(base_xy_yaw), CARRY_BASE_WEIGHT)
+            return self._track(q, tcp, speed, goal, d, task.phase, task.carry.carrot(base_xy_yaw), CARRY_BASE_WEIGHT,
+                               CARRY_SCHEDULE)
         return self._track(q, tcp, speed, goal, d, task.phase, schedule=PLACE_SCHEDULE)

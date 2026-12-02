@@ -24,7 +24,7 @@ from isaaclab.utils import configclass
 import steve_il.mdp as mdp
 from steve_il.robots import base_limits as lim
 from steve_il.robots import steve_names as n
-from steve_il.robots.steve_cfg import GRIPPER_DRIVEN, GRIPPER_FOLLOWERS, STEVE_HOLONOMIC_CFG
+from steve_il.robots.steve_cfg import GRIPPER_DRIVEN, GRIPPER_FOLLOWERS, GRIPPER_SQUEEZE, STEVE_HOLONOMIC_CFG
 
 ACTION_DIM = 10
 BASE = slice(0, 3)
@@ -58,6 +58,7 @@ class ActionsCfg:
         asset_name="robot",
         driven_joints=list(GRIPPER_DRIVEN),
         followers=GRIPPER_FOLLOWERS,
+        squeeze_gain=GRIPPER_SQUEEZE,
     )
 
 
