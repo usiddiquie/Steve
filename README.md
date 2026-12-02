@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (82 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (93 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -63,7 +63,8 @@ source/steve_il/
                    base_limits, base_response (swerve base response model, pure torch)
   mdp/             actions (base twist -> virtual joints via the response model; per-finger gripper), observations
   envs/            steve_env_cfg (robot alone, action layout), whole_body_pick_env_cfg (table + cube),
-                   whole_body_scene (sizes and scenario sampler, plain numpy)
+                   whole_body_scene (sizes and scenario sampler, plain numpy), pick_place_scene (room, two tables,
+                   fixed place pose, sampler; plain numpy)
   planning/        whole_body_mpc (cuRobo MPC), whole_body_control (task logic, numpy), whole_body_pick (expert),
                    grasps, geometry, world, server / client (the cuRobo process)
 scripts/           convert_urdf, base_response_check, whole_body_demo
