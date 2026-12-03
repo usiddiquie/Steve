@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (121 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (129 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -50,7 +50,8 @@ $PY scripts/pick_place_demo.py --headless --episodes 3               # pick and 
 $PY scripts/pick_place_demo.py --headless --episodes 30 --no-video   # pass / fail, phase times, base speeds
 $PY scripts/expert_throughput.py --headless --envs 64 --servers 4    # parallel expert episodes per hour (~13 min)
 $PY scripts/collect_expert.py --headless --episodes 100              # expert dataset -> data/pick_place_v1/ (resumable)
- scripts/render_dataset.py --headless --video 3                   # wrist RGB-D images into it, 10 Hz (resumable)
+$PY scripts/render_dataset.py --headless --video 3                   # wrist RGB-D images into it, 10 Hz (resumable)
+$PY scripts/train_fm.py --name v1                                    # flow-matching policy -> outputs/fm/v1/ (~70 min)
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -77,10 +78,12 @@ source/steve_il/
   collect/         episode (one expert episode: gripper schedule, success check; numpy), parallel (N sub-envs,
                    each running its own episodes, one controller each; records them), dataset (HDF5 episodes,
                    index, resumable seeds)
+  policy/          data (10 Hz samples from the dataset, normalisers), model (RGB-D ResNet-18 + 1D U-Net, flow matching)
 scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput,
-                   collect_expert, render_dataset
+                   collect_expert, render_dataset, train_fm
 tools/             derive the URDFs and the cuRobo model
-tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect
+tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect,
+                   test_policy
 ```
 
 ## How it fits together
@@ -142,6 +145,16 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   identical (no lag). The wrist camera is a `TiledCamera` (all sub-envs in one render): ~12x faster than one camera
   per sub-env, the same depth, RGB a little noisier (faint ringing at the image edges), so the policy must see the
   tiled camera too.
+- **Flow-matching policy** (`policy/`, `scripts/train_fm.py`). 10 Hz; step j is recorded row 3j. Observation, 2
+  steps: wrist RGB-D (depth clipped at 2 m; random 116 x 116 crop in training, centre crop otherwise) and the
+  `obs/policy` state (arm joints, gripper joint, base x, y, sin / cos yaw in the room, odometry twist); no privileged
+  state, no goal. Action chunk, 16 steps (8 executed): base twist as the env takes it (mean of the step's 3 rows),
+  arm joint targets relative to the arm joints observed at the chunk start (the expert's target at the step's last
+  row), gripper closed / open. Model (28.6 M parameters): ResNet-18 with GroupNorm on 4 channels, from scratch,
+  spatial softmax (32 keypoints) -> 64 features per image; with the normalised state the condition of a 1D U-Net
+  (128 / 256 / 512, FiLM) over the chunk; linear flow from noise, uniform t, 10 Euler steps. AdamW 1e-4, cosine,
+  batch 64, EMA; the dataset lives on the GPU (no data loader), 25 steps/s on the RTX 4080 SUPER. 5 episodes held
+  out for the validation numbers; the checkpoint to keep is chosen by closed-loop success (eval).
 
 ## Results (seeds 0-29, `--headless --episodes 30 --no-video`)
 | base | success | time to close (median / max) | TCP sideways at close (median / max) |
@@ -175,6 +188,20 @@ Parallel expert (`scripts/expert_throughput.py`, 5 min measured after 90 s, no c
 
 Dataset `pick_place_v1` (seeds 0-99): collected in 9 min with 64 envs on 4 servers, **100/100** successful,
 episodes 30.3 s median (37.4 s max); rendered in 95 s (32 sub-envs, ~970 images/s); 7.2 MB per episode, 0.72 GB.
+
+Policy `outputs/fm/v1_100ep` (`scripts/train_fm.py --name v1_100ep`: 95 train / 5 val episodes, 100k steps, 59 min).
+Sampled chunks against the expert's over the 8 executed steps (EMA weights, centre crop):
+
+| step | val FM loss | val base twist MAE | val arm MAE | val gripper | train FM loss | train arm MAE |
+|---|---|---|---|---|---|---|
+| 2k | 0.097 | 0.070 | 1.98 deg | 96.1 % | 0.070 | 1.72 deg |
+| 10k | 0.083 | 0.054 | 1.48 deg | 97.1 % | 0.038 | 1.00 deg |
+| 30k | 0.128 | 0.050 | 1.31 deg | 97.1 % | 0.021 | 0.46 deg |
+| 100k | 0.283 | 0.052 | 1.27 deg | 97.7 % | 0.010 | 0.20 deg |
+
+The val FM loss rises from 6k steps on while the sampled actions keep improving or hold: the loss also rewards
+calibrated noise, the samples only the mode (as with Diffusion Policy, the validation loss does not pick the
+checkpoint). Train errors are 6x below val: 95 episodes are few, so more data should help more than more steps.
 
 env.step costs the same for 8 or 64 sub-envs; the expert is ~4.3 ms per sub-env and step at 64 (the servers together do ~230 expert
 control steps per second). The failures (seeds 4 and 40 at 16 envs, 21 at 32) repeat exactly

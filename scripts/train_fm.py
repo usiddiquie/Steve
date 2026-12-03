@@ -1,0 +1,192 @@
+"""Train the flow-matching policy on the rendered expert dataset (``policy.data``, ``policy.model``).
+
+    python scripts/train_fm.py                                   # data/pick_place_v1 -> outputs/fm/<time>/
+    python scripts/train_fm.py --steps 2000 --name smoke         # a short run
+
+No Isaac Sim. The whole dataset sits on the GPU (``ChunkDataset``); a batch is drawn there (random samples, random
+116 x 116 crops). A few episodes are held out (``--val-episodes``, chosen by seed) for validation: the
+flow-matching loss and the error of sampled action chunks (EMA weights, over the executed steps: base twist MAE
+in the env's normalised units, arm target MAE relative to the observed joints, gripper open / closed accuracy), the same on as many training samples, to see over-fitting. Checkpoints (EMA weights,
+normalisers, config) every ``--save-every`` steps and at the end; which one is best is decided by closed-loop
+success in the env (eval), not by these numbers. Logs: stdout, ``train.csv`` and TensorBoard in the run directory.
+"""
+
+import argparse
+import copy
+import csv
+import json
+import math
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "source"))
+
+from steve_il.policy import data as pdata  # noqa: E402
+from steve_il.policy.model import FlowMatchingPolicy, PolicyConfig  # noqa: E402
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+parser.add_argument("--data", type=Path, default=ROOT / "data" / "pick_place_v1")
+parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "fm")
+parser.add_argument("--name", default=None, help="run directory name (default: date and time)")
+parser.add_argument("--steps", type=int, default=100_000)
+parser.add_argument("--batch", type=int, default=64)
+parser.add_argument("--lr", type=float, default=1e-4)
+parser.add_argument("--weight-decay", type=float, default=1e-6)
+parser.add_argument("--warmup", type=int, default=500)
+parser.add_argument("--ema-power", type=float, default=0.75, help="EMA decay 1 - (1 + step)^-power, at most 0.9999")
+parser.add_argument("--val-episodes", type=int, default=5)
+parser.add_argument("--val-every", type=int, default=2000)
+parser.add_argument("--save-every", type=int, default=10_000)
+parser.add_argument("--log-every", type=int, default=200)
+parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--device", default="cuda")
+parser.add_argument("--data-device", default=None, help="where the dataset lives (default: --device)")
+args = parser.parse_args()
+
+
+def git_commit() -> str:
+    out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, capture_output=True,
+                           text=True).stdout.strip()
+    return out + ("-dirty" if dirty else "")
+
+
+def split(paths: list[Path], n_val: int, seed: int) -> tuple[list[Path], list[Path]]:
+    order = np.random.default_rng(seed).permutation(len(paths))
+    val = sorted(paths[i] for i in order[:n_val])
+    return [p for p in paths if p not in val], val
+
+
+@torch.no_grad()
+def evaluate(policy: FlowMatchingPolicy, data: pdata.ChunkDataset, idx: torch.Tensor, crop: int) -> dict:
+    """Flow-matching loss and sampled-chunk errors on the samples ``idx`` (centre crop, fixed noise)."""
+    policy.eval()
+    g = torch.Generator(device=data.device).manual_seed(0)
+    torch.manual_seed(0)
+    losses, base, arm, grip = [], [], [], []
+    K = policy.cfg.n_action_steps
+    for chunk in idx.split(256):
+        b = data.batch(chunk, crop, random_crop=False)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=b.images.is_cuda):
+            losses.append(policy.loss(b.images, b.lowdim, b.action).item() * len(chunk))
+            pred = policy.sample(b.images, b.lowdim, generator=g)
+        err = (pred - b.action)[:, :K]
+        base.append(err[..., pdata.BASE].abs().mean(dim=(1, 2)))
+        arm.append(err[..., pdata.ARM].abs().mean(dim=(1, 2)))
+        grip.append(((pred[:, :K, pdata.GRIPPER] > 0.5) == (b.action[:, :K, pdata.GRIPPER] > 0.5)).float().mean(1))
+    policy.train()
+    return {"fm_loss": sum(losses) / len(idx), "base_twist_mae": torch.cat(base).mean().item(),
+            "arm_mae_deg": math.degrees(torch.cat(arm).mean().item()), "grip_acc": torch.cat(grip).mean().item()}
+
+
+def main() -> int:
+    torch.manual_seed(args.seed)
+    dev = torch.device(args.device)
+    data_dev = torch.device(args.data_device or args.device)
+    torch.backends.cudnn.benchmark = True
+    paths = sorted((args.data / "episodes").glob("seed_*.h5"))
+    train_paths, val_paths = split(paths, args.val_episodes, args.seed)
+    run = args.out / (args.name or datetime.now().strftime("%Y%m%d_%H%M%S"))
+    run.mkdir(parents=True, exist_ok=False)
+    cfg = PolicyConfig()
+
+    t0 = time.perf_counter()
+    train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon)
+    val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon)
+    print(f"data: {len(train_paths)} train episodes ({len(train)} steps), {len(val_paths)} val ({len(val)} steps); "
+          f"loaded in {time.perf_counter() - t0:.0f} s", flush=True)
+
+    policy = FlowMatchingPolicy(cfg)
+    policy.lowdim_norm.fit(train.lowdim, "std")
+    policy.action_norm.fit(train.relative_actions(), "minmax")
+    policy.to(dev)
+    ema = copy.deepcopy(policy).eval().requires_grad_(False)
+    n_params = sum(p.numel() for p in policy.parameters())
+    print(f"policy: {n_params / 1e6:.1f} M parameters (encoder {sum(p.numel() for p in policy.encoder.parameters()) / 1e6:.1f} M)",
+          flush=True)
+    meta = {"args": {k: str(v) for k, v in vars(args).items()}, "commit": git_commit(), "config": cfg.to_dict(),
+            "train_episodes": [p.name for p in train_paths], "val_episodes": [p.name for p in val_paths],
+            "dataset_meta": json.loads((args.data / "meta.json").read_text()),
+            "action_scale": policy.action_norm.scale.tolist(), "action_offset": policy.action_norm.offset.tolist()}
+    (run / "run.json").write_text(json.dumps(meta, indent=1))
+
+    decay, no_decay = [], []
+    for name, p in policy.named_parameters():
+        (no_decay if p.ndim < 2 or "norm" in name else decay).append(p)
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay},
+                             {"params": no_decay, "weight_decay": 0.0}], lr=args.lr, betas=(0.95, 0.999))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / args.warmup) * 0.5 * (
+        1 + math.cos(math.pi * min(s, args.steps) / args.steps)))
+
+    from torch.utils.tensorboard import SummaryWriter
+
+    tb = SummaryWriter(run)
+    log = open(run / "train.csv", "w", newline="")
+    log_w = csv.writer(log)
+    log_w.writerow(["step", "split", "fm_loss", "base_twist_mae", "arm_mae_deg", "grip_acc"])
+    gen = torch.Generator(device=data_dev).manual_seed(args.seed)
+    val_idx = torch.arange(len(val), device=data_dev)
+    train_probe = torch.randperm(len(train), generator=torch.Generator().manual_seed(1))[: len(val)].to(data_dev)
+
+    def save(step: int, metrics: dict) -> None:
+        ckpt = ema.checkpoint() | {"step": step, "metrics": metrics}
+        torch.save(ckpt, run / f"ckpt_{step:06d}.pt")
+
+    start, running, metrics = time.perf_counter(), 0.0, {}
+    for step in range(1, args.steps + 1):
+        idx = torch.randint(0, len(train), (args.batch,), device=data_dev, generator=gen)
+        b = train.batch(idx, cfg.crop, random_crop=True, generator=gen)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+            loss = policy.loss(b.images.to(dev, non_blocking=True), b.lowdim.to(dev), b.action.to(dev))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(policy.parameters(), 10.0)
+        opt.step()
+        sched.step()
+        d = min(0.9999, 1 - (1 + step) ** -args.ema_power)
+        with torch.no_grad():
+            for pe, p in zip(ema.parameters(), policy.parameters()):
+                pe.lerp_(p, 1 - d)
+            for be, bp in zip(ema.buffers(), policy.buffers()):
+                be.copy_(bp)
+        running += loss.item() if step % 10 == 0 else 0.0  # .item() syncs: sample the loss every 10 steps
+        if step % args.log_every == 0:
+            mean = running / (args.log_every / 10)
+            running = 0.0
+            rate = step / (time.perf_counter() - start)
+            eta = (args.steps - step) / rate / 60
+            print(f"step {step:6d}  loss {mean:.4f}  grad {grad_norm.item():.2f}  lr {sched.get_last_lr()[0]:.2e}  "
+                  f"{rate:.1f} steps/s  ~{eta:.0f} min left", flush=True)
+            tb.add_scalar("train/loss", mean, step)
+            tb.add_scalar("train/lr", sched.get_last_lr()[0], step)
+        if step % args.val_every == 0 or step == args.steps:
+            metrics = {}
+            for split_name, ds_, ix in (("val", val, val_idx), ("train", train, train_probe)):
+                m = evaluate(ema, ds_, ix, cfg.crop)
+                metrics[split_name] = m
+                log_w.writerow([step, split_name, *(f"{m[k]:.5f}" for k in ("fm_loss", "base_twist_mae", "arm_mae_deg",
+                                                                              "grip_acc"))])
+                for k, v in m.items():
+                    tb.add_scalar(f"{split_name}/{k}", v, step)
+            log.flush()
+            v, t = metrics["val"], metrics["train"]
+            print(f"  [eval {step}] val: fm {v['fm_loss']:.4f}, base twist MAE {v['base_twist_mae']:.3f}, arm MAE "
+                  f"{v['arm_mae_deg']:.2f} deg, grip acc {v['grip_acc']:.3f} | train: fm {t['fm_loss']:.4f}, base "
+                  f"{t['base_twist_mae']:.3f}, arm {t['arm_mae_deg']:.2f} deg, grip {t['grip_acc']:.3f}", flush=True)
+        if step % args.save_every == 0 or step == args.steps:
+            save(step, metrics)  # the metrics of the last validation
+
+    wall = time.perf_counter() - start
+    print(f"done: {args.steps} steps in {wall / 60:.1f} min; checkpoints in {run}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

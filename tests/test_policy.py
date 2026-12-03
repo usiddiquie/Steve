@@ -1,0 +1,157 @@
+"""Policy data and model (torch, CPU; skipped without torch)."""
+
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
+
+try:
+    import torch
+
+    from steve_il.policy import data as pdata
+    from steve_il.policy import model as pmodel
+except ImportError:  # plain python without torch
+    torch = None
+
+
+def fake_episode(n_rows=10, seed=0):
+    """What ``dataset.read_episode`` returns, only the keys the policy reads."""
+    rng = np.random.default_rng(seed)
+    rows = np.arange(0, n_rows, 3)
+    action = rng.uniform(-1, 1, (n_rows, 10)).astype(np.float32)
+    grip = np.zeros(n_rows, np.float32)
+    grip[5:8] = 0.4
+    return {
+        "t": np.arange(n_rows, dtype=np.float32) / 30,
+        "action": action,
+        "expert/arm_target": rng.normal(size=(n_rows, 6)).astype(np.float32),
+        "expert/grip": grip,
+        "obs/policy/arm_joint_pos": rng.normal(size=(n_rows, 6)).astype(np.float32),
+        "obs/policy/gripper_pos": rng.normal(size=(n_rows, 1)).astype(np.float32),
+        "obs/policy/base_pose": rng.normal(size=(n_rows, 3)).astype(np.float32),
+        "obs/policy/base_odom_vel": rng.normal(size=(n_rows, 3)).astype(np.float32),
+        "render/rows": rows.astype(np.int32),
+        "render/wrist_rgb": rng.integers(0, 255, (len(rows), 128, 128, 3), dtype=np.uint8),
+        "render/wrist_depth_mm": rng.integers(0, 3000, (len(rows), 128, 128)).astype(np.uint16),
+        "attrs": {},
+    }
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class TestData(unittest.TestCase):
+    def test_episode_steps(self):
+        e = fake_episode(10)  # rows 0..9 -> steps at rows 0, 3, 6, 9; the last step has one row
+        s = pdata.episode_steps(e)
+        self.assertEqual(s["action"].shape, (4, 10))
+        np.testing.assert_allclose(s["action"][1, :3], e["action"][3:6, :3].mean(0), rtol=1e-6)
+        np.testing.assert_allclose(s["action"][1, 3:9], e["expert/arm_target"][5])  # the step's last row
+        np.testing.assert_allclose(s["action"][3, 3:9], e["expert/arm_target"][9])  # padded with the last row
+        np.testing.assert_allclose(s["action"][3, :3], e["action"][9, :3], rtol=1e-6)
+        np.testing.assert_array_equal(s["action"][:, 9], [0, 1, 1, 0])  # rows 5-7 close
+        np.testing.assert_allclose(s["arm_q"][2], e["obs/policy/arm_joint_pos"][6])
+        yaw = e["obs/policy/base_pose"][3, 2]
+        np.testing.assert_allclose(s["lowdim"][1, 7:11], [*e["obs/policy/base_pose"][3, :2], np.sin(yaw), np.cos(yaw)],
+                                   rtol=1e-6)
+        self.assertEqual(s["lowdim"].shape, (4, pdata.LOWDIM_DIM))
+
+    def test_chunk_indices(self):
+        o, a = pdata.chunk_indices(5, 2, 4)
+        np.testing.assert_array_equal(o[0], [0, 0])
+        np.testing.assert_array_equal(o[3], [2, 3])
+        np.testing.assert_array_equal(a[3], [3, 4, 4, 4])
+
+    def test_relative_round_trip(self):
+        a = torch.randn(2, 4, 10)
+        q = torch.randn(2, 6)
+        r = pdata.relative(a, q)
+        torch.testing.assert_close(r[:, :, 3:9], a[:, :, 3:9] - q[:, None])
+        torch.testing.assert_close(r[..., :3], a[..., :3])
+        torch.testing.assert_close(pdata.absolute(r, q), a)
+
+    def test_image_tensor(self):
+        rgb = torch.tensor([[[[255, 0, 0]]]], dtype=torch.uint8)
+        x = pdata.image_tensor(rgb, torch.tensor([[[1000]]]))
+        self.assertEqual(x.shape, (1, 4, 1, 1))
+        torch.testing.assert_close(x[0, :, 0, 0], torch.tensor([1.0, -1.0, -1.0, 0.0]))
+        far = pdata.image_tensor(rgb, torch.tensor([[[0]]]))  # no hit = far
+        self.assertEqual(far[0, 3, 0, 0].item(), 1.0)
+
+    def test_normalizer(self):
+        x = torch.randn(100, 3) * torch.tensor([1.0, 5.0, 0.0]) + 2
+        for mode in ("minmax", "std"):
+            n = pdata.Normalizer(3).fit(x, mode)
+            torch.testing.assert_close(n.inverse(n(x)), x)
+        n = pdata.Normalizer(3).fit(x, "minmax")
+        self.assertAlmostEqual(n(x)[:, 0].max().item(), 1.0, places=5)
+        self.assertAlmostEqual(n(x)[:, 0].min().item(), -1.0, places=5)
+
+    def test_chunk_dataset(self):
+        from steve_il.collect import dataset as ds
+
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(ds, "read_episode",
+                                                                            side_effect=lambda p: fake_episode(10, int(Path(p).stem))):
+            data = pdata.ChunkDataset([Path(d) / "0", Path(d) / "1"], horizon=4)
+        self.assertEqual(len(data), 8)
+        b = data.batch(torch.tensor([5, 7]), crop=116, random_crop=True)
+        self.assertEqual(b.images.shape, (2, 2, 4, 116, 116))
+        self.assertEqual(b.action.shape, (2, 4, 10))
+        s = pdata.episode_steps(fake_episode(10, 1))  # sample 5 = step 1 of episode 1
+        np.testing.assert_allclose(b.action[0, 0, 3:9].numpy(), s["action"][1, 3:9] - s["arm_q"][1], rtol=1e-5)
+        np.testing.assert_allclose(b.lowdim[0, 0].numpy(), s["lowdim"][0])  # previous step
+        centre = data.batch(torch.tensor([4]), crop=116, random_crop=False)
+        rgb = torch.as_tensor(s["rgb"][0, 6:122, 6:122])
+        torch.testing.assert_close(centre.images[0, 1, :3], (rgb.float() / 255 * 2 - 1).movedim(-1, 0))
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class TestModel(unittest.TestCase):
+    def small(self):
+        return pmodel.PolicyConfig(horizon=8, crop=64, down_dims=(32, 64, 128), time_embed=32)
+
+    def test_shapes_and_checkpoint(self):
+        torch.manual_seed(0)
+        policy = pmodel.FlowMatchingPolicy(self.small())
+        images = torch.randn(3, 2, 4, 64, 64)
+        lowdim = torch.randn(3, 2, pdata.LOWDIM_DIM)
+        action = torch.randn(3, 8, pdata.ACTION_DIM)
+        loss = policy.loss(images, lowdim, action)
+        self.assertEqual(loss.shape, ())
+        loss.backward()
+        policy.eval()
+        out = policy.sample(images, lowdim, generator=torch.Generator().manual_seed(1))
+        self.assertEqual(out.shape, (3, 8, pdata.ACTION_DIM))
+        again = pmodel.FlowMatchingPolicy.from_checkpoint(policy.checkpoint()).eval()
+        torch.testing.assert_close(again.sample(images, lowdim, generator=torch.Generator().manual_seed(1)), out)
+
+    def test_learns_a_condition_dependent_chunk(self):
+        """Two observations (different low-dim state), each with its own action chunk: after a short training each
+        one's samples are clearly closer to its own chunk than to the other's."""
+        torch.manual_seed(0)
+        policy = pmodel.FlowMatchingPolicy(pmodel.PolicyConfig(horizon=8, crop=32, down_dims=(32, 64, 128),
+                                                               time_embed=32))
+        images = torch.zeros(2, 2, 4, 32, 32)
+        lowdim = torch.tensor([-1.0, 1.0])[:, None, None].expand(2, 2, pdata.LOWDIM_DIM).clone()
+        ramp = torch.linspace(-0.5, 0.5, 8)[:, None].expand(8, 10)
+        action = torch.stack([ramp, -ramp])
+        policy.lowdim_norm.fit(lowdim, "std")
+        policy.action_norm.fit(action, "minmax")
+        opt = torch.optim.AdamW(policy.parameters(), 2e-3)
+        for _ in range(250):
+            loss = policy.loss(images.repeat(8, 1, 1, 1, 1), lowdim.repeat(8, 1, 1), action.repeat(8, 1, 1))
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        policy.eval()
+        out = policy.sample(images.repeat(4, 1, 1, 1, 1), lowdim.repeat(4, 1, 1),
+                            generator=torch.Generator().manual_seed(0)).reshape(4, 2, 8, 10).mean(0)
+        own = (out - action).abs().mean(dim=(1, 2))
+        other = (out - action.flip(0)).abs().mean(dim=(1, 2))
+        self.assertTrue(bool((own < 0.4 * other).all()), (own, other))
+
+if __name__ == "__main__":
+    unittest.main()
