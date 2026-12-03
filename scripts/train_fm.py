@@ -3,8 +3,9 @@
     python scripts/train_fm.py                                   # data/pick_place_v1 -> outputs/fm/<time>/
     python scripts/train_fm.py --steps 2000 --name smoke         # a short run
 
-No Isaac Sim. The whole dataset sits on the GPU (``ChunkDataset``); a batch is drawn there (random samples, random
-116 x 116 crops). A few episodes are held out (``--val-episodes``, chosen by seed) for validation: the
+No Isaac Sim. The whole dataset sits on the GPU if it fits (``ChunkDataset``; ~24 MB per episode), else in RAM,
+whole frames are gathered there in a background thread and cropped on the GPU; random samples, random 116 x 116
+crops. A few episodes are held out (``--val-episodes``, chosen by seed) for validation: the
 flow-matching loss and the error of sampled action chunks (EMA weights, over the executed steps: base twist MAE
 in the env's normalised units, arm target MAE relative to the observed joints, gripper open / closed accuracy), the same on as many training samples, to see over-fitting. Checkpoints (EMA weights,
 normalisers, config) every ``--save-every`` steps and at the end; which one is best is decided by closed-loop
@@ -16,8 +17,10 @@ import copy
 import csv
 import json
 import math
+import queue
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -47,7 +50,8 @@ parser.add_argument("--save-every", type=int, default=10_000)
 parser.add_argument("--log-every", type=int, default=200)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--device", default="cuda")
-parser.add_argument("--data-device", default=None, help="where the dataset lives (default: --device)")
+parser.add_argument("--data-device", default=None,
+                    help="where the dataset lives (default: --device if it fits, ~24 MB per episode, else cpu)")
 args = parser.parse_args()
 
 
@@ -58,6 +62,29 @@ def git_commit() -> str:
     return out + ("-dirty" if dirty else "")
 
 
+class Prefetcher:
+    """Batches made by ``make`` in a background thread (the CPU gathers the next ones while the GPU trains)."""
+
+    def __init__(self, make, depth: int = 4):
+        self._q: queue.Queue = queue.Queue(maxsize=depth)
+        self._make = make
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            self._q.put(self._make())
+
+    def __call__(self):
+        return self._q.get()
+
+
+def data_device(n_episodes: int) -> str:
+    """The GPU if the images fit in 60 % of it (~24 MB per episode), else the CPU."""
+    if args.device == "cpu" or n_episodes * 24e6 > 0.6 * torch.cuda.get_device_properties(args.device).total_memory:
+        return "cpu"
+    return args.device
+
+
 def split(paths: list[Path], n_val: int, seed: int) -> tuple[list[Path], list[Path]]:
     order = np.random.default_rng(seed).permutation(len(paths))
     val = sorted(paths[i] for i in order[:n_val])
@@ -65,15 +92,16 @@ def split(paths: list[Path], n_val: int, seed: int) -> tuple[list[Path], list[Pa
 
 
 @torch.no_grad()
-def evaluate(policy: FlowMatchingPolicy, data: pdata.ChunkDataset, idx: torch.Tensor, crop: int) -> dict:
+def evaluate(policy: FlowMatchingPolicy, data: pdata.ChunkDataset, idx: torch.Tensor, crop: int,
+             device: torch.device) -> dict:
     """Flow-matching loss and sampled-chunk errors on the samples ``idx`` (centre crop, fixed noise)."""
     policy.eval()
-    g = torch.Generator(device=data.device).manual_seed(0)
+    g = torch.Generator(device=device).manual_seed(0)
     torch.manual_seed(0)
     losses, base, arm, grip = [], [], [], []
     K = policy.cfg.n_action_steps
     for chunk in idx.split(256):
-        b = data.batch(chunk, crop, random_crop=False)
+        b = data.batch(chunk, crop, random_crop=False, device=device)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=b.images.is_cuda):
             losses.append(policy.loss(b.images, b.lowdim, b.action).item() * len(chunk))
             pred = policy.sample(b.images, b.lowdim, generator=g)
@@ -89,7 +117,7 @@ def evaluate(policy: FlowMatchingPolicy, data: pdata.ChunkDataset, idx: torch.Te
 def main() -> int:
     torch.manual_seed(args.seed)
     dev = torch.device(args.device)
-    data_dev = torch.device(args.data_device or args.device)
+    data_dev = torch.device(args.data_device or data_device(len(list((args.data / "episodes").glob("seed_*.h5")))))
     torch.backends.cudnn.benchmark = True
     paths = sorted((args.data / "episodes").glob("seed_*.h5"))
     train_paths, val_paths = split(paths, args.val_episodes, args.seed)
@@ -101,7 +129,7 @@ def main() -> int:
     train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon)
     val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon)
     print(f"data: {len(train_paths)} train episodes ({len(train)} steps), {len(val_paths)} val ({len(val)} steps); "
-          f"loaded in {time.perf_counter() - t0:.0f} s", flush=True)
+          f"loaded to {data_dev} in {time.perf_counter() - t0:.0f} s", flush=True)
 
     policy = FlowMatchingPolicy(cfg)
     policy.lowdim_norm.fit(train.lowdim, "std")
@@ -139,12 +167,16 @@ def main() -> int:
         ckpt = ema.checkpoint() | {"step": step, "metrics": metrics}
         torch.save(ckpt, run / f"ckpt_{step:06d}.pt")
 
+    def make_batch() -> pdata.Batch:
+        idx = torch.randint(0, len(train), (args.batch,), device=data_dev, generator=gen)
+        return train.batch(idx, cfg.crop, random_crop=True, generator=gen, device=dev)
+
+    next_batch = Prefetcher(make_batch) if data_dev != dev else make_batch
     start, running, metrics = time.perf_counter(), 0.0, {}
     for step in range(1, args.steps + 1):
-        idx = torch.randint(0, len(train), (args.batch,), device=data_dev, generator=gen)
-        b = train.batch(idx, cfg.crop, random_crop=True, generator=gen)
+        b = next_batch()
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-            loss = policy.loss(b.images.to(dev, non_blocking=True), b.lowdim.to(dev), b.action.to(dev))
+            loss = policy.loss(b.images, b.lowdim, b.action)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(policy.parameters(), 10.0)
@@ -169,7 +201,7 @@ def main() -> int:
         if step % args.val_every == 0 or step == args.steps:
             metrics = {}
             for split_name, ds_, ix in (("val", val, val_idx), ("train", train, train_probe)):
-                m = evaluate(ema, ds_, ix, cfg.crop)
+                m = evaluate(ema, ds_, ix, cfg.crop, dev)
                 metrics[split_name] = m
                 log_w.writerow([step, split_name, *(f"{m[k]:.5f}" for k in ("fm_loss", "base_twist_mae", "arm_mae_deg",
                                                                               "grip_acc"))])

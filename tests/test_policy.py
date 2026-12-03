@@ -100,8 +100,9 @@ class TestData(unittest.TestCase):
     def test_chunk_dataset(self):
         from steve_il.collect import dataset as ds
 
-        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(ds, "read_episode",
-                                                                            side_effect=lambda p: fake_episode(10, int(Path(p).stem))):
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(ds, "read_episode", side_effect=lambda p: fake_episode(10, int(Path(p).stem))), \
+                unittest.mock.patch.object(pdata.ChunkDataset, "_length", return_value=4):
             data = pdata.ChunkDataset([Path(d) / "0", Path(d) / "1"], horizon=4)
         self.assertEqual(len(data), 8)
         b = data.batch(torch.tensor([5, 7]), crop=116, random_crop=True)

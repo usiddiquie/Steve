@@ -156,7 +156,8 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   row), gripper closed / open. Model (28.6 M parameters): ResNet-18 with GroupNorm on 4 channels, from scratch,
   spatial softmax (32 keypoints) -> 64 features per image; with the normalised state the condition of a 1D U-Net
   (128 / 256 / 512, FiLM) over the chunk; linear flow from noise, uniform t, 10 Euler steps. AdamW 1e-4, cosine,
-  batch 64, EMA; the dataset lives on the GPU (no data loader), 25 steps/s on the RTX 4080 SUPER. 5 episodes held
+  batch 64, EMA; the dataset lives on the GPU if it fits (100 episodes), else in RAM (1000 episodes: 24 GB) with
+  whole frames gathered by a background thread and cropped on the GPU; 25-28 steps/s on the RTX 4080 SUPER either way. 5 episodes held
   out for the validation numbers; the checkpoint to keep is chosen by closed-loop success (eval).
 - **Policy evaluation** (`scripts/eval_policy.py`, `policy/rollout.py`). Seeds from 10000 (never in the dataset), one
   episode per sub-env, all in one wave: reset, settle 0.5 s, the policy, settle 1 s. A chunk is sampled when the

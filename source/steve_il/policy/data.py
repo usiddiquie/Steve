@@ -151,30 +151,44 @@ class ChunkDataset:
                  horizon: int = HORIZON):
         self.paths = [Path(p) for p in paths]
         self.device = torch.device(device)
-        rgb, depth, lowdim, arm_q, action, obs_idx, act_idx, episode = [], [], [], [], [], [], [], []
+        lengths = [self._length(p) for p in self.paths]
+        n = self.n_steps = sum(lengths)
+        H, W = wcam.HEIGHT, wcam.WIDTH
+        dev = self.device
+        # filled episode by episode: loading never holds the images twice
+        self.rgb = torch.empty((n, H, W, 3), dtype=torch.uint8, device=dev)
+        self.depth = torch.empty((n, H, W), dtype=torch.int16, device=dev)
+        self.lowdim = torch.empty((n, LOWDIM_DIM), device=dev)
+        self.arm_q = torch.empty((n, 6), device=dev)
+        self.action = torch.empty((n, ACTION_DIM), device=dev)
+        self.obs_idx = torch.empty((n, obs_horizon), dtype=torch.long, device=dev)
+        self.act_idx = torch.empty((n, horizon), dtype=torch.long, device=dev)
+        self.episode = torch.empty(n, dtype=torch.long, device=dev)
         start = 0
-        for k, p in enumerate(self.paths):
+        for k, (p, T) in enumerate(zip(self.paths, lengths)):
             s = episode_steps(ds.read_episode(p))
-            T = len(s["action"])
+            if len(s["action"]) != T:
+                raise ValueError(f"{p}: {len(s['action'])} steps, expected {T}")
+            if s["depth_mm"].max() > 32767:  # stored as int16 (torch has no uint16 arithmetic)
+                raise ValueError(f"{p}: depth beyond 32.767 m does not fit int16")
             o, a = chunk_indices(T, obs_horizon, horizon)
-            rgb.append(s["rgb"])
-            depth.append(s["depth_mm"].view(np.int16))  # mm < 32768 (depth beyond 32 m saturates below)
-            lowdim.append(s["lowdim"])
-            arm_q.append(s["arm_q"])
-            action.append(s["action"])
-            obs_idx.append(o + start)
-            act_idx.append(a + start)
-            episode.append(np.full(T, k))
+            sl = slice(start, start + T)
+            self.rgb[sl] = torch.from_numpy(s["rgb"])
+            self.depth[sl] = torch.from_numpy(s["depth_mm"].astype(np.int16))
+            self.lowdim[sl] = torch.from_numpy(s["lowdim"])
+            self.arm_q[sl] = torch.from_numpy(s["arm_q"])
+            self.action[sl] = torch.from_numpy(s["action"])
+            self.obs_idx[sl] = torch.from_numpy(o + start)
+            self.act_idx[sl] = torch.from_numpy(a + start)
+            self.episode[sl] = k
             start += T
-        depth_all = np.concatenate(depth)
-        if (depth_all < 0).any():
-            raise ValueError("depth beyond 32.767 m does not fit int16")
-        t = lambda x, dt=None: torch.as_tensor(np.concatenate(x), dtype=dt).to(self.device)  # noqa: E731
-        self.rgb, self.depth = t(rgb), torch.as_tensor(depth_all).to(self.device)
-        self.lowdim, self.arm_q, self.action = t(lowdim), t(arm_q), t(action)
-        self.obs_idx, self.act_idx = t(obs_idx, torch.long), t(act_idx, torch.long)
-        self.episode = t(episode, torch.long)
-        self.n_steps = start
+
+    @staticmethod
+    def _length(path: Path) -> int:
+        import h5py
+
+        with h5py.File(path, "r") as f:
+            return int(f["render/rows"].shape[0])
 
     def __len__(self) -> int:
         return self.n_steps
@@ -184,23 +198,33 @@ class ChunkDataset:
         idx = torch.arange(self.n_steps, device=self.device) if idx is None else idx
         return relative(self.action[self.act_idx[idx]], self.arm_q[idx])
 
-    def batch(self, idx: torch.Tensor, crop: int, random_crop: bool, generator: torch.Generator | None = None) -> Batch:
+    def batch(self, idx: torch.Tensor, crop: int, random_crop: bool, generator: torch.Generator | None = None,
+              device: str | torch.device | None = None) -> Batch:
         """Samples ``idx`` (steps): images cropped to ``crop`` x ``crop`` (random offset per sample, the same for its
-        observation steps; else centred)."""
+        observation steps; else centred). Gathered where the data is, then moved to ``device`` (default: there) as
+        uint8 / int16 and only there turned into floats."""
         idx = idx.to(self.device)
         o = self.obs_idx[idx]  # [B, To]
         B, To = o.shape
-        H, W = self.rgb.shape[1:3]
+        out = torch.device(device) if device is not None else self.device
+        # whole frames where the data is (a row gather, fast on the CPU too), then everything else on ``out``
+        rgb, depth = self.rgb[o.flatten()], self.depth[o.flatten()]
+        lowdim, action = self.lowdim[o], self.relative_actions(idx)
+        if out != self.device:
+            pin = self.device.type == "cpu" and out.type == "cuda"
+            rgb, depth, lowdim, action = (
+                (x.pin_memory() if pin else x).to(out, non_blocking=pin) for x in (rgb, depth, lowdim, action))
+        H, W = rgb.shape[1:3]
         if random_crop:
-            oy = torch.randint(0, H - crop + 1, (B,), device=self.device, generator=generator)
-            ox = torch.randint(0, W - crop + 1, (B,), device=self.device, generator=generator)
+            oy = torch.randint(0, H - crop + 1, (B,), device=self.device, generator=generator).to(out)
+            ox = torch.randint(0, W - crop + 1, (B,), device=self.device, generator=generator).to(out)
         else:
-            oy = torch.full((B,), (H - crop) // 2, device=self.device)
-            ox = torch.full((B,), (W - crop) // 2, device=self.device)
-        r = torch.arange(crop, device=self.device)
+            oy = torch.full((B,), (H - crop) // 2, device=out)
+            ox = torch.full((B,), (W - crop) // 2, device=out)
+        r = torch.arange(crop, device=out)
         rows = (oy[:, None] + r)[:, None, :, None]  # [B, 1, crop, 1]
         cols = (ox[:, None] + r)[:, None, None, :]  # [B, 1, 1, crop]
-        frames = o[:, :, None, None]  # [B, To, 1, 1]
-        rgb = self.rgb[frames, rows, cols]  # [B, To, crop, crop, 3]
-        depth = self.depth[frames, rows, cols].to(torch.int32)
-        return Batch(image_tensor(rgb, depth), self.lowdim[o], self.relative_actions(idx))
+        frames = torch.arange(B * To, device=out).reshape(B, To)[:, :, None, None]
+        rgb = rgb[frames, rows, cols]  # [B, To, crop, crop, 3]
+        depth = depth[frames, rows, cols]
+        return Batch(image_tensor(rgb, depth.to(torch.int32)), lowdim, action)
