@@ -7,7 +7,7 @@
 Expert: ``WholeBodyPickPlaceController`` (approach, close, lift 20 cm, carry, place, open, retreat 10 cm), fed the
 measured base pose, arm joints and (privileged) cube pose every control step (30 Hz). Each episode samples a
 scenario from its seed (``envs/pick_place_scene``: base start, arm start, cube pose); the place pose is fixed.
-Success: after the retreat (and 1 s more), the cube rests on the place table within ``PLACE_TOL`` of the target and
+Success (``collect.episode.outcome``): after the retreat (and 1 s more), the cube rests on the place table within ``PLACE_TOL`` of the target and
 ``PLACE_YAW_TOL`` of its heading (the cube looks the same every 90 degrees), out of the gripper.
 Videos: overview of the room | wrist camera RGB | wrist camera depth (0 - 2 m, turbo colour map), the wrist images
 scaled up from 128 x 128 without smoothing, so every camera pixel shows.
@@ -29,7 +29,7 @@ parser.add_argument("--episodes", type=int, default=3)
 parser.add_argument("--seed", type=int, default=0, help="seed of the first episode (episode i uses seed + i)")
 parser.add_argument("--video-dir", type=Path, default=None, help="where to write the MP4s (default logs/videos)")
 parser.add_argument("--no-video", action="store_true")
-parser.add_argument("--max-time", type=float, default=60.0, help="[s] per episode")
+parser.add_argument("--max-time", type=float, default=60.0, help="[s] of expert time per episode")
 parser.add_argument("--trace", action="store_true", help="print the cube in the hand and the fingers (closing, lift, carry), the TCP to its goal (approach, place)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
@@ -43,6 +43,7 @@ import torch  # noqa: E402
 from isaaclab.envs import ManagerBasedRLEnv  # noqa: E402
 
 from steve_il import PROJECT_ROOT  # noqa: E402
+from steve_il.collect import episode as epi  # noqa: E402
 from steve_il.envs import pick_place_scene as pps  # noqa: E402
 from steve_il.envs.pick_place_env_cfg import (  # noqa: E402
     VIDEO_SIZE,
@@ -55,22 +56,14 @@ from steve_il.envs.pick_place_env_cfg import (  # noqa: E402
 )
 from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER  # noqa: E402
 from steve_il.planning import geometry as geo  # noqa: E402
-from steve_il.planning import grasps  # noqa: E402
 from steve_il.planning import whole_body_control as wbc  # noqa: E402
 from steve_il.planning.client import WholeBodyPickPlaceClient  # noqa: E402
-from steve_il.planning.world import Prim  # noqa: E402
 from steve_il.robots import base_limits as lim  # noqa: E402
-from steve_il.robots import gripper  # noqa: E402
 from steve_il.robots import steve_names as n  # noqa: E402
 from steve_il.robots import wrist_camera as wcam  # noqa: E402
-from steve_il.robots.gripper import GRIP_CLOSE_RATE, GRIP_OPEN, GRIP_PRE_CLOSE, GRIP_TARGET  # noqa: E402
+from steve_il.robots.gripper import GRIP_OPEN  # noqa: E402
 
 BASE_SCALE = np.array(lim.SIM_MAX_SPEED)  # normalised base action 1.0 = this twist (steve_env_cfg.ActionsCfg)
-FAST_CLOSE = 0.5  # [s] close quickly to just before contact ...
-CLOSED_HOLD = 0.5  # [s] ... ramp slowly to GRIP_TARGET, then hold this long before lifting
-PLACE_TOL = 0.03  # [m] success: the cube's centre this close to the target (sideways) ...
-PLACE_YAW_TOL = np.radians(10.0)  # ... its heading this close (modulo 90 degrees) ...
-REST_TOL = 0.01  # [m] ... and resting on the table (centre height)
 
 
 class Episode:
@@ -154,21 +147,17 @@ class Episode:
         pose[:, :3] += self.origin
         self.cube.write_root_pose_to_sim(pose)
         self.cube.write_root_velocity_to_sim(torch.zeros(1, 6, device=self.device))
-        for _ in range(round(0.5 / self.dt)):
+        for _ in range(round(epi.SETTLE_TIME / self.dt)):
             self.step(np.zeros(3), self.sc.arm_start, GRIP_OPEN, ["settling"])
         self.t = 0.0
 
     def run(self, max_time: float) -> dict:
         sc, log = self.sc, self.log
-        cube = Prim(pps.CUBE.name, "box", pps.CUBE.size, self.cube_pose())
-        expected = gripper.finger_angle_for_width(grasps.grasp_width(cube, grasps.topdown_quat(0.0)))
-        pre = expected - GRIP_PRE_CLOSE
-        close_time = FAST_CLOSE + (GRIP_TARGET - pre) / GRIP_CLOSE_RATE + CLOSED_HOLD
-        self.expert.reset([*pps.STATIC_PRIMS, cube], cube, self.base_pose, self.arm_q, pps.TABLE_TOP_Z,
-                          pps.PLACE_XY_YAW, pps.PLACE_WAYPOINT, close_time)
+        cube = epi.cube_prim(self.cube_pose())
+        schedule = epi.GripperSchedule(cube)
+        self.expert.reset(*epi.expert_reset_args(cube, self.base_pose, self.arm_q, schedule.close_time))
         log.update(cube=sc.cube_xy_yaw, start=sc.base_start, phase=wbc.APPROACH, phase_start={wbc.APPROACH: 0.0},
                    stall_resets=0, twist=[], cube_in_hand=[])
-        t_closing = None
         phase = wbc.APPROACH
         while self.t < max_time:
             t0 = time.perf_counter()
@@ -182,14 +171,7 @@ class Episode:
             phase = log["phase"] = cmd.phase
             if phase == wbc.DONE:
                 break
-            if phase == wbc.CLOSING:  # fast to just before contact, then slowly to the holding angle
-                t_closing = 0.0 if t_closing is None else t_closing + self.dt
-                grip = pre * min(t_closing / FAST_CLOSE, 1.0) + max(0.0, t_closing - FAST_CLOSE) * GRIP_CLOSE_RATE
-                grip = min(grip, GRIP_TARGET)
-            elif phase in (wbc.LIFT, wbc.CARRY, wbc.PLACE):
-                grip = GRIP_TARGET
-            else:  # approach, and from opening on
-                grip = GRIP_OPEN
+            grip = schedule.command(phase, self.dt)
             self.prev_target = cmd.arm_target
             self.grip = grip
             log["twist"].append(np.asarray(cmd.base_twist, dtype=float))
@@ -217,16 +199,9 @@ class Episode:
                 f"base twist vx {tw[0]:+.2f} vy {tw[1]:+.2f} m/s  wz {tw[2]:+.2f} rad/s",
                 f"TCP to goal {np.linalg.norm(cmd.tcp[:3] - cmd.goal[:3]) * 100:5.1f} cm",
             ])
-        for _ in range(round(1.0 / self.dt)):  # let it settle, then check where the cube is
+        for _ in range(round(epi.FINAL_SETTLE_TIME / self.dt)):  # let it settle, then check where the cube is
             self.step(np.zeros(3), self.prev_target, getattr(self, "grip", GRIP_OPEN), [f"phase {phase} (settling)"])
-        c = self.cube_pose()
-        target = pps.PickPlaceScenario.place_prim().pose
-        log["place_err"] = float(np.hypot(*(c[:2] - target[:2])))
-        log["yaw_err"] = float(abs(geo.wrap_angle(4 * (geo.quat_to_yaw(c[3:]) - pps.PLACE_XY_YAW[2]))) / 4)
-        log["height_err"] = float(c[2] - target[2])
-        log["tilt"] = float(geo.cube_tilt(c[3:]))
-        log["success"] = (phase == wbc.DONE and log["place_err"] <= PLACE_TOL and log["yaw_err"] <= PLACE_YAW_TOL
-                          and abs(log["height_err"]) <= REST_TOL)
+        log.update(epi.outcome(self.cube_pose(), phase))
         log["time"] = self.t
         tw = np.array(log["twist"])
         log["max_speed"] = float(np.hypot(tw[:, 0], tw[:, 1]).max())

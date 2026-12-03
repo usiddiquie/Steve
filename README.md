@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (106 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (113 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -48,6 +48,7 @@ $PY scripts/whole_body_demo.py --headless --episodes 1 --seed 7 --max-time 60 # 
 $PY scripts/whole_body_demo.py --episodes 1 --seed 7                          # watch it in the viewer
 $PY scripts/pick_place_demo.py --headless --episodes 3               # pick and place: overview + wrist RGB-D videos
 $PY scripts/pick_place_demo.py --headless --episodes 30 --no-video   # pass / fail, phase times, base speeds
+$PY scripts/expert_throughput.py --headless --envs 64 --servers 4    # parallel expert episodes per hour (~13 min)
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -63,17 +64,19 @@ assets/steve/      urdf/  steve_minimal (the robot), steve_holonomic (+ virtual 
 source/steve_il/
   robots/          steve_names (joint / link names, poses), steve_cfg (Isaac Lab articulation), gripper,
                    base_limits, base_response (swerve base response model, pure torch), wrist_camera (RGB-D mount)
-  mdp/             actions (base twist -> virtual joints via the response model; per-finger gripper), observations
+  mdp/             actions (base twist -> virtual joints via the response model; gripper), observations
   envs/            steve_env_cfg (robot alone, action layout), whole_body_pick_env_cfg (table + cube),
                    pick_place_env_cfg (room; policy / privileged observations; wrist and video cameras),
                    whole_body_scene (sizes and scenario sampler, plain numpy), pick_place_scene (room, two tables,
                    fixed place pose, sampler; plain numpy)
   planning/        whole_body_mpc (cuRobo MPC), whole_body_control (task logic, numpy), whole_body_pick (expert),
                    whole_body_pick_place (expert: pick, carry, place),
-                   grasps, geometry, world, server / client (the cuRobo process)
-scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo
+                   grasps, geometry, world, server / client (the cuRobo processes; ExpertPool), mps (CUDA MPS)
+  collect/         episode (one expert episode: gripper schedule, success check; numpy), parallel (N sub-envs,
+                   each running its own episodes, one controller each)
+scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput
 tools/             derive the URDFs and the cuRobo model
-tests/             test_urdf, test_planning, test_base_response
+tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect
 ```
 
 ## How it fits together
@@ -112,6 +115,12 @@ tests/             test_urdf, test_planning, test_base_response
   the place table, the base is pulled to it (joint-target term on the base joints) and the TCP goal is a fixed pose
   relative to it, so the arm keeps one pose while the base drives; place through a funnel, open, retreat 10 cm.
   Ideal base. Wrist RGB-D camera (`robots/wrist_camera.py`) in the videos.
+- **Parallel expert** (`collect/parallel.py`, `planning/client.ExpertPool`, `scripts/expert_throughput.py`). N sub-envs
+  in one Isaac Sim process, each running its own episodes (reset on its own, then the next seed), one pick-place
+  controller per sub-env, spread over K server processes. The cuRobo MPC is GPU-bound: one solve leaves most of the
+  GPU idle, but without MPS solves of different processes never overlap, so 1 or 12 processes top out at the same
+  rate; under a private CUDA MPS daemon (`planning/mps.py`, started and stopped by the pool) 4 processes do ~1.6x
+  more. More servers than 4 add little.
 
 ## Results (seeds 0-29, `--headless --episodes 30 --no-video`)
 | base | success | time to close (median / max) | TCP sideways at close (median / max) |
@@ -131,6 +140,22 @@ the target within 2.5 mm median (5 max), 0.6 deg; in the hand (simulator's poses
 the carry. The carry drives the base at up to 0.8 m/s and 1.0 rad/s (the simulator's limits: 0.8 m/s per axis,
 1.0 rad/s; the planner's own limits, 0.6 m/s and 0.75 rad/s, are soft and the carry's base pull goes past them).
 1.2 s of wall clock per simulated second (one env, no cameras).
+
+Parallel expert (`scripts/expert_throughput.py`, 5 min measured after 90 s, no cameras, no recording; RTX 4080 SUPER):
+
+| envs | servers | MPS | per step: env.step / expert [ms] | env-s per wall-s | episodes / h | success | GPU memory |
+|---|---|---|---|---|---|---|---|
+| 8 | 4 | yes | 36 / 43 | 3.4 | 378 | 32/32 | 4.8 GB |
+| 16 | 1 | no | 37 / 134 | 3.1 | 356 | 31/32 | 4.5 GB |
+| 16 | 4 | yes | 37 / 85 | 4.4 | 496 | 46/48 | 5.6 GB |
+| 16 | 8 | yes | 37 / 76 | 4.7 | 530 | 46/48 | 6.9 GB |
+| 32 | 4 | yes | 39 / 154 | 5.5 | 622 | 57/58 | 7.1 GB |
+| 64 | 4 | yes | 39 / 277 | 6.7 | 758 | 64/64 | 10.3 GB |
+
+env.step costs the same for 8 or 64 sub-envs; the expert is ~4.3 ms per sub-env and step at 64 (the servers together do ~230 expert
+control steps per second). The failures (seeds 4 and 40 at 16 envs, 21 at 32) repeat exactly
+with the same number of sub-envs: the cube slips in the pads while lifted (14 cm up at the carry start instead of
+18) and drops in the carry. 16 envs on 4 servers without MPS crashed once in cuRobo (CUDA illegal memory access).
 
 ## Next
 1. Expert aware of the base: hold the base near the grasp and let the arm correct, no commands inside the deadband.
