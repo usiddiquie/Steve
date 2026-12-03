@@ -15,6 +15,7 @@ try:
 
     from steve_il.policy import data as pdata
     from steve_il.policy import model as pmodel
+    from steve_il.policy import rollout
 except ImportError:  # plain python without torch
     torch = None
 
@@ -80,6 +81,12 @@ class TestData(unittest.TestCase):
         torch.testing.assert_close(x[0, :, 0, 0], torch.tensor([1.0, -1.0, -1.0, 0.0]))
         far = pdata.image_tensor(rgb, torch.tensor([[[0]]]))  # no hit = far
         self.assertEqual(far[0, 3, 0, 0].item(), 1.0)
+
+    def test_depth_mm_tensor_matches_the_dataset(self):
+        from steve_il.collect import dataset as ds
+
+        d = np.array([0.5, 1.2345, np.inf, np.nan, 0.0, 0.0004, 1.0005], dtype=np.float32)
+        np.testing.assert_array_equal(pdata.depth_mm_tensor(torch.as_tensor(d)).numpy(), ds.depth_to_mm(d))
 
     def test_normalizer(self):
         x = torch.randn(100, 3) * torch.tensor([1.0, 5.0, 0.0]) + 2
@@ -152,6 +159,68 @@ class TestModel(unittest.TestCase):
         own = (out - action).abs().mean(dim=(1, 2))
         other = (out - action.flip(0)).abs().mean(dim=(1, 2))
         self.assertTrue(bool((own < 0.4 * other).all()), (own, other))
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class TestRollout(unittest.TestCase):
+    def test_action_queue(self):
+        q = rollout.ActionQueue(n_exec=2, period=3)
+        q.reset(np.zeros(6))
+        self.assertTrue(q.empty)
+        chunk = np.zeros((4, 10))
+        chunk[:, 3:9] = np.arange(1, 5)[:, None] * 0.3  # targets 0.3, 0.6, ...
+        chunk[:, 0] = [0.1, 0.2, 0.3, 0.4]
+        chunk[:, 9] = [0, 1, 1, 1]
+        q.push(chunk)
+        twist, arm, closed = q.pop()
+        np.testing.assert_allclose(arm[:, 0], [0.1, 0.2, 0.3])  # from the observed joints to the first target
+        self.assertEqual(twist[0], 0.1)
+        self.assertFalse(closed)
+        twist, arm, closed = q.pop()
+        np.testing.assert_allclose(arm[:, 0], [0.4, 0.5, 0.6])
+        self.assertTrue(closed)
+        self.assertTrue(q.empty)  # only n_exec of the chunk
+
+    def test_gripper_driver_follows_the_expert(self):
+        from steve_il.collect import episode as epi
+        from steve_il.envs import pick_place_scene as pps
+        from steve_il.planning import whole_body_control as wbc
+
+        sc = pps.sample_scenario(np.random.default_rng(3))
+        schedule = epi.GripperSchedule(sc.cube_prim())
+        driver = rollout.GripperDriver()
+        for _ in range(60):
+            self.assertAlmostEqual(driver.command(True), schedule.command(wbc.CLOSING, rollout.CONTROL_DT))
+        self.assertEqual(driver.command(False), 0.0)
+        self.assertEqual(driver.command(True), 0.0)  # a new close starts from open
+
+    def test_judge(self):
+        from steve_il.envs import pick_place_scene as pps
+
+        start = pps.sample_scenario(np.random.default_rng(0)).cube_prim().pose
+        place = pps.PickPlaceScenario.place_prim().pose
+        j = rollout.Judge(start[2], max_time=5.0)
+        self.assertIsNone(j.update(start, False))
+        lifted = start.copy()
+        lifted[2] += 0.1
+        j.update(lifted, True)
+        self.assertTrue(j.t_picked is not None)
+        j.update(place, True)  # on the target, still held
+        self.assertIsNone(j.over)
+        for _ in range(9):
+            self.assertIsNone(j.update(place, False))
+        self.assertEqual(j.update(place, False), "placed")  # open for 1 s
+        self.assertTrue(j.result(place, False)["success"])
+        self.assertFalse(j.result(place, True)["success"])  # still holding it
+
+        j = rollout.Judge(start[2])
+        floor = start.copy()
+        floor[2] = 0.025
+        self.assertEqual(j.update(floor, False), "dropped")
+        j = rollout.Judge(start[2], max_time=0.3)
+        self.assertEqual([j.update(start, False) for _ in range(3)], [None, None, "timeout"])
+        self.assertFalse(j.result(start, False)["success"])
+
 
 if __name__ == "__main__":
     unittest.main()

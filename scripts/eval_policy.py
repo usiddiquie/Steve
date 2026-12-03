@@ -1,0 +1,292 @@
+"""Closed-loop evaluation of flow-matching policy checkpoints in the pick-place env (``policy.rollout``).
+
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/eval_policy.py --headless --run outputs/fm/v1_100ep --ckpt 10000 100000
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/eval_policy.py --headless --run outputs/fm/v1_100ep --ckpt 100000 \\
+        --episodes 3 --envs 3 --video 3                                                     # MP4s in logs/videos/
+
+Seeds from ``--seed`` (default 10000: the dataset uses 0, 1, 2, ...; these are never in it). Every sub-env runs one
+episode at a time, all of a wave start together: reset to the seed's scenario, settle 0.5 s, the policy (10 Hz:
+two observation steps of wrist RGB-D, centre-cropped, and ``obs/policy`` state; a chunk is sampled when the last
+one's 8 executed steps are used up; ``ActionQueue`` / ``GripperDriver`` turn them into 30 Hz env actions), then a
+final settle of 1 s and the expert's success test with the gripper open. An episode ends when the cube is on the
+target and the gripper has been open for 1 s, when the cube falls off, or at ``--max-time``.
+
+The wrist camera is the tiled one the dataset was rendered with, rendered every control step as in the render pass.
+Results per checkpoint: ``<run>/eval/ckpt_<step>_seeds<a>-<b>.json`` and a summary line.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from collections import Counter, deque
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
+
+from isaaclab.app import AppLauncher  # noqa: E402
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+parser.add_argument("--run", type=Path, required=True, help="training run directory (outputs/fm/<name>)")
+parser.add_argument("--ckpt", nargs="+", default=["last"], help="checkpoint steps, 'last' or 'all'")
+parser.add_argument("--episodes", type=int, default=50)
+parser.add_argument("--seed", type=int, default=10_000, help="first seed")
+parser.add_argument("--envs", type=int, default=50, help="sub-envs (episodes at once)")
+parser.add_argument("--max-time", type=float, default=60.0, help="[s] of policy time per episode")
+parser.add_argument("--flow-steps", type=int, default=None, help="Euler steps (default: the checkpoint's)")
+parser.add_argument("--video", type=int, default=0, help="MP4s of the first K episodes (adds video cameras: few envs)")
+AppLauncher.add_app_launcher_args(parser)
+args = parser.parse_args()
+args.enable_cameras = True
+simulation_app = AppLauncher(args).app
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from isaaclab.envs import ManagerBasedRLEnv  # noqa: E402
+
+from steve_il import PROJECT_ROOT  # noqa: E402
+from steve_il.collect import dataset as ds  # noqa: E402
+from steve_il.collect import episode as epi  # noqa: E402
+from steve_il.envs import pick_place_scene as pps  # noqa: E402
+from steve_il.envs.pick_place_env_cfg import (  # noqa: E402
+    VIDEO_SIZE,
+    VIDEO_VIEWS,
+    WRIST_CAM,
+    PickPlaceEnvCfg,
+    place_video_cameras,
+    with_video_cameras,
+    with_wrist_camera,
+)
+from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER  # noqa: E402
+from steve_il.policy import data as pdata  # noqa: E402
+from steve_il.policy import rollout  # noqa: E402
+from steve_il.policy.model import FlowMatchingPolicy  # noqa: E402
+from steve_il.robots import steve_names as n  # noqa: E402
+from steve_il.robots import wrist_camera as wcam  # noqa: E402
+from steve_il.robots.gripper import GRIP_OPEN  # noqa: E402
+
+SETTLE_STEPS = round(epi.SETTLE_TIME / pdata.POLICY_DT)  # 10 Hz steps
+FINAL_STEPS = round(epi.FINAL_SETTLE_TIME / pdata.POLICY_DT)
+
+
+def checkpoints(run: Path, which: list[str]) -> list[Path]:
+    found = sorted(run.glob("ckpt_*.pt"))
+    if not found:
+        raise SystemExit(f"no checkpoints in {run}")
+    if which == ["all"]:
+        return found
+    out = []
+    for w in which:
+        out.append(found[-1] if w == "last" else run / f"ckpt_{int(w):06d}.pt")
+        if not out[-1].exists():
+            raise SystemExit(f"{out[-1]} does not exist")
+    return out
+
+
+class Evaluator:
+    def __init__(self, env):
+        self.env, self.dev, self.n = env, env.device, env.num_envs
+        self.robot, self.cube, self.cam = env.scene["robot"], env.scene["cube"], env.scene[WRIST_CAM]
+        self.q_ids = self.robot.find_joints(list(n.BASE_PLANAR_JOINTS) + list(n.ARM_JOINTS), preserve_order=True)[0]
+        self.timing = {"env_step": 0.0, "inference": 0.0, "chunks": 0, "control_steps": 0}
+
+    def observe(self, obs) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
+        """Images [N, 4, crop, crop] as the policy was trained on them, low-dim [N, LOWDIM_DIM], arm joints [N, 6]."""
+        c, (H, W) = self.crop, (wcam.HEIGHT, wcam.WIDTH)
+        y0, x0 = (H - c) // 2, (W - c) // 2
+        out = self.cam.data.output
+        rgb = out["rgb"][:, y0:y0 + c, x0:x0 + c, :3]
+        depth = pdata.depth_mm_tensor(out["distance_to_image_plane"][:, y0:y0 + c, x0:x0 + c, 0])
+        p = {k: v.cpu().numpy() for k, v in obs["policy"].items()}
+        low = pdata.lowdim_obs(p["arm_joint_pos"], p["gripper_pos"], p["base_pose"], p["base_odom_vel"])
+        return pdata.image_tensor(rgb, depth), torch.as_tensor(low, device=self.dev), p["arm_joint_pos"].astype(float)
+
+    def reset(self, scenarios: list) -> dict:
+        obs, _ = self.env.reset()
+        ids = torch.arange(len(scenarios), device=self.dev)
+        q = torch.tensor([[*sc.base_start, *sc.arm_start] for sc in scenarios], dtype=torch.float32, device=self.dev)
+        self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), joint_ids=self.q_ids, env_ids=ids)
+        pose = torch.tensor(np.array([sc.cube_prim().pose for sc in scenarios]), dtype=torch.float32, device=self.dev)
+        pose[:, :3] += self.env.scene.env_origins[ids]
+        self.cube.write_root_pose_to_sim(pose, env_ids=ids)
+        self.cube.write_root_velocity_to_sim(torch.zeros(len(scenarios), 6, device=self.dev), env_ids=ids)
+        return obs
+
+    def run_wave(self, policy: FlowMatchingPolicy, seeds: list[int], writers: dict) -> list[dict]:
+        self.crop = policy.cfg.crop
+        To = policy.cfg.obs_horizon
+        N = self.n
+        scen = [pps.sample_scenario(np.random.default_rng(s)) for s in seeds]
+        obs = self.reset(scen)
+        stage = ["settle"] * len(seeds) + ["idle"] * (N - len(seeds))
+        left = [SETTLE_STEPS] * N
+        queue = [rollout.ActionQueue(policy.cfg.n_action_steps) for _ in range(N)]
+        driver = [rollout.GripperDriver() for _ in range(N)]
+        judge: list[rollout.Judge | None] = [None] * N
+        hist = [deque(maxlen=To) for _ in range(N)]
+        closed = [False] * N
+        arm_hold = np.array([sc.arm_start for sc in scen] + [np.zeros(6)] * (N - len(seeds)), dtype=float)
+        chunks = [0] * N
+        results: dict[int, dict] = {}
+        gen = torch.Generator(device=self.dev).manual_seed(0)
+        while any(s in ("settle", "run", "final") for s in stage):
+            img, low, arm_q = self.observe(obs)
+            for i in range(N):
+                if stage[i] == "idle":
+                    arm_hold[i] = arm_q[i]
+                if stage[i] != "run":
+                    continue
+                while len(hist[i]) < To - 1:  # the first step: its observation repeated, as in training
+                    hist[i].append((img[i], low[i]))
+                hist[i].append((img[i], low[i]))
+            need = [i for i in range(N) if stage[i] == "run" and queue[i].empty]
+            if need:
+                t0 = time.perf_counter()
+                images = torch.stack([torch.stack([h[0] for h in hist[i]]) for i in need])
+                lowdim = torch.stack([torch.stack([h[1] for h in hist[i]]) for i in need])
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=images.is_cuda):
+                    chunk = policy.sample(images, lowdim, steps=args.flow_steps, generator=gen)
+                chunk = pdata.absolute(chunk.float().cpu().numpy(), arm_q[need])
+                for j, i in enumerate(need):
+                    queue[i].push(chunk[j])
+                    chunks[i] += 1
+                self.timing["inference"] += time.perf_counter() - t0
+                self.timing["chunks"] += len(need)
+
+            P = ds.RENDER_PERIOD
+            twist = np.zeros((N, 3))
+            arm = np.repeat(arm_hold[:, None], P, axis=1)
+            grip = np.full((N, P), GRIP_OPEN)
+            for i in range(N):
+                if stage[i] == "run":
+                    twist[i], arm[i], closed[i] = queue[i].pop()
+                    arm_hold[i] = arm[i, -1]
+                if stage[i] in ("run", "final"):
+                    grip[i] = [driver[i].command(closed[i]) for _ in range(P)]
+            for k in range(P):
+                act = torch.zeros(N, ACTION_DIM, device=self.dev)
+                act[:, BASE] = torch.as_tensor(np.clip(twist, -1, 1), dtype=torch.float32, device=self.dev)
+                act[:, ARM] = torch.as_tensor(arm[:, k], dtype=torch.float32, device=self.dev)
+                act[:, GRIPPER] = torch.as_tensor(grip[:, k], dtype=torch.float32, device=self.dev)
+                t0 = time.perf_counter()
+                obs, *_ = self.env.step(act)
+                self.timing["env_step"] += time.perf_counter() - t0
+                self.timing["control_steps"] += 1
+                for i, w in writers.items():
+                    if i < len(seeds) and stage[i] != "done":
+                        w.append_data(self.frame(i, seeds[i], stage[i], judge[i], closed[i], chunks[i]))
+
+            cube = obs["privileged"]["cube_pose"].cpu().numpy().astype(float)
+            for i in range(N):
+                if stage[i] == "settle":
+                    left[i] -= 1
+                    if left[i] == 0:
+                        stage[i] = "run"
+                        queue[i].reset(obs["policy"]["arm_joint_pos"][i].cpu().numpy())
+                        judge[i] = rollout.Judge(cube[i, 2], args.max_time)
+                elif stage[i] == "run":
+                    if judge[i].update(cube[i], closed[i]):
+                        stage[i], left[i] = "final", FINAL_STEPS
+                elif stage[i] == "final":
+                    left[i] -= 1
+                    if left[i] == 0:
+                        stage[i] = "done"
+                        results[i] = dict(seed=seeds[i], chunks=chunks[i], **judge[i].result(cube[i], closed[i]))
+        return [results[i] for i in range(len(seeds))]
+
+    def frame(self, i: int, seed: int, stage: str, judge, closed: bool, chunks: int) -> np.ndarray:
+        import cv2
+
+        h = VIDEO_SIZE[1]
+        views = [self.env.scene[name].data.output["rgb"][i, ..., :3].cpu().numpy() for name in VIDEO_VIEWS]
+        out = self.cam.data.output
+        rgb = out["rgb"][i, ..., :3].cpu().numpy()
+        depth = out["distance_to_image_plane"][i, ..., 0].cpu().numpy()
+        depth = np.nan_to_num(depth, nan=wcam.DEPTH_MAX, posinf=wcam.DEPTH_MAX).clip(0.0, wcam.DEPTH_MAX)
+        depth = cv2.applyColorMap((depth / wcam.DEPTH_MAX * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
+        wrist = [cv2.resize(np.ascontiguousarray(im), (h, h), interpolation=cv2.INTER_NEAREST) for im in (rgb, depth)]
+        img = np.ascontiguousarray(np.concatenate([*views, *wrist], axis=1))
+        t = judge.t if judge is not None else 0.0
+        lines = [f"policy  seed {seed}  t={t:5.1f}s  {stage}", f"gripper {'closed' if closed else 'open'}  chunk {chunks}"]
+        for k, line in enumerate(lines):
+            for color, thick in (((0, 0, 0), 3), ((255, 255, 255), 1)):
+                cv2.putText(img, line, (10, 24 + 22 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, thick, cv2.LINE_AA)
+        return img
+
+
+def main() -> int:
+    ckpts = checkpoints(args.run, args.ckpt)
+    cfg = with_wrist_camera(PickPlaceEnvCfg())
+    if args.video:
+        cfg = with_video_cameras(cfg)
+    cfg.scene.num_envs = min(args.envs, args.episodes)
+    env = ManagerBasedRLEnv(cfg)
+    if args.video:
+        place_video_cameras(env)
+    ev = Evaluator(env)
+    seeds = list(range(args.seed, args.seed + args.episodes))
+    out_dir = args.run / "eval"
+    out_dir.mkdir(exist_ok=True)
+    summaries = []
+    for path in ckpts:
+        ckpt = torch.load(path, map_location=env.device, weights_only=True)
+        policy = FlowMatchingPolicy.from_checkpoint(ckpt).to(env.device).eval()
+        start, t_before = time.perf_counter(), dict(ev.timing)
+        results = []
+        for w0 in range(0, len(seeds), ev.n):
+            wave = seeds[w0:w0 + ev.n]
+            writers = {}
+            if args.video and w0 < args.video:
+                import imageio
+
+                vdir = PROJECT_ROOT / "logs" / "videos"
+                vdir.mkdir(parents=True, exist_ok=True)
+                for i in range(min(len(wave), args.video - w0)):
+                    name = f"policy_{args.run.name}_{path.stem}_seed{wave[i]}.mp4"
+                    writers[i] = imageio.get_writer(vdir / name, fps=round(1 / rollout.CONTROL_DT), macro_block_size=1)
+            try:
+                results += ev.run_wave(policy, wave, writers)
+            finally:
+                for w in writers.values():
+                    w.close()
+        wall = time.perf_counter() - start
+        for r in results:
+            print(f"  [{'PASS' if r['success'] else 'FAIL'}] seed {r['seed']}: {r['reason']} after {r['time']:.1f} s, "
+                  f"cube {r['place_err'] * 1000:.0f} mm / {np.degrees(r['yaw_err']):.1f} deg off, picked "
+                  f"{'-' if r['t_picked'] is None else round(r['t_picked'], 1)} s, max lift "
+                  f"{r['max_lift'] * 100:.0f} cm, {r['chunks']} chunks", flush=True)
+        ok = [r for r in results if r["success"]]
+        t = {k: ev.timing[k] - t_before[k] for k in ev.timing}
+        summary = {
+            "checkpoint": path.name, "step": int(ckpt.get("step", -1)), "seeds": [seeds[0], seeds[-1]],
+            "success": len(ok), "episodes": len(results), "picked": sum(r["picked"] for r in results),
+            "reasons": dict(Counter(r["reason"] for r in results)),
+            "time_success_median": float(np.median([r["time"] for r in ok])) if ok else None,
+            "place_err_success_median_mm": float(np.median([r["place_err"] for r in ok]) * 1000) if ok else None,
+            "sampling_ms_per_chunk": 1000 * t["inference"] / max(1, t["chunks"]),
+            "wall_s": wall, "flow_steps": args.flow_steps or policy.cfg.flow_steps,
+        }
+        (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}.json").write_text(
+            json.dumps({"summary": summary, "episodes": results}, indent=1))
+        summaries.append(summary)
+        print(f"EVAL {path.name}: success {len(ok)}/{len(results)}, picked {summary['picked']}/{len(results)}, "
+              f"ends {summary['reasons']}, successes median {summary['time_success_median'] or float('nan'):.1f} s and "
+              f"{summary['place_err_success_median_mm'] or float('nan'):.0f} mm off; {wall / 60:.1f} min wall, "
+              f"env.step {1000 * t['env_step'] / max(1, t['control_steps']):.0f} ms, sampling "
+              f"{1000 * t['inference'] / max(1, t['chunks']):.1f} ms per chunk", flush=True)
+    print("\n" + "\n".join(f"{s['checkpoint']}: {s['success']}/{s['episodes']} ({s['picked']} picked)" for s in summaries))
+    return 0
+
+
+if __name__ == "__main__":
+    code = 1
+    try:
+        code = main()
+    except BaseException:
+        traceback.print_exc()
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)  # Kit's close() can hang

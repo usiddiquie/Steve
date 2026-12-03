@@ -91,6 +91,13 @@ def absolute(action, arm_q):
     return out
 
 
+def depth_mm_tensor(depth_m: torch.Tensor) -> torch.Tensor:
+    """A live camera's depth [m] -> int32 mm as the dataset stores it (``dataset.depth_to_mm``: rounded, no hit 0)."""
+    ok = torch.isfinite(depth_m) & (depth_m > 0)
+    mm = torch.round(torch.nan_to_num(depth_m.double(), nan=0.0, posinf=0.0) * 1000.0).clamp(1, 65534)  # as numpy
+    return torch.where(ok, mm, torch.zeros_like(mm)).to(torch.int32)
+
+
 def image_tensor(rgb: torch.Tensor, depth_mm: torch.Tensor) -> torch.Tensor:
     """uint8 RGB [..., H, W, 3] and uint16 depth [..., H, W] (as int32: torch has no uint16 arithmetic) -> float
     [..., 4, H, W] in [-1, 1]; depth clipped to ``DEPTH_MAX``, no hit = far."""

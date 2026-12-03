@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (129 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (133 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -52,6 +52,8 @@ $PY scripts/expert_throughput.py --headless --envs 64 --servers 4    # parallel 
 $PY scripts/collect_expert.py --headless --episodes 100              # expert dataset -> data/pick_place_v1/ (resumable)
 $PY scripts/render_dataset.py --headless --video 3                   # wrist RGB-D images into it, 10 Hz (resumable)
 $PY scripts/train_fm.py --name v1                                    # flow-matching policy -> outputs/fm/v1/ (~70 min)
+$PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 30000 100000   # closed loop, 50 held-out seeds
+$PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 100000 --episodes 3 --envs 3 --video 3
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -78,9 +80,10 @@ source/steve_il/
   collect/         episode (one expert episode: gripper schedule, success check; numpy), parallel (N sub-envs,
                    each running its own episodes, one controller each; records them), dataset (HDF5 episodes,
                    index, resumable seeds)
-  policy/          data (10 Hz samples from the dataset, normalisers), model (RGB-D ResNet-18 + 1D U-Net, flow matching)
+  policy/          data (10 Hz samples from the dataset, normalisers), model (RGB-D ResNet-18 + 1D U-Net, flow matching),
+                   rollout (10 Hz chunks -> 30 Hz env actions, gripper driver, episode judge; numpy)
 scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput,
-                   collect_expert, render_dataset, train_fm
+                   collect_expert, render_dataset, train_fm, eval_policy
 tools/             derive the URDFs and the cuRobo model
 tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect,
                    test_policy
@@ -155,6 +158,14 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   (128 / 256 / 512, FiLM) over the chunk; linear flow from noise, uniform t, 10 Euler steps. AdamW 1e-4, cosine,
   batch 64, EMA; the dataset lives on the GPU (no data loader), 25 steps/s on the RTX 4080 SUPER. 5 episodes held
   out for the validation numbers; the checkpoint to keep is chosen by closed-loop success (eval).
+- **Policy evaluation** (`scripts/eval_policy.py`, `policy/rollout.py`). Seeds from 10000 (never in the dataset), one
+  episode per sub-env, all in one wave: reset, settle 0.5 s, the policy, settle 1 s. A chunk is sampled when the
+  last one's 8 steps are used up; within a 10 Hz step the arm target moves linearly from the last target to the new
+  one over the 3 control steps, the twist is held; gripper "closed" runs the expert's closing profile for the
+  (fixed-size) cube, like a Robotiq given a speed. Live images go through the dataset's quantisation (depth in mm)
+  and the centre crop; from a training seed's start state the live observation equals the dataset's (state exactly,
+  RGB within the renderer's noise) and so do the sampled chunks. Ends: placed (expert's success test) and the
+  gripper open for 1 s, the cube below the table top, or 60 s. Success: the expert's test with the gripper open.
 
 ## Results (seeds 0-29, `--headless --episodes 30 --no-video`)
 | base | success | time to close (median / max) | TCP sideways at close (median / max) |
@@ -202,6 +213,22 @@ Sampled chunks against the expert's over the 8 executed steps (EMA weights, cent
 The val FM loss rises from 6k steps on while the sampled actions keep improving or hold: the loss also rewards
 calibrated noise, the samples only the mode (as with Diffusion Policy, the validation loss does not pick the
 checkpoint). Train errors are 6x below val: 95 episodes are few, so more data should help more than more steps.
+
+Closed loop (`scripts/eval_policy.py`), policy `v1_100ep`:
+
+| checkpoint | training seeds 0-9 | held-out seeds 10000-10049 | picked (held-out) |
+|---|---|---|---|
+| 10k | 0/10 | | |
+| 30k | 0/10 | 2/50 | 3/50 |
+| 60k | | 1/50 | 2/50 |
+| 80k | | 0/50 | 0/50 |
+| 100k | 7/10 (5-19 mm off, 26-31 s) | 0/50 | 1/50 |
+
+It reproduces its demonstrations, not the task: on new seeds it drives to the pick table and reaches over it but
+misses the cube, which then leaves the wrist camera's view; the demonstrations never show a recovery. (The cube is
+not hidden from it: in the demonstrations it is in view from 2.4 s on, 74 % of the approach, median.) 95
+demonstrations are too few; next: more (300, 1000), and possibly demonstrations with perturbed execution so they
+show recoveries.
 
 env.step costs the same for 8 or 64 sub-envs; the expert is ~4.3 ms per sub-env and step at 64 (the servers together do ~230 expert
 control steps per second). The failures (seeds 4 and 40 at 16 envs, 21 at 32) repeat exactly

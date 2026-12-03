@@ -34,6 +34,12 @@ def cube_prim(cube_pose) -> Prim:
     return Prim(pps.CUBE.name, "box", pps.CUBE.size, np.asarray(cube_pose, dtype=float))
 
 
+def closing_command(pre: float, t: float) -> float:
+    """Finger command [rad] ``t`` seconds into a close: fast to ``pre`` in ``FAST_CLOSE``, then ``GRIP_CLOSE_RATE``
+    up to ``GRIP_TARGET``."""
+    return min(pre * min(t / FAST_CLOSE, 1.0) + max(0.0, t - FAST_CLOSE) * GRIP_CLOSE_RATE, GRIP_TARGET)
+
+
 class GripperSchedule:
     """Finger command [rad] by expert phase: open; while closing fast to ``GRIP_PRE_CLOSE`` before the angle at which
     the pads should touch the cube, then slowly to ``GRIP_TARGET``; held while lifting, carrying and placing; open
@@ -48,8 +54,7 @@ class GripperSchedule:
     def command(self, phase: str, dt: float) -> float:
         if phase == wbc.CLOSING:
             self._t_closing = 0.0 if self._t_closing is None else self._t_closing + dt
-            t = self._t_closing
-            return min(self.pre * min(t / FAST_CLOSE, 1.0) + max(0.0, t - FAST_CLOSE) * GRIP_CLOSE_RATE, GRIP_TARGET)
+            return closing_command(self.pre, self._t_closing)
         if phase in (wbc.LIFT, wbc.CARRY, wbc.PLACE):
             return GRIP_TARGET
         return GRIP_OPEN  # approach, and from the opening on
