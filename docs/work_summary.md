@@ -27,8 +27,10 @@ flow-matching imitation policy on them and run it closed loop. Details, commands
 - Training: 25-28 steps/s on an RTX 4080 SUPER; 100 episodes fit on the GPU, 1000 are kept in RAM.
 - Policy on 100 episodes (`v1_100ep`): 7/10 on seeds it trained on, 0-2/50 on held-out seeds. It reproduces
   its demonstrations but misses the cube on new seeds and never recovers.
-- Policy on 1000 episodes (`v1_1000ep`, 200k steps): validation error close to training error (no over-fitting);
-  closed-loop evaluation in progress.
+- Policy on 1000 episodes (`v1_1000ep`, 200k steps, 2 h): **16/50 on held-out seeds** (150k and 200k
+  checkpoints), placed 4-5 mm off the target; validation error close to training error. Once the cube is lifted
+  it is placed in 16 of 21 episodes; 29 of 50 never lift it, and lifting takes ~2x as long as the expert's.
+  Outcomes vary between runs, so 16/50 is good to about +-7.
 
 ## Findings
 
@@ -36,11 +38,12 @@ flow-matching imitation policy on them and run it closed loop. Details, commands
   third) to give images the same history as a live env.
 - The planner MPC is GPU-bound: separate processes only overlap on the GPU under CUDA MPS (~1.6x).
 - Flow-matching validation loss does not pick checkpoints; closed-loop success does.
-- With 95 demonstrations the policy memorises; more data is the first lever, then demonstrations with perturbed
-  execution so recoveries are shown (DART).
+- With 95 demonstrations the policy memorises (7/10 on training seeds, 0-2/50 on new ones); with 980 it
+  generalises (16/50). The grasp is the bottleneck now.
 
 ## Next
 
-1. Closed-loop results of the 1000-episode policy.
-2. If held-out success is still low: perturbed demonstrations.
+1. The grasp: demonstrations with perturbed execution near the cube so recoveries are shown (DART), and / or
+   more demonstrations.
+2. More evaluation episodes (or repeats) to tell checkpoints and changes apart.
 3. Later: base response model and real-robot interfaces (sim-to-real).

@@ -228,8 +228,24 @@ Closed loop (`scripts/eval_policy.py`), policy `v1_100ep`:
 It reproduces its demonstrations, not the task: on new seeds it drives to the pick table and reaches over it but
 misses the cube, which then leaves the wrist camera's view; the demonstrations never show a recovery. (The cube is
 not hidden from it: in the demonstrations it is in view from 2.4 s on, 74 % of the approach, median.) 95
-demonstrations are too few; next: more (300, 1000), and possibly demonstrations with perturbed execution so they
-show recoveries.
+demonstrations are too few.
+
+Policy `v1_1000ep` (`--name v1_1000ep --steps 200000 --save-every 25000 --val-every 5000 --val-episodes 20`: 980 train
+/ 20 val episodes, 200k steps in 122 min, data in RAM). Validation stays close to training (200k: val arm MAE 0.72
+deg, train 0.54; gripper 99.1 %). Closed loop, held-out seeds 10000-10049:
+
+| checkpoint | success | picked | successes: time, cube off target |
+|---|---|---|---|
+| 50k | 5/50 | 14/50 | 38.7 s, 9 mm |
+| 100k | 13/50 | 17/50 | 39.2 s, 7 mm |
+| 150k | 16/50 | 18/50 | 41.8 s, 5 mm |
+| 200k | 16/50 | 21/50 | 39.2 s, 4 mm |
+
+10x the demonstrations: 0-2/50 -> 16/50. The grasp is now the bottleneck: once the cube is lifted it is placed in
+16 of 21 episodes (200k), but in 29 of 50 it never is, and lifting takes 25-29 s (median, successes) where the
+expert's grasp is done by ~13 s: the policy hovers over the cube before it closes. Outcomes vary between runs
+(other sub-env count: slightly different physics; other noise samples): seed 10003 failed in the 50-env run and
+succeeded with 4 envs, so 16/50 is good to about +-7. Videos: `logs/videos/policy_v1_1000ep_ckpt_200000_seed1000*.mp4`.
 
 env.step costs the same for 8 or 64 sub-envs; the expert is ~4.3 ms per sub-env and step at 64 (the servers together do ~230 expert
 control steps per second). The failures (seeds 4 and 40 at 16 envs, 21 at 32) repeat exactly
