@@ -8,6 +8,7 @@
     with ExpertPool(n_envs=32, n_servers=4) as pool:         # one pick-place controller per env, 4 processes (MPS)
         pool.reset({i: (prims, cube, base, arm, support_z, place_xy_yaw, carry_waypoint, close_time), ...})
         cmds = pool.act({i: (base, arm, cube_pose), ...})    # {i: PickCommand}; the servers work in parallel
+        pool.failed                                          # envs whose server failed in that call (restarted)
 
 A server runs the *same python interpreter* in a clean environment (the Kit app changes
 ``LD_LIBRARY_PATH`` and friends, which would break cuRobo's torch / CUDA libraries). Its output goes
@@ -208,25 +209,56 @@ class ExpertPool:
     controller ``i // n_servers`` of server ``i % n_servers``). A call for several envs sends one batch to every
     server involved before waiting for any, so the servers work in parallel; within a server the controllers take
     turns. ``mps``: run the servers under a private CUDA MPS daemon (``planning.mps``), without it their solves do not
-    overlap on the GPU."""
+    overlap on the GPU.
+
+    A server that answers with an error, dies or hangs (cuRobo has been seen to hit a CUDA illegal memory access,
+    which leaves its process useless) is restarted with fresh controllers; its log is kept as
+    ``planner_server_<k>.crash<n>.log``. The call returns the results of the other servers and lists the envs of the
+    failed one in ``failed``: their controllers have lost their episodes, so the caller must start those again.
+    More than ``max_restarts`` restarts in total raise (a bug, not bad luck)."""
 
     def __init__(self, n_envs: int, n_servers: int = 4, mps: bool = True, startup_timeout: float = 900.0,
-                 request_timeout: float = 120.0):
+                 request_timeout: float = 120.0, max_restarts: int = 20, client_cls=WholeBodyPickPlaceClient,
+                 log_dir: Path = PROJECT_ROOT / "logs"):
         self.n_envs = n_envs
         self.n_servers = max(1, min(n_servers, n_envs))
+        self.max_restarts = max_restarts
+        self.restarts = 0
+        self.failed: list[int] = []
+        self._client_cls = client_cls
+        self._log_dir = Path(log_dir)
+        self._timeouts = (startup_timeout, request_timeout)
         self._mps = MpsDaemon().start() if mps else None
-        self._servers: list[WholeBodyPickPlaceClient] = []
+        self._servers: list[_ServerClient] = []
         try:
             for k in range(self.n_servers):
-                count = len(range(k, n_envs, self.n_servers))
-                self._servers.append(WholeBodyPickPlaceClient(
-                    count, startup_timeout, request_timeout, PROJECT_ROOT / "logs" / f"planner_server_{k}.log",
-                    self._mps.client_env if self._mps else None, wait=False))
+                self._servers.append(self._new_server(k))
             for s in self._servers:
                 s.wait_ready()
         except BaseException:
             self.close()
             raise
+
+    def _log_path(self, k: int) -> Path:
+        return self._log_dir / f"planner_server_{k}.log"
+
+    def _new_server(self, k: int) -> _ServerClient:
+        return self._client_cls(len(range(k, self.n_envs, self.n_servers)), *self._timeouts, self._log_path(k),
+                                self._mps.client_env if self._mps else None, wait=False)
+
+    def _restart(self, k: int, error: BaseException) -> None:
+        self.restarts += 1
+        self._servers[k].close()
+        log = self._log_path(k)
+        if log.exists():
+            log.rename(log.with_suffix(f".crash{self.restarts}.log"))
+        reason = str(error).strip().splitlines()[-1] if str(error).strip() else type(error).__name__
+        print(f"[ExpertPool] planner server {k} failed ({reason}); restarting it "
+              f"({self.restarts} restart(s) so far)", flush=True)
+        if self.restarts > self.max_restarts:
+            raise RuntimeError(f"planner servers failed {self.restarts} times; last: {reason}") from error
+        self._servers[k] = self._new_server(k)
+        self._servers[k].wait_ready()
 
     def _batch(self, method: str, calls: dict[int, tuple]) -> dict:
         per_server: dict[int, list[int]] = {}
@@ -234,11 +266,23 @@ class ExpertPool:
             if not 0 <= i < self.n_envs:
                 raise IndexError(f"env {i} of {self.n_envs}")
             per_server.setdefault(i % self.n_servers, []).append(i)
+        errors: dict[int, BaseException] = {}
         for k, envs in per_server.items():
-            self._servers[k].send_batch([(i // self.n_servers, method, calls[i], {}) for i in envs])
+            try:
+                self._servers[k].send_batch([(i // self.n_servers, method, calls[i], {}) for i in envs])
+            except (OSError, ValueError) as e:  # the process is gone (broken pipe, closed connection)
+                errors[k] = e
         out = {}
         for k, envs in per_server.items():
-            out.update(zip(envs, self._servers[k].receive_batch()))
+            if k in errors:
+                continue
+            try:
+                out.update(zip(envs, self._servers[k].receive_batch()))
+            except (EOFError, OSError, RuntimeError, TimeoutError) as e:
+                errors[k] = e
+        self.failed = sorted(i for k in errors for i in range(k, self.n_envs, self.n_servers))
+        for k, e in errors.items():
+            self._restart(k, e)
         return out
 
     def reset(self, requests: dict[int, tuple]) -> dict[int, np.ndarray]:

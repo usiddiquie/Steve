@@ -1,0 +1,129 @@
+"""The expert dataset on disk: one HDF5 file per episode and an index of every seed tried.
+
+    data/pick_place_v1/
+        meta.json                  joint names, phase names, action layout, control period, the runs that wrote here
+        index.jsonl                one line per finished seed: status success / fail / aborted, outcome, file
+        episodes/seed_000123.h5    a successful episode (failures only with --keep-failures, in failed/)
+
+An episode file (``write_episode``; ``read_episode`` gives it back as nested dicts of numpy arrays): attributes with
+the seed, outcome and scenario; datasets with one row per control step the expert acted in (30 Hz, see
+``collect.parallel``): ``t``, ``state/{joint_pos, joint_vel, cube_pose}`` (enough to replay it: all robot joints
+in ``meta.json``'s order, cube in the env frame), ``obs/<group>/<term>``, ``action`` (as sent to the env),
+``expert/{phase, base_twist, arm_target, grip, tcp, goal}``; ``final/`` the state after the last settle.
+
+h5py is imported where it is used, so the rest imports without it.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+INDEX = "index.jsonl"
+META = "meta.json"
+OUTCOME_KEYS = ("success", "place_err", "yaw_err", "height_err", "tilt", "phase", "time", "stall_resets", "lifted")
+
+
+def episode_path(root: Path, seed: int, failed: bool = False) -> Path:
+    return Path(root) / ("failed" if failed else "episodes") / f"seed_{seed:06d}.h5"
+
+
+def write_episode(path: Path, result: dict) -> None:
+    """``result`` as ``ParallelExpertRunner`` returns it (recording on)."""
+    import h5py
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with h5py.File(tmp, "w") as f:
+        f.attrs["seed"] = int(result["seed"])
+        for k in OUTCOME_KEYS:
+            v = result.get(k)
+            f.attrs[k] = np.nan if v is None else v
+        f.attrs["phase_start"] = json.dumps(result.get("phase_start", {}))
+        sc = result["scenario"]
+        f.attrs["scenario/cube_xy_yaw"] = np.asarray(sc.cube_xy_yaw, dtype=float)
+        f.attrs["scenario/base_start"] = np.asarray(sc.base_start, dtype=float)
+        f.attrs["scenario/arm_start"] = np.asarray(sc.arm_start, dtype=float)
+        for k, v in result["frames"].items():
+            f.create_dataset(k, data=v, compression="gzip", compression_opts=4, shuffle=True)
+        for k, v in result.get("final", {}).items():
+            f.create_dataset(f"final/{k}", data=v)
+    tmp.replace(path)  # a file under its final name is complete
+
+
+def read_episode(path: Path) -> dict:
+    """``{"attrs": {...}, <dataset path>: array, ...}`` (paths as written, e.g. ``"obs/policy/arm_joint_pos"``)."""
+    import h5py
+
+    out: dict = {}
+    with h5py.File(path, "r") as f:
+        out["attrs"] = {k: (v.item() if isinstance(v, np.generic) else v) for k, v in f.attrs.items()}
+        f.visititems(lambda name, obj: out.__setitem__(name, obj[()]) if isinstance(obj, h5py.Dataset) else None)
+    out["attrs"]["phase_start"] = json.loads(out["attrs"]["phase_start"])
+    return out
+
+
+class Index:
+    """``index.jsonl``: what happened to every seed. Seeds with a final status (success, fail) are not run again;
+    aborted ones (their planner server failed) are."""
+
+    def __init__(self, root: Path):
+        self.path = Path(root) / INDEX
+        self.entries: dict[int, dict] = {}
+        if self.path.exists():
+            for line in self.path.read_text().splitlines():
+                if line.strip():
+                    e = json.loads(line)
+                    if e["status"] != "aborted" or e["seed"] not in self.entries:
+                        self.entries[e["seed"]] = e
+
+    def done(self, seed: int) -> bool:
+        return self.entries.get(seed, {}).get("status") in ("success", "fail")
+
+    @property
+    def successes(self) -> int:
+        return sum(e["status"] == "success" for e in self.entries.values())
+
+    def add(self, result: dict, file: Path | None) -> dict:
+        e = {"seed": int(result["seed"]), "status": result["status"], "file": None if file is None else str(file)}
+        for k in OUTCOME_KEYS:
+            v = result.get(k)
+            e[k] = v.item() if isinstance(v, np.generic) else v
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a") as f:
+            f.write(json.dumps(e) + "\n")
+        if e["status"] != "aborted" or not self.done(e["seed"]):
+            self.entries[e["seed"]] = e
+        return e
+
+
+class SeedSource:
+    """Hands out seeds from ``first`` on, skipping those the index has finished, aborted ones again first, while
+    ``successes + in flight < target`` (so the run stops near the target instead of starting episodes it will not
+    need). Call ``finished(result)`` for every result."""
+
+    def __init__(self, index: Index, first: int, target: int):
+        self.index, self.target = index, target
+        self._next = first
+        self._retry: list[int] = []
+        self.in_flight = 0
+
+    def __call__(self) -> int | None:
+        if self.index.successes + self.in_flight >= self.target:
+            return None
+        if self._retry:
+            seed = self._retry.pop(0)
+        else:
+            while self.index.done(self._next):
+                self._next += 1
+            seed, self._next = self._next, self._next + 1
+        self.in_flight += 1
+        return seed
+
+    def finished(self, result: dict) -> None:
+        self.in_flight -= 1
+        if result["status"] == "aborted":
+            self._retry.append(int(result["seed"]))

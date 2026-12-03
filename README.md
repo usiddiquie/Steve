@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (113 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (118 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -49,6 +49,7 @@ $PY scripts/whole_body_demo.py --episodes 1 --seed 7                          # 
 $PY scripts/pick_place_demo.py --headless --episodes 3               # pick and place: overview + wrist RGB-D videos
 $PY scripts/pick_place_demo.py --headless --episodes 30 --no-video   # pass / fail, phase times, base speeds
 $PY scripts/expert_throughput.py --headless --envs 64 --servers 4    # parallel expert episodes per hour (~13 min)
+$PY scripts/collect_expert.py --headless --episodes 100              # expert dataset -> data/pick_place_v1/ (resumable)
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -73,8 +74,10 @@ source/steve_il/
                    whole_body_pick_place (expert: pick, carry, place),
                    grasps, geometry, world, server / client (the cuRobo processes; ExpertPool), mps (CUDA MPS)
   collect/         episode (one expert episode: gripper schedule, success check; numpy), parallel (N sub-envs,
-                   each running its own episodes, one controller each)
-scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput
+                   each running its own episodes, one controller each; records them), dataset (HDF5 episodes,
+                   index, resumable seeds)
+scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput,
+                   collect_expert
 tools/             derive the URDFs and the cuRobo model
 tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect
 ```
@@ -120,7 +123,15 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   controller per sub-env, spread over K server processes. The cuRobo MPC is GPU-bound: one solve leaves most of the
   GPU idle, but without MPS solves of different processes never overlap, so 1 or 12 processes top out at the same
   rate; under a private CUDA MPS daemon (`planning/mps.py`, started and stopped by the pool) 4 processes do ~1.6x
-  more. More servers than 4 add little.
+  more. More servers than 4 add little. A server that errors, dies or hangs is restarted; the episodes it was running
+  are aborted and their seeds run again.
+- **Expert dataset** (`scripts/collect_expert.py`, `collect/dataset.py`). The parallel expert with recording on: every
+  control step the expert acts in (30 Hz) stores all robot joint positions and velocities and the cube pose (enough
+  to put the scene back into that state), every observation term, the action sent and the expert's command (phase,
+  twist, arm target, grip, TCP, goal). One HDF5 file per successful episode (~0.4 MB, gzip),
+  `data/pick_place_v1/episodes/seed_NNNNNN.h5`; `index.jsonl` has every seed's outcome, `meta.json` the joint order,
+  action layout and the runs (commit, arguments). Running again with a larger `--episodes` skips finished seeds. No
+  cameras: wrist images come from a render pass over the recorded states. Recording costs 0.3 ms per step.
 
 ## Results (seeds 0-29, `--headless --episodes 30 --no-video`)
 | base | success | time to close (median / max) | TCP sideways at close (median / max) |

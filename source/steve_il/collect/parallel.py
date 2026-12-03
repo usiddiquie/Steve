@@ -1,7 +1,7 @@
 """Many expert pick-place episodes at once: one Isaac Lab env with N sub-envs, one cuRobo controller per sub-env
 (``planning.client.ExpertPool``). Requires a running Isaac Sim app.
 
-    runner = ParallelExpertRunner(env, pool, seeds=iter(range(100)))
+    runner = ParallelExpertRunner(env, pool, next_seed=itertools.count(0).__next__, record=True)
     while runner.active:
         for result in runner.step():          # one control step of every sub-env
             ...                               # the episodes that ended in this step (dicts, see ``_finish``)
@@ -9,13 +9,22 @@
 Every sub-env runs its own episode (``collect.episode``): reset to the scenario of the next seed, settle, the
 expert, settle, check where the cube is; then the next seed. Sub-envs are reset on their own (Isaac Lab's
 ``_reset_idx``, the path of its auto-reset, then the scenario's joint and cube state is written), so episodes of
-different lengths do not wait for each other. When the seeds run out, the sub-envs that finish stay idle.
+different lengths do not wait for each other. ``next_seed()`` returning None leaves a sub-env idle; idle sub-envs
+ask again every step.
+
+If a sub-env's planner server fails (``ExpertPool.failed``), its episode is aborted (result ``status`` "aborted",
+no frames) and the sub-env starts the next seed.
+
+``record``: every step the expert acts in, the sub-env's state goes into the episode's ``frames`` (``FRAME_KEYS``,
+stacked per key in the result): the state needed to replay it (all robot joints, cube pose), every observation term,
+the action sent to the env and the expert's command. Frame k holds the state the command of step k was computed
+from; the action is applied after it.
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -31,6 +40,8 @@ from steve_il.robots.gripper import GRIP_OPEN
 
 BASE_SCALE = np.array(lim.SIM_MAX_SPEED)  # normalised base action 1.0 = this twist (steve_env_cfg.ActionsCfg)
 SETTLE, EXPERT, FINAL = "settle", "expert", "final"
+# expert phases in order; frames store the index
+PHASES = (wbc.APPROACH, wbc.CLOSING, wbc.LIFT, wbc.CARRY, wbc.PLACE, wbc.OPENING, wbc.RETREAT, wbc.DONE)
 
 
 @dataclass
@@ -50,20 +61,23 @@ class Slot:
     phase_start: dict = field(default_factory=dict)
     stall_resets: int = 0
     lifted: float | None = None  # [m] the cube's height above its resting height when the carry starts
+    frames: list[dict] = field(default_factory=list)
     wall_start: float = field(default_factory=time.perf_counter)
 
 
 class ParallelExpertRunner:
-    def __init__(self, env, pool, seeds: Iterator[int], max_time: float = epi.MAX_TIME):
-        self.env, self.pool, self.seeds, self.max_time = env, pool, seeds, max_time
+    def __init__(self, env, pool, next_seed: Callable[[], int | None], max_time: float = epi.MAX_TIME,
+                 record: bool = False):
+        self.env, self.pool, self.next_seed, self.max_time, self.record = env, pool, next_seed, max_time, record
         self.n = env.num_envs
         self.dt = env.step_dt
         self.device = env.device
         self.robot = env.scene["robot"]
         self.cube = env.scene["cube"]
+        self.joint_names = list(self.robot.joint_names)
         self._q_ids = self.robot.find_joints(list(n.BASE_PLANAR_JOINTS) + list(n.ARM_JOINTS), preserve_order=True)[0]
         self.slots: list[Slot | None] = [None] * self.n
-        self.timing = dict(env_step=0.0, expert_act=0.0, expert_reset=0.0, env_reset=0.0, steps=0)
+        self.timing = dict(env_step=0.0, expert_act=0.0, expert_reset=0.0, env_reset=0.0, record=0.0, steps=0)
         self.obs, _ = env.reset()
         self._start(list(range(self.n)))
 
@@ -80,13 +94,22 @@ class ParallelExpertRunner:
         cube = self.obs["privileged"]["cube_pose"].cpu().numpy().astype(float)
         return base, arm, cube
 
+    def _snapshot(self) -> dict[str, np.ndarray]:
+        """Everything recorded per frame, for all sub-envs [n, ...] (float32)."""
+        snap = {"state/joint_pos": self.robot.data.joint_pos, "state/joint_vel": self.robot.data.joint_vel,
+                "state/cube_pose": self.obs["privileged"]["cube_pose"]}
+        for group, terms in self.obs.items():
+            for name, value in terms.items():
+                snap[f"obs/{group}/{name}"] = value
+        return {k: v.cpu().numpy().astype(np.float32) for k, v in snap.items()}
+
     def _start(self, ids: list[int]) -> None:
         """Next seed's scenario in the given sub-envs (those that get no seed go idle)."""
         started = []
         for i in ids:
-            seed = next(self.seeds, None)
+            self.slots[i] = None
+            seed = self.next_seed()
             if seed is None:
-                self.slots[i] = None
                 continue
             sc = pps.sample_scenario(np.random.default_rng(seed))
             self.slots[i] = Slot(seed, sc, steps_left=round(epi.SETTLE_TIME / self.dt), arm_target=np.array(sc.arm_start))
@@ -109,6 +132,7 @@ class ParallelExpertRunner:
     # -- one control step ----------------------------------------------------------------------
     def step(self) -> list[dict]:
         base, arm, cube = self._measured()
+        aborted: list[int] = []
         starting = [i for i, s in enumerate(self.slots) if s is not None and s.stage == SETTLE and s.steps_left <= 0]
         if starting:
             requests = {}
@@ -120,13 +144,19 @@ class ParallelExpertRunner:
                 s.stage, s.phase_start = EXPERT, {wbc.APPROACH: 0.0}
             t0 = time.perf_counter()
             self.pool.reset(requests)
+            aborted += self.pool.failed
             self.timing["expert_reset"] += time.perf_counter() - t0
-        running = [i for i, s in enumerate(self.slots) if s is not None and s.stage == EXPERT]
+        running = [i for i, s in enumerate(self.slots) if s is not None and s.stage == EXPERT and i not in aborted]
         cmds = {}
         if running:
             t0 = time.perf_counter()
             cmds = self.pool.act({i: (base[i], arm[i], cube[i]) for i in running})
             self.timing["expert_act"] += time.perf_counter() - t0
+            aborted += [i for i in self.pool.failed if i in running]
+        aborted = sorted(i for i in set(aborted) if self.slots[i] is not None and self.slots[i].stage == EXPERT)
+        for i in aborted:  # hold still until the reset after this step
+            self.slots[i].twist = np.zeros(3)
+        acting = []
         for i, cmd in cmds.items():
             s = self.slots[i]
             if cmd.phase != s.phase:
@@ -140,6 +170,7 @@ class ParallelExpertRunner:
             else:
                 s.twist, s.arm_target = np.asarray(cmd.base_twist, dtype=float), np.asarray(cmd.arm_target, dtype=float)
                 s.grip = s.schedule.command(cmd.phase, self.dt)
+                acting.append(i)
 
         actions = torch.zeros(self.n, ACTION_DIM, device=self.device)
         twist = np.zeros((self.n, 3))
@@ -151,14 +182,34 @@ class ParallelExpertRunner:
         actions[:, BASE] = torch.as_tensor(np.clip(twist / BASE_SCALE, -1, 1), dtype=torch.float32, device=self.device)
         actions[:, ARM] = torch.as_tensor(arm_target, dtype=torch.float32, device=self.device)
         actions[:, GRIPPER] = torch.as_tensor(grip, dtype=torch.float32, device=self.device)
+        if self.record and acting:
+            t0 = time.perf_counter()
+            snap = self._snapshot()
+            snap["action"] = actions.cpu().numpy().astype(np.float32)
+            for i in acting:
+                s, cmd = self.slots[i], cmds[i]
+                frame = {k: v[i] for k, v in snap.items()}
+                frame.update({
+                    "t": np.float32(s.t),
+                    "expert/phase": np.int8(PHASES.index(cmd.phase)),
+                    "expert/base_twist": np.asarray(cmd.base_twist, dtype=np.float32),
+                    "expert/arm_target": np.asarray(cmd.arm_target, dtype=np.float32),
+                    "expert/grip": np.float32(s.grip),
+                    "expert/tcp": np.asarray(cmd.tcp, dtype=np.float32),
+                    "expert/goal": np.asarray(cmd.goal, dtype=np.float32),
+                })
+                s.frames.append(frame)
+            self.timing["record"] += time.perf_counter() - t0
         t0 = time.perf_counter()
         self.obs, *_ = self.env.step(actions)
         self.timing["env_step"] += time.perf_counter() - t0
         self.timing["steps"] += 1
 
+        results = [dict(env=i, seed=self.slots[i].seed, status="aborted", success=False, phase=self.slots[i].phase,
+                        time=self.slots[i].t) for i in aborted]
         finished = []
         for i, s in enumerate(self.slots):
-            if s is None:
+            if s is None or i in aborted:
                 continue
             if s.stage == EXPERT:
                 s.t += self.dt
@@ -166,13 +217,21 @@ class ParallelExpertRunner:
                 s.steps_left -= 1
                 if s.stage == FINAL and s.steps_left <= 0:
                     finished.append(i)
-        results = [self._finish(i) for i in finished]
-        if finished:
-            self._start(finished)
+        results += [self._finish(i) for i in finished]
+        idle = [i for i, s in enumerate(self.slots) if s is None]
+        if finished or aborted or idle:
+            self._start(sorted(set(finished) | set(aborted) | set(idle)))
         return results
 
     def _finish(self, i: int) -> dict:
         s = self.slots[i]
         cube = self.obs["privileged"]["cube_pose"][i].cpu().numpy().astype(float)
-        return dict(env=i, seed=s.seed, phase=s.phase, time=s.t, phase_start=s.phase_start, stall_resets=s.stall_resets,
-                    lifted=s.lifted, wall=time.perf_counter() - s.wall_start, **epi.outcome(cube, s.phase))
+        r = dict(env=i, seed=s.seed, phase=s.phase, time=s.t, phase_start=s.phase_start, stall_resets=s.stall_resets,
+                 lifted=s.lifted, wall=time.perf_counter() - s.wall_start, scenario=s.scenario,
+                 final={"state/joint_pos": self.robot.data.joint_pos[i].cpu().numpy().astype(np.float32),
+                        "state/cube_pose": cube.astype(np.float32)},
+                 **epi.outcome(cube, s.phase))
+        r["status"] = "success" if r["success"] else "fail"
+        if self.record:
+            r["frames"] = {k: np.stack([f[k] for f in s.frames]) for k in s.frames[0]} if s.frames else {}
+        return r

@@ -41,10 +41,28 @@ def _whole_body_pick_place():
     return ctrl
 
 
+class _Echo:
+    """For tests (no cuRobo): ``reset`` remembers its arguments, ``act`` returns them with its own; an ``act`` whose
+    first argument starts with a negative number kills the process, as a crashed CUDA context would."""
+
+    def __init__(self):
+        self.reset_args = None
+
+    def reset(self, *args):
+        self.reset_args = args
+        return "reset"
+
+    def act(self, *args):
+        if len(args) and float(args[0][0]) < 0:
+            os._exit(3)
+        return (self.reset_args, args)
+
+
 # kind -> (builder of one controller, methods a client may call; everything else is refused)
 KINDS = {
     "whole_body_pick": (_whole_body_pick, frozenset({"reset", "act", "tcp_pose"})),
     "whole_body_pick_place": (_whole_body_pick_place, frozenset({"reset", "act", "tcp_pose"})),
+    "echo": (_Echo, frozenset({"reset", "act"})),
 }
 
 

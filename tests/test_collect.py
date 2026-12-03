@@ -17,6 +17,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "source"))
 
+from steve_il.collect import dataset as ds  # noqa: E402
 from steve_il.collect import episode as epi  # noqa: E402
 from steve_il.envs import pick_place_scene as pps  # noqa: E402
 from steve_il.planning import client as planner_client  # noqa: E402
@@ -97,10 +98,10 @@ class _Echo:
 class TestServer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        server.KINDS["echo"] = (_Echo, frozenset({"reset", "act"}))
+        server.KINDS["test_echo"] = (_Echo, frozenset({"reset", "act"}))
         cls.dir = tempfile.mkdtemp()
         sock, key = str(Path(cls.dir) / "sock"), secrets.token_bytes(8)
-        cls.thread = threading.Thread(target=server.serve, args=(sock, key, "echo", 3), daemon=True)
+        cls.thread = threading.Thread(target=server.serve, args=(sock, key, "test_echo", 3), daemon=True)
         cls.thread.start()
         for _ in range(100):
             try:
@@ -114,7 +115,7 @@ class TestServer(unittest.TestCase):
     def tearDownClass(cls):
         cls.conn.close()
         cls.thread.join(timeout=5)
-        del server.KINDS["echo"]
+        del server.KINDS["test_echo"]
 
     def request(self, kind, payload):
         self.conn.send((kind, payload))
@@ -163,6 +164,114 @@ class TestExpertPool(unittest.TestCase):
         self.assertIsNone(pool._servers[2].sent)  # no call, no batch
         with self.assertRaises(IndexError):
             pool._batch("act", {7: ()})
+
+
+class _EchoClient(planner_client.WholeBodyPickPlaceClient):
+    KIND = "echo"  # server.py's test controller, in a real server process (no cuRobo)
+
+
+class TestExpertPoolRestart(unittest.TestCase):
+    """Real server processes running the echo controller; a negative first argument kills one."""
+
+    def make_pool(self, **kw):
+        self.logs = Path(tempfile.mkdtemp())
+        pool = planner_client.ExpertPool(5, 2, mps=False, client_cls=_EchoClient, log_dir=self.logs, **kw)
+        self.addCleanup(pool.close)
+        return pool
+
+    @staticmethod
+    def act_args(x):
+        return (np.array([x, 0.0, 0.0]), np.zeros(6), np.zeros(7))
+
+    def test_a_crashed_server_is_restarted_and_its_envs_reported(self):
+        pool = self.make_pool()
+        reset = {i: (i, None, (0, 0, 0), np.zeros(6), 0.0, (0, 0, 0), (0, 0, 0), None) for i in range(5)}
+        self.assertEqual(pool.reset(reset), {i: "reset" for i in range(5)})
+        out = pool.act({i: self.act_args(1.0) for i in range(5)})
+        self.assertEqual(sorted(out), list(range(5)))
+        self.assertEqual(out[3][0][0], 3)  # each env has its own controller
+        self.assertEqual(pool.failed, [])
+
+        out = pool.act({i: self.act_args(-1.0 if i == 1 else 1.0) for i in range(5)})  # env 1: server 1 dies
+        self.assertEqual(sorted(out), [0, 2, 4])
+        self.assertEqual(pool.failed, [1, 3])  # all envs of server 1
+        self.assertEqual(pool.restarts, 1)
+        self.assertTrue((self.logs / "planner_server_1.crash1.log").exists())
+
+        out = pool.act({i: self.act_args(1.0) for i in range(5)})
+        self.assertEqual(sorted(out), list(range(5)))
+        self.assertIsNone(out[1][0])  # fresh controller: no episode
+        self.assertEqual(out[2][0][0], 2)  # the other server kept its episodes
+        self.assertEqual(pool.failed, [])
+
+    def test_too_many_restarts_raise(self):
+        pool = self.make_pool(max_restarts=0)
+        with self.assertRaises(RuntimeError):
+            pool.act({0: self.act_args(-1.0)})
+
+
+def fake_result(seed, status, steps=5):
+    sc = pps.sample_scenario(np.random.default_rng(seed))
+    r = dict(seed=seed, status=status, success=status == "success", phase=wbc.DONE, time=steps / 30, place_err=0.002,
+             yaw_err=0.01, height_err=0.0, tilt=0.0, stall_resets=0, lifted=None, scenario=sc,
+             phase_start={wbc.APPROACH: 0.0, wbc.CLOSING: 0.1})
+    r["frames"] = {"t": np.arange(steps, dtype=np.float32) / 30, "state/joint_pos": np.ones((steps, 27), np.float32),
+                   "obs/policy/arm_joint_pos": np.zeros((steps, 6), np.float32),
+                   "expert/phase": np.zeros(steps, np.int8)}
+    r["final"] = {"state/cube_pose": np.arange(7, dtype=np.float32)}
+    return r
+
+
+class TestDataset(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+
+    def test_index_survives_a_restart(self):
+        index = ds.Index(self.root)
+        index.add(fake_result(0, "success"), Path("episodes/seed_000000.h5"))
+        index.add(fake_result(1, "fail"), None)
+        index.add(fake_result(2, "aborted"), None)
+        again = ds.Index(self.root)
+        self.assertEqual(again.successes, 1)
+        self.assertTrue(again.done(0) and again.done(1))
+        self.assertFalse(again.done(2))  # aborted: to be run again
+        again.add(fake_result(2, "success"), Path("episodes/seed_000002.h5"))
+        self.assertEqual(ds.Index(self.root).successes, 2)
+
+    def test_seed_source(self):
+        index = ds.Index(self.root)
+        index.add(fake_result(1, "success"), None)
+        index.add(fake_result(3, "fail"), None)
+        seeds = ds.SeedSource(index, first=0, target=4)
+        self.assertEqual([seeds(), seeds(), seeds()], [0, 2, 4])  # 1 and 3 are done; 1 success + 3 in flight = 4
+        self.assertIsNone(seeds())
+        r = fake_result(2, "aborted")
+        index.add(r, None)
+        seeds.finished(r)
+        self.assertEqual(seeds(), 2)  # aborted seeds come back first
+        r = fake_result(0, "fail")
+        index.add(r, None)
+        seeds.finished(r)
+        self.assertEqual(seeds(), 5)
+
+    def test_episode_round_trip(self):
+        try:
+            import h5py  # noqa: F401
+        except ImportError:
+            self.skipTest("h5py not installed")
+        r = fake_result(7, "success")
+        path = ds.episode_path(self.root, 7)
+        ds.write_episode(path, r)
+        self.assertEqual(path.name, "seed_000007.h5")
+        e = ds.read_episode(path)
+        self.assertEqual(e["attrs"]["seed"], 7)
+        self.assertTrue(e["attrs"]["success"])
+        self.assertTrue(np.isnan(e["attrs"]["lifted"]))
+        self.assertEqual(e["attrs"]["phase_start"], {wbc.APPROACH: 0.0, wbc.CLOSING: 0.1})
+        np.testing.assert_allclose(e["attrs"]["scenario/base_start"], r["scenario"].base_start)
+        for k, v in r["frames"].items():
+            np.testing.assert_array_equal(e[k], v)
+        np.testing.assert_array_equal(e["final/state/cube_pose"], r["final"]["state/cube_pose"])
 
 
 if __name__ == "__main__":

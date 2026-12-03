@@ -59,7 +59,7 @@ def main() -> int:
     print(f"starting {args.servers} planner server(s) for {args.envs} envs ...", flush=True)
     with ExpertPool(args.envs, args.servers, mps=not args.no_mps) as pool:
         print(f"planners ready in {time.perf_counter() - t0:.0f} s", flush=True)
-        runner = ParallelExpertRunner(env, pool, itertools.count(args.seed))
+        runner = ParallelExpertRunner(env, pool, itertools.count(args.seed).__next__)
         start = time.perf_counter()
         measuring, snap, results, env_seconds = False, None, [], 0.0
         while True:
