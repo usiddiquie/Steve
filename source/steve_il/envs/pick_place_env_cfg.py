@@ -23,7 +23,7 @@ from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
-from isaaclab.sensors import CameraCfg
+from isaaclab.sensors import CameraCfg, TiledCameraCfg
 from isaaclab.utils import configclass
 
 import steve_il.mdp as mdp
@@ -123,10 +123,12 @@ class PickPlaceEnvCfg(SteveEnvCfg):
         self.actions.base.response = None  # ideal base (v1)
 
 
-def with_wrist_camera(cfg: PickPlaceEnvCfg, update_period: float = 0.0) -> PickPlaceEnvCfg:
-    """Add the wrist RGB-D camera (``update_period`` 0: rendered every control step)."""
+def with_wrist_camera(cfg: PickPlaceEnvCfg, update_period: float = 0.0, tiled: bool = True) -> PickPlaceEnvCfg:
+    """Add the wrist RGB-D camera (``update_period`` 0: rendered every control step). ``tiled``: one render of all
+    sub-envs' cameras (``TiledCamera``), ~12x faster with 32 sub-envs; same depth, RGB within the renderer's own
+    frame-to-frame noise. Datasets are rendered tiled, so a policy should see the tiled camera too."""
     focal, aperture = wcam.focal_and_aperture()
-    cfg.scene.wrist_cam = CameraCfg(
+    cfg.scene.wrist_cam = (TiledCameraCfg if tiled else CameraCfg)(
         prim_path=f"{{ENV_REGEX_NS}}/Robot/{wcam.MOUNT_LINK}/{WRIST_CAM}",
         update_period=update_period,
         width=wcam.WIDTH,

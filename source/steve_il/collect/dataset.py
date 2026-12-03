@@ -4,12 +4,17 @@
         meta.json                  joint names, phase names, action layout, control period, the runs that wrote here
         index.jsonl                one line per finished seed: status success / fail / aborted, outcome, file
         episodes/seed_000123.h5    a successful episode (failures only with --keep-failures, in failed/)
+        render.json                the camera the render pass used (``scripts/render_dataset.py``)
 
 An episode file (``write_episode``; ``read_episode`` gives it back as nested dicts of numpy arrays): attributes with
 the seed, outcome and scenario; datasets with one row per control step the expert acted in (30 Hz, see
 ``collect.parallel``): ``t``, ``state/{joint_pos, joint_vel, cube_pose}`` (enough to replay it: all robot joints
 in ``meta.json``'s order, cube in the env frame), ``obs/<group>/<term>``, ``action`` (as sent to the env),
 ``expert/{phase, base_twist, arm_target, grip, tcp, goal}``; ``final/`` the state after the last settle.
+
+The render pass adds ``render/``: ``rows`` (the rows rendered, every ``RENDER_PERIOD``-th: 10 Hz),
+``wrist_rgb`` [T, H, W, 3] uint8 and ``wrist_depth_mm`` [T, H, W] uint16 (distance to the image plane in mm, 0 where
+nothing was hit), the wrist camera's images in the recorded state of those rows (``write_render``).
 
 h5py is imported where it is used, so the rest imports without it.
 """
@@ -23,6 +28,8 @@ import numpy as np
 
 INDEX = "index.jsonl"
 META = "meta.json"
+RENDER = "render.json"
+RENDER_PERIOD = 3  # render every 3rd recorded row: 30 Hz -> 10 Hz, the policy's rate
 OUTCOME_KEYS = ("success", "place_err", "yaw_err", "height_err", "tilt", "phase", "time", "stall_resets", "lifted")
 
 
@@ -64,6 +71,53 @@ def read_episode(path: Path) -> dict:
         f.visititems(lambda name, obj: out.__setitem__(name, obj[()]) if isinstance(obj, h5py.Dataset) else None)
     out["attrs"]["phase_start"] = json.loads(out["attrs"]["phase_start"])
     return out
+
+
+def render_rows(n_rows: int, period: int = RENDER_PERIOD) -> np.ndarray:
+    return np.arange(0, n_rows, period, dtype=np.int32)
+
+
+def depth_to_mm(depth: np.ndarray) -> np.ndarray:
+    """Distance [m] -> uint16 millimetres; no hit (inf, nan, <= 0) -> 0, beyond 65.534 m saturates."""
+    d = np.asarray(depth, dtype=np.float64)
+    ok = np.isfinite(d) & (d > 0)
+    out = np.zeros(d.shape, dtype=np.uint16)
+    out[ok] = np.clip(np.round(d[ok] * 1000.0), 1, 65534)
+    return out
+
+
+def depth_from_mm(depth_mm: np.ndarray, no_hit: float = np.inf) -> np.ndarray:
+    """uint16 millimetres -> float32 metres, 0 (no hit) -> ``no_hit``."""
+    d = np.asarray(depth_mm).astype(np.float32) / 1000.0
+    d[np.asarray(depth_mm) == 0] = no_hit
+    return d
+
+
+def is_rendered(path: Path) -> bool:
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        return "render" in f
+
+
+def write_render(path: Path, rows: np.ndarray, rgb: np.ndarray, depth_mm: np.ndarray) -> None:
+    """Add ``render/`` to an episode file: via a copy that replaces it, so a crash leaves the original intact."""
+    import shutil
+
+    import h5py
+
+    path = Path(path)
+    tmp = path.with_suffix(".render.tmp")
+    shutil.copyfile(path, tmp)
+    with h5py.File(tmp, "a") as f:
+        if "render" in f:
+            del f["render"]
+        g = f.create_group("render")
+        g.create_dataset("rows", data=np.asarray(rows, dtype=np.int32))
+        img = dict(compression="gzip", compression_opts=4, shuffle=True)
+        g.create_dataset("wrist_rgb", data=rgb, chunks=(1, *rgb.shape[1:]), **img)
+        g.create_dataset("wrist_depth_mm", data=depth_mm, chunks=(1, *depth_mm.shape[1:]), **img)
+    tmp.replace(path)
 
 
 class Index:

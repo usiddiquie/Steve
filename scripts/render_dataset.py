@@ -1,0 +1,208 @@
+"""Render pass: the wrist RGB-D images of every recorded expert episode, at 10 Hz (``collect.dataset``).
+
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/render_dataset.py --headless                    # data/pick_place_v1
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/render_dataset.py --headless --check --limit 4  # render twice, compare
+
+No physics: N sub-envs each take an episode. Each iteration puts every sub-env into the recorded state of its next
+row: all robot joints and the cube. Then it renders once and reads the wrist camera. Every row of the 30 Hz
+recording is rendered and rows ``0, 3, 6, ...`` are kept (10 Hz). The RTX renderer accumulates lighting over frames
+(an image differs a little from a second render of the same state: mean ~2 of 255, a few pixels up to ~90, whatever
+the anti-aliasing mode), so the images get the same frame history as in a live env, which renders once per control
+step; a new episode holds its first state for ``SETTLE_RENDERS`` frames first, as the live env settles. The images go
+into the episode file (``render/``); episodes that have them are skipped, so the pass can be stopped and started
+again, and run after the dataset has been extended.
+
+``--check`` renders every row a second time and compares: the depth must be the same (an image that showed an
+earlier state, a lag, would differ); the RGB difference is the renderer's accumulation, reported.
+``--video K``: MP4s of the first K episodes rendered (wrist RGB | depth 0-2 m, 10 fps) in logs/videos/.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
+
+from isaaclab.app import AppLauncher  # noqa: E402
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+parser.add_argument("--data", type=Path, default=Path(__file__).resolve().parents[1] / "data" / "pick_place_v1")
+parser.add_argument("--envs", type=int, default=32, help="sub-envs rendering at once")
+parser.add_argument("--limit", type=int, default=None, help="render at most this many episodes")
+parser.add_argument("--check", action="store_true", help="render every row twice and compare")
+parser.add_argument("--no-tiled", action="store_true", help="one render product per camera (slow; for comparison)")
+parser.add_argument("--video", type=int, default=0, help="MP4s of the first K episodes rendered")
+AppLauncher.add_app_launcher_args(parser)
+args = parser.parse_args()
+args.enable_cameras = True
+simulation_app = AppLauncher(args).app
+
+import h5py  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from isaaclab.envs import ManagerBasedRLEnv  # noqa: E402
+
+from steve_il import PROJECT_ROOT  # noqa: E402
+from steve_il.collect import dataset as ds  # noqa: E402
+from steve_il.envs.pick_place_env_cfg import WRIST_CAM, PickPlaceEnvCfg, with_wrist_camera  # noqa: E402
+from steve_il.robots import wrist_camera as wcam  # noqa: E402
+
+SETTLE_RENDERS = 15  # frames of the first state before an episode's row 0 (0.5 s at 30 Hz)
+CAMERA = {"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG, "mount_link": wcam.MOUNT_LINK,
+          "mount_pos": list(wcam.MOUNT_POS), "look_at": list(wcam.LOOK_AT), "clip": list(wcam.CLIP),
+          "depth": "distance to the image plane, uint16 mm, 0 = no hit"}
+
+
+class Job:
+    """One episode being rendered."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        with h5py.File(path, "r") as f:
+            self.n_rows = len(f["t"])
+            self.rows = ds.render_rows(self.n_rows)
+            self.joint_pos = f["state/joint_pos"][()]
+            self.cube_pose = f["state/cube_pose"][()]
+            self.t = f["t"][()][self.rows]
+            self.phase = f["expert/phase"][()][self.rows]
+            self.seed = int(f.attrs["seed"])
+        self.k = -SETTLE_RENDERS  # row being rendered (negative: settling on row 0)
+        self.rgb = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH, 3), np.uint8)
+        self.depth = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH), np.uint16)
+
+
+def write_video(job: Job, phases: list[str]) -> Path:
+    import cv2
+    import imageio
+
+    out = PROJECT_ROOT / "logs" / "videos" / f"render_seed{job.seed:06d}.mp4"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    scale = 4
+    with imageio.get_writer(out, fps=10, macro_block_size=1) as w:
+        for k in range(len(job.rows)):
+            depth = ds.depth_from_mm(job.depth[k], no_hit=wcam.DEPTH_MAX).clip(0, wcam.DEPTH_MAX)
+            depth = cv2.applyColorMap((depth / wcam.DEPTH_MAX * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
+            img = np.concatenate([job.rgb[k], depth], axis=1)
+            img = np.ascontiguousarray(cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST))
+            text = f"seed {job.seed}  t={job.t[k]:5.2f}s  {phases[job.phase[k]]}"
+            for color, thick in (((0, 0, 0), 3), ((255, 255, 255), 1)):
+                cv2.putText(img, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, thick, cv2.LINE_AA)
+            w.append_data(img)
+    return out
+
+
+def main() -> int:
+    root = args.data
+    meta = json.loads((root / ds.META).read_text())
+    render_meta = {"period": ds.RENDER_PERIOD, "every_row_rendered": True, "settle_renders": SETTLE_RENDERS,
+                   "camera": {**CAMERA, "tiled": not args.no_tiled}}
+    if (root / ds.RENDER).exists():
+        if json.loads((root / ds.RENDER).read_text()) != json.loads(json.dumps(render_meta)):
+            raise SystemExit(f"{root / ds.RENDER} has other camera settings; render into a copy of the dataset")
+    else:
+        (root / ds.RENDER).write_text(json.dumps(render_meta, indent=1))
+    todo = [p for p in sorted((root / "episodes").glob("seed_*.h5")) if not ds.is_rendered(p)]
+    total = len(todo)
+    if args.limit is not None:
+        todo = todo[: args.limit]
+    print(f"{root}: {total} episodes to render, doing {len(todo)}", flush=True)
+    if not todo:
+        return 0
+
+    cfg = with_wrist_camera(PickPlaceEnvCfg(), tiled=not args.no_tiled)
+    cfg.scene.num_envs = min(args.envs, len(todo))
+    env = ManagerBasedRLEnv(cfg)
+    env.reset()
+    robot, cube, cam = env.scene["robot"], env.scene["cube"], env.scene[WRIST_CAM]
+    if list(robot.joint_names) != meta["joint_names"]:
+        raise SystemExit("the robot's joints differ from the dataset's (meta.json)")
+    n, dev = env.num_envs, env.device
+    origins = env.scene.env_origins
+
+    def render(ids: list[int], q: np.ndarray, pose: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        env_ids = torch.tensor(ids, dtype=torch.long, device=dev)
+        q = torch.as_tensor(q, dtype=torch.float32, device=dev)
+        robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
+        pose = torch.as_tensor(pose, dtype=torch.float32, device=dev).clone()
+        pose[:, :3] += origins[env_ids]
+        cube.write_root_pose_to_sim(pose, env_ids=env_ids)
+        cube.write_root_velocity_to_sim(torch.zeros(len(ids), 6, device=dev), env_ids=env_ids)
+        env.sim.render()
+        cam.update(0.0, force_recompute=True)
+        out = cam.data.output
+        return (out["rgb"][env_ids, ..., :3].cpu().numpy(),
+                out["distance_to_image_plane"][env_ids, ..., 0].cpu().numpy())
+
+    queue = list(todo)
+    slots: list[Job | None] = [None] * n
+    done, frames, videos = 0, 0, []  # frames: images rendered (all rows, all sub-envs)
+    diffs = {"rgb": [], "depth": []}
+    start = time.perf_counter()
+    t_load = t_render = t_write = 0.0
+    while True:
+        t0 = time.perf_counter()
+        for i in range(n):
+            if slots[i] is None and queue:
+                slots[i] = Job(queue.pop(0))
+        t_load += time.perf_counter() - t0
+        ids = [i for i in range(n) if slots[i] is not None]
+        if not ids:
+            break
+        q = np.stack([slots[i].joint_pos[max(slots[i].k, 0)] for i in ids])
+        pose = np.stack([slots[i].cube_pose[max(slots[i].k, 0)] for i in ids])
+        t0 = time.perf_counter()
+        rgb, depth = render(ids, q, pose)
+        if args.check:
+            rgb2, depth2 = render(ids, q, pose)
+            diffs["rgb"].append(np.abs(rgb.astype(int) - rgb2).max(axis=(1, 2, 3)))
+            both = np.isfinite(depth) & np.isfinite(depth2)
+            diffs["depth"].append(np.where(both, np.abs(depth - depth2), 0).max(axis=(1, 2)))
+        t_render += time.perf_counter() - t0
+        frames += len(ids)
+        for j, i in enumerate(ids):
+            job = slots[i]
+            if job.k >= 0 and job.k % ds.RENDER_PERIOD == 0:
+                kept = job.k // ds.RENDER_PERIOD
+                job.rgb[kept], job.depth[kept] = rgb[j], ds.depth_to_mm(depth[j])
+            job.k += 1
+            if job.k == job.n_rows:
+                t0 = time.perf_counter()
+                ds.write_render(job.path, job.rows, job.rgb, job.depth)
+                if len(videos) < args.video:
+                    videos.append(write_video(job, meta["phases"]))
+                t_write += time.perf_counter() - t0
+                done += 1
+                slots[i] = None
+                if done % 20 == 0 or done == len(todo):
+                    wall = time.perf_counter() - start
+                    print(f"  {done}/{len(todo)} episodes, {frames / wall:.0f} frames/s", flush=True)
+    wall = time.perf_counter() - start
+    print(f"\ndone: {done} episodes, {frames} frames in {wall:.0f} s ({frames / wall:.0f} frames/s; render "
+          f"{t_render:.0f} s, load {t_load:.0f} s, write {t_write:.0f} s) with {n} sub-envs", flush=True)
+    if args.check:
+        rgb_d, depth_d = np.concatenate(diffs["rgb"]), np.concatenate(diffs["depth"])
+        print(f"check, first vs second render of the same state: RGB max abs difference: median {np.median(rgb_d):.0f}, "
+              f"max {rgb_d.max():.0f} (of 255), {np.mean(rgb_d > 0):.1%} of frames differ; depth max difference: "
+              f"median {np.median(depth_d) * 1000:.1f} mm, max {depth_d.max() * 1000:.1f} mm", flush=True)
+    for v in videos:
+        print(f"video: {v}", flush=True)
+    sizes = [p.stat().st_size for p in (root / "episodes").glob("seed_*.h5")]
+    print(f"episode files: {len(sizes)}, {sum(sizes) / 2**20:.0f} MiB in all, {np.mean(sizes) / 2**20:.1f} MiB each",
+          flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    code = 1
+    try:
+        code = main()
+    except BaseException:
+        traceback.print_exc()
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)  # Kit's close() can hang

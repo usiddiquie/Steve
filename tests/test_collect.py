@@ -273,6 +273,39 @@ class TestDataset(unittest.TestCase):
             np.testing.assert_array_equal(e[k], v)
         np.testing.assert_array_equal(e["final/state/cube_pose"], r["final"]["state/cube_pose"])
 
+    def test_depth_mm(self):
+        d = np.array([0.5, 1.2345, np.inf, np.nan, 0.0, 100.0])
+        mm = ds.depth_to_mm(d)
+        np.testing.assert_array_equal(mm, [500, 1234, 0, 0, 0, 65534])
+        back = ds.depth_from_mm(mm, no_hit=2.0)
+        np.testing.assert_allclose(back[:2], [0.5, 1.234])
+        self.assertEqual(back[2], 2.0)
+
+    def test_render_rows(self):
+        np.testing.assert_array_equal(ds.render_rows(7), [0, 3, 6])
+
+    def test_render_group(self):
+        try:
+            import h5py  # noqa: F401
+        except ImportError:
+            self.skipTest("h5py not installed")
+        r = fake_result(3, "success", steps=7)
+        path = ds.episode_path(self.root, 3)
+        ds.write_episode(path, r)
+        self.assertFalse(ds.is_rendered(path))
+        rows = ds.render_rows(7)
+        rgb = np.random.default_rng(0).integers(0, 255, (len(rows), 8, 8, 3), dtype=np.uint8)
+        depth = np.full((len(rows), 8, 8), 700, np.uint16)
+        ds.write_render(path, rows, rgb, depth)
+        ds.write_render(path, rows, rgb, depth)  # again: replaces
+        self.assertTrue(ds.is_rendered(path))
+        e = ds.read_episode(path)
+        np.testing.assert_array_equal(e["render/wrist_rgb"], rgb)
+        np.testing.assert_array_equal(e["render/wrist_depth_mm"], depth)
+        np.testing.assert_array_equal(e["render/rows"], rows)
+        np.testing.assert_array_equal(e["t"], r["frames"]["t"])  # the recorded data is untouched
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [path.name])
+
 
 if __name__ == "__main__":
     unittest.main()

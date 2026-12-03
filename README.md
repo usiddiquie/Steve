@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (118 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (121 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -50,6 +50,7 @@ $PY scripts/pick_place_demo.py --headless --episodes 3               # pick and 
 $PY scripts/pick_place_demo.py --headless --episodes 30 --no-video   # pass / fail, phase times, base speeds
 $PY scripts/expert_throughput.py --headless --envs 64 --servers 4    # parallel expert episodes per hour (~13 min)
 $PY scripts/collect_expert.py --headless --episodes 100              # expert dataset -> data/pick_place_v1/ (resumable)
+ scripts/render_dataset.py --headless --video 3                   # wrist RGB-D images into it, 10 Hz (resumable)
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -77,7 +78,7 @@ source/steve_il/
                    each running its own episodes, one controller each; records them), dataset (HDF5 episodes,
                    index, resumable seeds)
 scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput,
-                   collect_expert
+                   collect_expert, render_dataset
 tools/             derive the URDFs and the cuRobo model
 tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect
 ```
@@ -132,6 +133,15 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   `data/pick_place_v1/episodes/seed_NNNNNN.h5`; `index.jsonl` has every seed's outcome, `meta.json` the joint order,
   action layout and the runs (commit, arguments). Running again with a larger `--episodes` skips finished seeds. No
   cameras: wrist images come from a render pass over the recorded states. Recording costs 0.3 ms per step.
+- **Render pass** (`scripts/render_dataset.py`). No physics: 32 sub-envs each take an episode, every iteration writes
+  each sub-env's next recorded state (all joints, cube) and renders once. Every 30 Hz row is rendered and every third
+  kept (10 Hz, `render/wrist_rgb` uint8, `render/wrist_depth_mm` uint16, 0 = no hit), because the RTX renderer
+  accumulates lighting over frames: a second render of the same state differs a little (RGB mean ~2-4 of 255, some
+  edge pixels much more, in every anti-aliasing mode), so the images get the frame history a live env gives them
+  (one render per control step; 15 frames of the first state for the settle). `--check` renders twice: the depth is
+  identical (no lag). The wrist camera is a `TiledCamera` (all sub-envs in one render): ~12x faster than one camera
+  per sub-env, the same depth, RGB a little noisier (faint ringing at the image edges), so the policy must see the
+  tiled camera too.
 
 ## Results (seeds 0-29, `--headless --episodes 30 --no-video`)
 | base | success | time to close (median / max) | TCP sideways at close (median / max) |
@@ -162,6 +172,9 @@ Parallel expert (`scripts/expert_throughput.py`, 5 min measured after 90 s, no c
 | 16 | 8 | yes | 37 / 76 | 4.7 | 530 | 46/48 | 6.9 GB |
 | 32 | 4 | yes | 39 / 154 | 5.5 | 622 | 57/58 | 7.1 GB |
 | 64 | 4 | yes | 39 / 277 | 6.7 | 758 | 64/64 | 10.3 GB |
+
+Dataset `pick_place_v1` (seeds 0-99): collected in 9 min with 64 envs on 4 servers, **100/100** successful,
+episodes 30.3 s median (37.4 s max); rendered in 95 s (32 sub-envs, ~970 images/s); 7.2 MB per episode, 0.72 GB.
 
 env.step costs the same for 8 or 64 sub-envs; the expert is ~4.3 ms per sub-env and step at 64 (the servers together do ~230 expert
 control steps per second). The failures (seeds 4 and 40 at 16 envs, 21 at 32) repeat exactly
