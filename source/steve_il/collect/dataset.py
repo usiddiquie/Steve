@@ -5,6 +5,7 @@
         index.jsonl                one line per finished seed: status success / fail / aborted, outcome, file
         episodes/seed_000123.h5    a successful episode (failures only with --keep-failures, in failed/)
         render.json                the camera the render pass used (``scripts/render_dataset.py``)
+        masks.json                 the detector / segmenter settings of the masks (``scripts/segment_dataset.py``)
 
 An episode file (``write_episode``; ``read_episode`` gives it back as nested dicts of numpy arrays): attributes with
 the seed, outcome and scenario; datasets with one row per control step the expert acted in (30 Hz, see
@@ -14,7 +15,10 @@ in ``meta.json``'s order, cube in the env frame), ``obs/<group>/<term>``, ``acti
 
 The render pass adds ``render/``: ``rows`` (the rows rendered, every ``RENDER_PERIOD``-th: 10 Hz),
 ``wrist_rgb`` [T, H, W, 3] uint8 and ``wrist_depth_mm`` [T, H, W] uint16 (distance to the image plane in mm, 0 where
-nothing was hit), the wrist camera's images in the recorded state of those rows (``write_render``).
+nothing was hit), the wrist camera's images in the recorded state of those rows (``write_render``). Later passes
+add per-frame arrays to it (``add_render_arrays``): ``wrist_mask`` [T, H, W] uint8 (the cube's mask from Grounding
+DINO + SAM 2 on ``wrist_rgb``, ``perception.tracker``) with ``wrist_mask_state`` [T] int8 (searching / detected /
+tracked), and ``wrist_mask_gt`` [T, H, W] uint8 (the cube's mask from the renderer's instance segmentation).
 
 h5py is imported where it is used, so the rest imports without it.
 """
@@ -118,6 +122,44 @@ def write_render(path: Path, rows: np.ndarray, rgb: np.ndarray, depth_mm: np.nda
         g.create_dataset("wrist_rgb", data=rgb, chunks=(1, *rgb.shape[1:]), **img)
         g.create_dataset("wrist_depth_mm", data=depth_mm, chunks=(1, *depth_mm.shape[1:]), **img)
     tmp.replace(path)
+
+
+def has_render_array(path: Path, name: str) -> bool:
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        return f"render/{name}" in f
+
+
+def add_render_arrays(path: Path, arrays: dict[str, np.ndarray], attrs: dict | None = None) -> None:
+    """Add (or replace) per-frame arrays in an episode's ``render/`` group, e.g. masks; one chunk per frame, gzip.
+    Via a copy that replaces the file, like ``write_render``. ``attrs`` go on every array written."""
+    import shutil
+
+    import h5py
+
+    path = Path(path)
+    arrays = {name: np.asarray(a) for name, a in arrays.items()}
+    with h5py.File(path, "r") as f:
+        n = len(f["render/rows"])
+    for name, a in arrays.items():
+        if len(a) != n:
+            raise ValueError(f"{name}: {len(a)} frames, the episode has {n}")
+    tmp = path.with_suffix(".render.tmp")
+    shutil.copyfile(path, tmp)
+    try:
+        with h5py.File(tmp, "a") as f:
+            g = f["render"]
+            for name, a in arrays.items():
+                if name in g:
+                    del g[name]
+                d = g.create_dataset(name, data=a, chunks=(1, *a.shape[1:]) if a.ndim > 1 else None,
+                                     compression="gzip", compression_opts=4, shuffle=True)
+                for k, v in (attrs or {}).items():
+                    d.attrs[k] = v
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class Index:

@@ -123,17 +123,20 @@ class PickPlaceEnvCfg(SteveEnvCfg):
         self.actions.base.response = None  # ideal base (v1)
 
 
-def with_wrist_camera(cfg: PickPlaceEnvCfg, update_period: float = 0.0, tiled: bool = True) -> PickPlaceEnvCfg:
+def with_wrist_camera(cfg: PickPlaceEnvCfg, update_period: float = 0.0, tiled: bool = True,
+                      data_types: tuple[str, ...] = wcam.DATA_TYPES) -> PickPlaceEnvCfg:
     """Add the wrist RGB-D camera (``update_period`` 0: rendered every control step). ``tiled``: one render of all
     sub-envs' cameras (``TiledCamera``), ~12x faster with 32 sub-envs; same depth, RGB within the renderer's own
-    frame-to-frame noise. Datasets are rendered tiled, so a policy should see the tiled camera too."""
+    frame-to-frame noise. Datasets are rendered tiled, so a policy should see the tiled camera too. ``data_types``:
+    e.g. with ``"instance_id_segmentation_fast"`` (raw ids; ``camera.data.info`` maps them to prim paths)."""
     focal, aperture = wcam.focal_and_aperture()
     cfg.scene.wrist_cam = (TiledCameraCfg if tiled else CameraCfg)(
         prim_path=f"{{ENV_REGEX_NS}}/Robot/{wcam.MOUNT_LINK}/{WRIST_CAM}",
         update_period=update_period,
         width=wcam.WIDTH,
         height=wcam.HEIGHT,
-        data_types=list(wcam.DATA_TYPES),
+        data_types=list(data_types),
+        colorize_instance_id_segmentation=False,
         spawn=sim_utils.PinholeCameraCfg(focal_length=focal, horizontal_aperture=aperture, clipping_range=wcam.CLIP),
         offset=CameraCfg.OffsetCfg(pos=wcam.MOUNT_POS, rot=tuple(float(v) for v in wcam.mount_quat()), convention="ros"),
     )

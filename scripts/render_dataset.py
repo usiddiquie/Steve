@@ -15,6 +15,12 @@ again, and run after the dataset has been extended.
 ``--check`` renders every row a second time and compares: the depth must be the same (an image that showed an
 earlier state, a lag, would differ); the RGB difference is the renderer's accumulation, reported.
 ``--video K``: MP4s of the first K episodes rendered (wrist RGB | depth 0-2 m, 10 fps) in logs/videos/.
+
+``--gt-mask``: instead, the cube's true mask in episodes that have images: the renderer's instance segmentation at
+the kept rows only (no settling: segmentation and depth do not accumulate over frames) -> ``render/wrist_mask_gt``
+(``collect.dataset.add_render_arrays``), to measure the detector + SAM 2 masks against. The depth is rendered again
+alongside and compared with the stored depth: the replayed states must give the same images (they do, but for
+1-4 pixels per frame on silhouette edges).
 """
 
 import argparse
@@ -36,6 +42,7 @@ parser.add_argument("--limit", type=int, default=None, help="render at most this
 parser.add_argument("--check", action="store_true", help="render every row twice and compare")
 parser.add_argument("--no-tiled", action="store_true", help="one render product per camera (slow; for comparison)")
 parser.add_argument("--video", type=int, default=0, help="MP4s of the first K episodes rendered")
+parser.add_argument("--gt-mask", action="store_true", help="render the cube's true masks (see above)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -52,6 +59,7 @@ from steve_il.envs.pick_place_env_cfg import WRIST_CAM, PickPlaceEnvCfg, with_wr
 from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
 SETTLE_RENDERS = 15  # frames of the first state before an episode's row 0 (0.5 s at 30 Hz)
+SEG = "instance_id_segmentation_fast"
 CAMERA = {"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG, "mount_link": wcam.MOUNT_LINK,
           "mount_pos": list(wcam.MOUNT_POS), "look_at": list(wcam.LOOK_AT), "clip": list(wcam.CLIP),
           "depth": "distance to the image plane, uint16 mm, 0 = no hit"}
@@ -60,8 +68,8 @@ CAMERA = {"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG,
 class Job:
     """One episode being rendered."""
 
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, path: Path, gt_mask: bool = False):
+        self.path, self.gt_mask = path, gt_mask
         with h5py.File(path, "r") as f:
             self.n_rows = len(f["t"])
             self.rows = ds.render_rows(self.n_rows)
@@ -70,9 +78,12 @@ class Job:
             self.t = f["t"][()][self.rows]
             self.phase = f["expert/phase"][()][self.rows]
             self.seed = int(f.attrs["seed"])
-        self.k = -SETTLE_RENDERS  # row being rendered (negative: settling on row 0)
+            self.depth_stored = f["render/wrist_depth_mm"][()] if gt_mask else None
+        # row being rendered (negative: settling on row 0); --gt-mask: only the kept rows, no settling
+        self.k, self.step = (0, ds.RENDER_PERIOD) if gt_mask else (-SETTLE_RENDERS, 1)
         self.rgb = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH, 3), np.uint8)
         self.depth = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH), np.uint16)
+        self.mask = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH), np.uint8)
 
 
 def write_video(job: Job, phases: list[str]) -> Path:
@@ -103,9 +114,15 @@ def main() -> int:
     if (root / ds.RENDER).exists():
         if json.loads((root / ds.RENDER).read_text()) != json.loads(json.dumps(render_meta)):
             raise SystemExit(f"{root / ds.RENDER} has other camera settings; render into a copy of the dataset")
+    elif args.gt_mask:
+        raise SystemExit(f"{root} has no images yet: render them first")
     else:
         (root / ds.RENDER).write_text(json.dumps(render_meta, indent=1))
-    todo = [p for p in sorted((root / "episodes").glob("seed_*.h5")) if not ds.is_rendered(p)]
+    episodes = sorted((root / "episodes").glob("seed_*.h5"))
+    if args.gt_mask:
+        todo = [p for p in episodes if ds.is_rendered(p) and not ds.has_render_array(p, "wrist_mask_gt")]
+    else:
+        todo = [p for p in episodes if not ds.is_rendered(p)]
     total = len(todo)
     if args.limit is not None:
         todo = todo[: args.limit]
@@ -113,7 +130,8 @@ def main() -> int:
     if not todo:
         return 0
 
-    cfg = with_wrist_camera(PickPlaceEnvCfg(), tiled=not args.no_tiled)
+    data_types = (*wcam.DATA_TYPES, SEG) if args.gt_mask else wcam.DATA_TYPES
+    cfg = with_wrist_camera(PickPlaceEnvCfg(), tiled=not args.no_tiled, data_types=data_types)
     cfg.scene.num_envs = min(args.envs, len(todo))
     env = ManagerBasedRLEnv(cfg)
     env.reset()
@@ -122,6 +140,13 @@ def main() -> int:
         raise SystemExit("the robot's joints differ from the dataset's (meta.json)")
     n, dev = env.num_envs, env.device
     origins = env.scene.env_origins
+
+    def cube_mask(ids: list[int]) -> np.ndarray:
+        """The cube's pixels: instance ids whose prim lies under an env's ``cube``."""
+        labels = cam.data.info[SEG]["idToLabels"]
+        cube_ids = [int(i) for i, path in labels.items() if "/cube" in str(path).lower()]
+        seg = cam.data.output[SEG][ids, ..., 0]
+        return torch.isin(seg, torch.tensor(cube_ids, dtype=seg.dtype, device=seg.device)).cpu().numpy()
 
     def render(ids: list[int], q: np.ndarray, pose: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         env_ids = torch.tensor(ids, dtype=torch.long, device=dev)
@@ -141,13 +166,14 @@ def main() -> int:
     slots: list[Job | None] = [None] * n
     done, frames, videos = 0, 0, []  # frames: images rendered (all rows, all sub-envs)
     diffs = {"rgb": [], "depth": []}
+    gt_depth_off, gt_hit_diff, gt_area = [], [], []  # --gt-mask: per episode
     start = time.perf_counter()
     t_load = t_render = t_write = 0.0
     while True:
         t0 = time.perf_counter()
         for i in range(n):
             if slots[i] is None and queue:
-                slots[i] = Job(queue.pop(0))
+                slots[i] = Job(queue.pop(0), gt_mask=args.gt_mask)
         t_load += time.perf_counter() - t0
         ids = [i for i in range(n) if slots[i] is not None]
         if not ids:
@@ -156,6 +182,7 @@ def main() -> int:
         pose = np.stack([slots[i].cube_pose[max(slots[i].k, 0)] for i in ids])
         t0 = time.perf_counter()
         rgb, depth = render(ids, q, pose)
+        mask = cube_mask(ids) if args.gt_mask else None
         if args.check:
             rgb2, depth2 = render(ids, q, pose)
             diffs["rgb"].append(np.abs(rgb.astype(int) - rgb2).max(axis=(1, 2, 3)))
@@ -168,11 +195,22 @@ def main() -> int:
             if job.k >= 0 and job.k % ds.RENDER_PERIOD == 0:
                 kept = job.k // ds.RENDER_PERIOD
                 job.rgb[kept], job.depth[kept] = rgb[j], ds.depth_to_mm(depth[j])
-            job.k += 1
-            if job.k == job.n_rows:
+                if job.gt_mask:
+                    job.mask[kept] = mask[j]
+            job.k += job.step
+            if job.k >= job.n_rows:
                 t0 = time.perf_counter()
-                ds.write_render(job.path, job.rows, job.rgb, job.depth)
-                if len(videos) < args.video:
+                if job.gt_mask:
+                    both = (job.depth > 0) & (job.depth_stored > 0)
+                    off = (np.where(both, np.abs(job.depth.astype(int) - job.depth_stored), 0) > 5).sum(axis=(1, 2))
+                    gt_depth_off.append(int(off.max()))
+                    gt_hit_diff.append(int(((job.depth > 0) != (job.depth_stored > 0)).sum()))
+                    gt_area.append(job.mask.sum(axis=(1, 2)))
+                    ds.add_render_arrays(job.path, {"wrist_mask_gt": job.mask},
+                                         attrs={"source": f"renderer {SEG}, prims under */cube"})
+                else:
+                    ds.write_render(job.path, job.rows, job.rgb, job.depth)
+                if len(videos) < args.video and not job.gt_mask:
                     videos.append(write_video(job, meta["phases"]))
                 t_write += time.perf_counter() - t0
                 done += 1
@@ -188,6 +226,11 @@ def main() -> int:
         print(f"check, first vs second render of the same state: RGB max abs difference: median {np.median(rgb_d):.0f}, "
               f"max {rgb_d.max():.0f} (of 255), {np.mean(rgb_d > 0):.1%} of frames differ; depth max difference: "
               f"median {np.median(depth_d) * 1000:.1f} mm, max {depth_d.max() * 1000:.1f} mm", flush=True)
+    if args.gt_mask:
+        area = np.concatenate(gt_area)
+        print(f"gt masks: cube in {np.mean(area > 0):.1%} of frames, area median {np.median(area[area > 0]):.0f} px; "
+              f"depth vs stored: at most {max(gt_depth_off)} pixels per frame > 5 mm off (silhouette edges), "
+              f"pixels hit in one and not the other: max {max(gt_hit_diff)} per episode", flush=True)
     for v in videos:
         print(f"video: {v}", flush=True)
     sizes = [p.stat().st_size for p in (root / "episodes").glob("seed_*.h5")]

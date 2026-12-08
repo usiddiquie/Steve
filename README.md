@@ -51,6 +51,9 @@ $PY scripts/pick_place_demo.py --headless --episodes 30 --no-video   # pass / fa
 $PY scripts/expert_throughput.py --headless --envs 64 --servers 4    # parallel expert episodes per hour (~13 min)
 $PY scripts/collect_expert.py --headless --episodes 100              # expert dataset -> data/pick_place_v1/ (resumable)
 $PY scripts/render_dataset.py --headless --video 3                   # wrist RGB-D images into it, 10 Hz (resumable)
+$PY scripts/segment_dataset.py --shard 0/3 & ...                     # cube masks: Grounding DINO + SAM 2 (no Isaac)
+$PY scripts/render_dataset.py --headless --gt-mask                   # the cube's true masks, to measure them against
+$PY scripts/mask_report.py                                           # mask quality vs the true masks
 $PY scripts/train_fm.py --name v1                                    # flow-matching policy -> outputs/fm/v1/ (~70 min)
 $PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 30000 100000   # closed loop, 50 held-out seeds
 $PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 100000 --episodes 3 --envs 3 --video 3
@@ -80,13 +83,14 @@ source/steve_il/
   collect/         episode (one expert episode: gripper schedule, success check; numpy), parallel (N sub-envs,
                    each running its own episodes, one controller each; records them), dataset (HDF5 episodes,
                    index, resumable seeds)
+  perception/      tracker (Grounding DINO finds the cube from a prompt, SAM 2 tracks it; causal, many streams)
   policy/          data (10 Hz samples from the dataset, normalisers), model (RGB-D ResNet-18 + 1D U-Net, flow matching),
                    rollout (10 Hz chunks -> 30 Hz env actions, gripper driver, episode judge; numpy)
 scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput,
-                   collect_expert, render_dataset, train_fm, eval_policy
+                   collect_expert, render_dataset, segment_dataset, mask_report, train_fm, eval_policy
 tools/             derive the URDFs and the cuRobo model
 tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect,
-                   test_policy
+                   test_policy, test_perception
 ```
 
 ## How it fits together
@@ -148,6 +152,20 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   identical (no lag). The wrist camera is a `TiledCamera` (all sub-envs in one render): ~12x faster than one camera
   per sub-env, the same depth, RGB a little noisier (faint ringing at the image edges), so the policy must see the
   tiled camera too.
+- **Cube masks** (`perception/tracker.py`, `scripts/segment_dataset.py`), for the sim-to-real observation (depth +
+  object mask, no RGB into the policy): made from the rendered RGB the way the real robot will make them, not taken
+  from the renderer. Grounding DINO (tiny, prompt "a red cube.") runs on every frame until its best box scores 0.5
+  (background boxes score ~0.3, the cube 0.6-0.9), then SAM 2.1 (small, bfloat16, streaming) tracks the cube from
+  that box; 3 frames without a mask drop the track and the search starts again. Causal (a frame's mask depends on
+  it and earlier frames only), so the same code runs live. SAM 2's session keeps every frame and output; the tracker
+  drops all but the 16 frames SAM 2 reads back (flat ~1.6 GB per stream set instead of ~12 MB more per frame).
+  Many streams share the models: one detector batch for the searching ones, the image encoder in batches. Cost on
+  the RTX 4080 SUPER: detector ~100 ms per image (the library's post-processing, which decodes the text of all 900
+  boxes, cost 150 ms more and is skipped), SAM 2 ~24 ms per frame (encoder 11, memory + decoder 13). Stored as
+  `render/wrist_mask` (+ `wrist_mask_state`: searching / detected / tracked) next to the images; settings in
+  `masks.json`. `render_dataset.py --gt-mask` renders the cube's true mask (instance segmentation) at the kept rows
+  into `render/wrist_mask_gt`, and re-renders the depth to check the replay (identical but for 1-4 silhouette-edge
+  pixels per frame); `mask_report.py` compares the two.
 - **Flow-matching policy** (`policy/`, `scripts/train_fm.py`). 10 Hz; step j is recorded row 3j. Observation, 2
   steps: wrist RGB-D (depth clipped at 2 m; random 116 x 116 crop in training, centre crop otherwise) and the
   `obs/policy` state (arm joints, gripper joint, base x, y, sin / cos yaw in the room, odometry twist); no privileged

@@ -306,6 +306,33 @@ class TestDataset(unittest.TestCase):
         np.testing.assert_array_equal(e["t"], r["frames"]["t"])  # the recorded data is untouched
         self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [path.name])
 
+    def test_render_arrays(self):
+        try:
+            import h5py  # noqa: F401
+        except ImportError:
+            self.skipTest("h5py not installed")
+        r = fake_result(4, "success", steps=7)
+        path = ds.episode_path(self.root, 4)
+        ds.write_episode(path, r)
+        rows = ds.render_rows(7)
+        rgb = np.zeros((len(rows), 8, 8, 3), np.uint8)
+        ds.write_render(path, rows, rgb, np.zeros((len(rows), 8, 8), np.uint16))
+        self.assertFalse(ds.has_render_array(path, "wrist_mask"))
+        mask = np.random.default_rng(0).integers(0, 2, (len(rows), 8, 8), dtype=np.uint8)
+        state = np.arange(len(rows), dtype=np.int8)
+        ds.add_render_arrays(path, {"wrist_mask": 1 - mask, "wrist_mask_state": state}, attrs={"note": "first"})
+        ds.add_render_arrays(path, {"wrist_mask": mask}, attrs={"note": "again"})  # replaces; the rest stays
+        self.assertTrue(ds.has_render_array(path, "wrist_mask"))
+        e = ds.read_episode(path)
+        np.testing.assert_array_equal(e["render/wrist_mask"], mask)
+        np.testing.assert_array_equal(e["render/wrist_mask_state"], state)
+        np.testing.assert_array_equal(e["render/wrist_rgb"], rgb)
+        with h5py.File(path, "r") as f:
+            self.assertEqual(f["render/wrist_mask"].attrs["note"], "again")
+        with self.assertRaises(ValueError):  # one entry per rendered frame
+            ds.add_render_arrays(path, {"wrist_mask": mask[:-1]})
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [path.name])
+
 
 if __name__ == "__main__":
     unittest.main()
