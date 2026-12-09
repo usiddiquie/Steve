@@ -6,9 +6,11 @@ from a text prompt, SAM 2 then tracks it frame by frame (no Isaac; the same code
   mask. Only the past ``MEMORY_FRAMES`` frames are kept (SAM 2 reads its 6 memory frames and 16 object pointers
   back, never further), so a long episode does not fill the GPU.
 * ``ObjectTracker``: one camera stream. Causal: a frame's mask only depends on it and earlier frames. Searching:
-  the detector runs on every frame until the best box scores ``BOX_THRESHOLD``; that frame starts a SAM 2 track
-  from the box. The track is dropped when its mask stays smaller than ``MIN_AREA`` for ``LOST_FRAMES`` frames
-  (the object left the view, or SAM 2 lost it); searching starts again with the next frame.
+  the detector runs on every frame until the best box scores ``BOX_THRESHOLD`` and is no larger than
+  ``MAX_AREA_FRAC`` of the image; that frame starts a SAM 2 track from the box. The track is dropped when its mask
+  stays smaller than ``MIN_AREA`` for ``LOST_FRAMES`` frames (the object left the view, or SAM 2 lost it), or at
+  once when the mask grows past ``MAX_AREA_FRAC`` (it is not the object); searching starts again with the next
+  frame.
 * ``step_trackers``: many streams at once (episodes of a dataset, sub-envs of a live env): one detector batch for
   all searching streams, the SAM 2 image encoder in batches, then SAM 2's memory and mask decoder stream by stream.
 
@@ -27,6 +29,10 @@ SEGMENTER = "facebook/sam2.1-hiera-small"
 PROMPT = "a red cube."
 BOX_THRESHOLD = 0.5  # best-box score; background boxes (table edges, floor) score ~0.3, the cube ~0.6-0.9
 MIN_AREA = 4  # [px] a smaller mask counts as no mask
+# the object's box and mask are never larger than this fraction of the image (the cube: at most 7%, held in the
+# gripper). With the cube far away or not in view, the detector's best box is at times the table or the gripper
+# (score 0.5-0.67, box 6-100% of the image); SAM 2 then tracks that, and the gripper is never lost.
+MAX_AREA_FRAC = 0.1
 LOST_FRAMES = 3  # frames without a mask before a track is dropped (0.3 s at 10 Hz)
 MEMORY_FRAMES = 16  # past frames SAM 2 reads back: 6 memory frames, 16 object pointers
 ENCODE_BATCH = 16  # frames per SAM 2 image-encoder call
@@ -42,6 +48,7 @@ class TrackerConfig:
     box_threshold: float = BOX_THRESHOLD
     min_area: int = MIN_AREA
     lost_frames: int = LOST_FRAMES
+    max_area_frac: float = MAX_AREA_FRAC
     segmenter_dtype: str = "bfloat16"  # ~2x faster than float32 on an RTX 4080; masks IoU ~0.99 with float32's
 
     def to_dict(self) -> dict:
@@ -168,9 +175,16 @@ class ObjectTracker:
         detection = self.detector([image])[0] if self.searching else None
         return self.step_with(image, detection)
 
-    def will_segment(self, detection: tuple[float, list[float]] | None) -> bool:
+    def will_segment(self, detection: tuple[float, list[float]] | None, image_shape: tuple[int, ...]) -> bool:
         """Whether ``step_with(image, detection)`` runs SAM 2: tracking, or the detection starts a track."""
-        return not self.searching or detection[0] >= self.cfg.box_threshold
+        return not self.searching or self._starts(detection, image_shape)
+
+    def _starts(self, detection: tuple[float, list[float]], image_shape: tuple[int, ...]) -> bool:
+        score, (x0, y0, x1, y1) = detection
+        return score >= self.cfg.box_threshold and (x1 - x0) * (y1 - y0) <= self._max_area(image_shape)
+
+    def _max_area(self, image_shape: tuple[int, ...]) -> float:
+        return self.cfg.max_area_frac * image_shape[0] * image_shape[1]
 
     def step_with(self, image: np.ndarray, detection: tuple[float, list[float]] | None,
                   encoded=None) -> tuple[np.ndarray, int]:
@@ -179,11 +193,13 @@ class ObjectTracker:
         empty = np.zeros(image.shape[:2], bool)
         state = TRACKED
         if self.searching:
-            score, box = detection
-            if score < self.cfg.box_threshold:
+            if not self._starts(detection, image.shape):
                 return empty, SEARCHING
-            self.stream, self.missing, state = self.segmenter.start(box), 0, DETECTED
+            self.stream, self.missing, state = self.segmenter.start(detection[1]), 0, DETECTED
         mask = self.stream.step(image, encoded)
+        if mask.sum() > self._max_area(image.shape):
+            self.reset()  # too big to be the object: search again from the next frame
+            return empty, state
         if mask.sum() >= self.cfg.min_area:
             self.missing = 0
             return mask, state
@@ -201,7 +217,7 @@ def step_trackers(trackers: list[ObjectTracker], images: list[np.ndarray]) -> tu
     if searching:
         found = trackers[searching[0]].detector([images[i] for i in searching])
         detections = dict(zip(searching, found))
-    seg = [i for i, t in enumerate(trackers) if t.will_segment(detections.get(i))]
+    seg = [i for i, t in enumerate(trackers) if t.will_segment(detections.get(i), images[i].shape)]
     encoded = dict(zip(seg, trackers[seg[0]].segmenter.encode([images[i] for i in seg]))) if seg else {}
     out = [t.step_with(im, detections.get(i), encoded.get(i)) for i, (t, im) in enumerate(zip(trackers, images))]
     return [m for m, _ in out], [s for _, s in out]

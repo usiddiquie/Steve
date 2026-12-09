@@ -59,7 +59,10 @@ class FakeSegmenter:
         return [("enc", int(im[0, 0, 0])) for im in images]
 
 
-def make(cfg=tr.TrackerConfig(min_area=2, lost_frames=2)):
+CFG = tr.TrackerConfig(min_area=2, lost_frames=2, max_area_frac=0.5)  # 8 x 8 images: box 9 px, masks up to 32 px
+
+
+def make(cfg=CFG):
     det, seg = FakeDetector(), FakeSegmenter()
     return tr.ObjectTracker(det, seg, cfg), det, seg
 
@@ -88,6 +91,18 @@ class TestTracker(unittest.TestCase):
         self.assertEqual(len(seg.streams), 2)
         self.assertTrue(t.stream is seg.streams[1])
 
+    def test_too_big_is_not_the_object(self):
+        # a box over max_area_frac does not start a track (the fake box is 9 px of 64: 14%)
+        t, det, seg = make(tr.TrackerConfig(min_area=2, lost_frames=2, max_area_frac=0.1))
+        self.assertEqual(t.step(frame(5, 0.9))[1], tr.SEARCHING)
+        self.assertEqual(len(seg.streams), 0)
+        # a mask that grows past it drops the track at once; the next frame is searched
+        t, det, seg = make()
+        out = [t.step(im) for im in (frame(5, 0.9), frame(40, 0.9), frame(6, 0.2), frame(6, 0.9), frame(7, 0.0))]
+        self.assertEqual([int(m.sum()) for m, _ in out], [5, 0, 0, 6, 7])
+        self.assertEqual([s for _, s in out], [tr.DETECTED, tr.TRACKED, tr.SEARCHING, tr.DETECTED, tr.TRACKED])
+        self.assertEqual(len(seg.streams), 2)
+
     def test_reset(self):
         t, _, seg = make()
         t.step(frame(5, 0.9))
@@ -99,7 +114,7 @@ class TestTracker(unittest.TestCase):
 
     def test_step_trackers_batches_detection(self):
         det, seg = FakeDetector(), FakeSegmenter()
-        cfg = tr.TrackerConfig(min_area=2, lost_frames=2)
+        cfg = CFG
         ts = [tr.ObjectTracker(det, seg, cfg) for _ in range(3)]
         masks, states = tr.step_trackers(ts, [frame(5, 0.9), frame(5, 0.1), frame(0, 0.0)])
         self.assertEqual(states, [tr.DETECTED, tr.SEARCHING, tr.SEARCHING])

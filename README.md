@@ -156,7 +156,10 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   object mask, no RGB into the policy): made from the rendered RGB the way the real robot will make them, not taken
   from the renderer. Grounding DINO (tiny, prompt "a red cube.") runs on every frame until its best box scores 0.5
   (background boxes score ~0.3, the cube 0.6-0.9), then SAM 2.1 (small, bfloat16, streaming) tracks the cube from
-  that box; 3 frames without a mask drop the track and the search starts again. Causal (a frame's mask depends on
+  that box; 3 frames without a mask drop the track and the search starts again. A box or mask over 10 % of the
+  image is not the cube (held in the gripper it covers at most 7 %): with the cube far away or not yet in view, the
+  detector's best box was at times the table or the gripper (score 0.5-0.67), and SAM 2 then tracked that for the
+  rest of the episode (150 of 1000 episodes; mean IoU 0.84 before this rule, 0.92 after). Causal (a frame's mask depends on
   it and earlier frames only), so the same code runs live. SAM 2's session keeps every frame and output; the tracker
   drops all but the 16 frames SAM 2 reads back (flat ~1.6 GB per stream set instead of ~12 MB more per frame).
   Many streams share the models: one detector batch for the searching ones, the image encoder in batches. Cost on
@@ -165,7 +168,12 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   `render/wrist_mask` (+ `wrist_mask_state`: searching / detected / tracked) next to the images; settings in
   `masks.json`. `render_dataset.py --gt-mask` renders the cube's true mask (instance segmentation) at the kept rows
   into `render/wrist_mask_gt`, and re-renders the depth to check the replay (identical but for 1-4 silhouette-edge
-  pixels per frame); `mask_report.py` compares the two.
+  pixels per frame); `mask_report.py` compares the two. On all 1000 episodes (~304k frames, cube in view in 91 %):
+  IoU with the true mask 0.92 (5th percentile 0.86; 0.90 while approaching, when the cube is small, 0.93-0.94
+  around the grasp); in view without a mask 1.2 % of frames, all before the first detection, none lost after it;
+  1 frame with a wrong mask and 33 masked with no cube in view; first mask 0.1 s after the cube comes into view
+  (median; 95th percentile 1.8 s, max 5.3 s); every episode masked. The pass took ~2.2 h with three processes
+  sharing the GPU (~12 frames/s each).
 - **Flow-matching policy** (`policy/`, `scripts/train_fm.py`). 10 Hz; step j is recorded row 3j. Observation, 2
   steps: wrist RGB-D (depth clipped at 2 m; random 116 x 116 crop in training, centre crop otherwise) and the
   `obs/policy` state (arm joints, gripper joint, base x, y, sin / cos yaw in the room, odometry twist); no privileged

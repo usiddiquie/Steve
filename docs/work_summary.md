@@ -15,6 +15,7 @@ flow-matching imitation policy on them and run it closed loop. Details, commands
 | Parallel expert | 64 sub-envs in one Isaac Sim process, one MPC per sub-env over 4 planner processes under CUDA MPS; crashed planners restart | `collect/parallel.py`, `planning/client.py`, `planning/mps.py` |
 | Dataset | every expert step at 30 Hz: full state, observations, actions, expert command; one HDF5 file per episode, resumable | `scripts/collect_expert.py`, `collect/dataset.py` |
 | Render pass | wrist RGB-D (128 x 128) from the recorded states at 10 Hz, tiled camera, no physics | `scripts/render_dataset.py` |
+| Cube masks | Grounding DINO finds the cube in the wrist RGB, SAM 2 tracks it (causal, as on the robot); the renderer's true masks to measure them | `perception/tracker.py`, `scripts/segment_dataset.py`, `scripts/mask_report.py` |
 | Policy | 2 observation steps of wrist RGB-D + robot state (no privileged state) -> 16-step chunks of base twist, relative arm targets, gripper; ResNet-18 (GroupNorm) + conditional 1D U-Net, flow matching, 10 Euler steps | `policy/data.py`, `policy/model.py`, `scripts/train_fm.py` |
 | Evaluation | closed loop on held-out seeds (10000+), 8 of 16 steps executed, 50 episodes in parallel | `policy/rollout.py`, `scripts/eval_policy.py` |
 
@@ -31,12 +32,16 @@ flow-matching imitation policy on them and run it closed loop. Details, commands
   checkpoints), placed 4-5 mm off the target; validation error close to training error. Once the cube is lifted
   it is placed in 16 of 21 episodes; 29 of 50 never lift it, and lifting takes ~2x as long as the expert's.
   Outcomes vary between runs, so 16/50 is good to about +-7.
+- Cube masks (Grounding DINO + SAM 2) on all 1000 episodes: IoU 0.92 with the true masks, never lost once found,
+  1 wrong frame; first mask 0.1 s (median) after the cube comes into view. ~2.2 h for the dataset.
 
 ## Findings
 
 - The RTX renderer accumulates lighting over frames, so the render pass renders every 30 Hz row (keeping every
   third) to give images the same history as a live env.
 - The planner MPC is GPU-bound: separate processes only overlap on the GPU under CUDA MPS (~1.6x).
+- The detector's best box is not always the object: with the cube far away it was the table or the gripper in 15 %
+  of episodes. A size limit (box or mask over 10 % of the image) fixed all of them.
 - Flow-matching validation loss does not pick checkpoints; closed-loop success does.
 - With 95 demonstrations the policy memorises (7/10 on training seeds, 0-2/50 on new ones); with 980 it
   generalises (16/50). The grasp is the bottleneck now.
@@ -46,4 +51,4 @@ flow-matching imitation policy on them and run it closed loop. Details, commands
 1. The grasp: demonstrations with perturbed execution near the cube so recoveries are shown (DART), and / or
    more demonstrations.
 2. More evaluation episodes (or repeats) to tell checkpoints and changes apart.
-3. Later: base response model and real-robot interfaces (sim-to-real).
+3. Sim-to-real (in progress): policy on depth + cube mask instead of RGB-D, then closed loop with live masks.

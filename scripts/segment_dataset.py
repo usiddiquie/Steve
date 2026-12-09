@@ -4,6 +4,7 @@ RGB (``perception.tracker``), the way the real robot will make them.
     python scripts/segment_dataset.py                          # data/pick_place_v1, every episode without masks
     python scripts/segment_dataset.py --shard 0/3 &            # three processes sharing the GPU (~2.5x faster)
     python scripts/segment_dataset.py --limit 4 --video 4      # a few, with overlay videos in logs/videos/
+    python scripts/segment_dataset.py --redo --seeds-file s.txt  # these episodes again (one seed per line)
 
 No Isaac Sim. Each episode is tracked causally from its first frame, as a live run would be: the detector searches
 until it finds the cube, SAM 2 tracks it from there, and a lost track goes back to searching. ``--batch`` episodes
@@ -34,6 +35,7 @@ parser.add_argument("--batch", type=int, default=8, help="episodes tracked side 
 parser.add_argument("--shard", default="0/1", help="k/n: this process does the episodes i with i %% n == k")
 parser.add_argument("--limit", type=int, default=None, help="at most this many episodes (of this shard)")
 parser.add_argument("--redo", action="store_true", help="also episodes that have masks")
+parser.add_argument("--seeds-file", type=Path, default=None, help="only these episodes (one seed per line)")
 parser.add_argument("--video", type=int, default=0, help="overlay MP4s of the first K episodes done")
 parser.add_argument("--device", default="cuda")
 args = parser.parse_args()
@@ -98,6 +100,9 @@ def main() -> int:
     k_shard, n_shard = (int(v) for v in args.shard.split("/"))
     cfg = tr.TrackerConfig()
     paths = sorted((args.data / "episodes").glob("seed_*.h5"))
+    if args.seeds_file is not None:
+        seeds = {int(v) for v in args.seeds_file.read_text().split()}
+        paths = [p for p in paths if int(p.stem.split("_")[1]) in seeds]
     paths = [p for i, p in enumerate(paths) if i % n_shard == k_shard]
     todo = [p for p in paths if ds.has_render_array(p, "wrist_rgb")
             and (args.redo or not ds.has_render_array(p, "wrist_mask"))]
