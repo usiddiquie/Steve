@@ -123,22 +123,34 @@ class PickPlaceEnvCfg(SteveEnvCfg):
         self.actions.base.response = None  # ideal base (v1)
 
 
-def with_wrist_camera(cfg: PickPlaceEnvCfg, update_period: float = 0.0, tiled: bool = True,
-                      data_types: tuple[str, ...] = wcam.DATA_TYPES) -> PickPlaceEnvCfg:
-    """Add the wrist RGB-D camera (``update_period`` 0: rendered every control step). ``tiled``: one render of all
-    sub-envs' cameras (``TiledCamera``), ~12x faster with 32 sub-envs; same depth, RGB within the renderer's own
-    frame-to-frame noise. Datasets are rendered tiled, so a policy should see the tiled camera too. ``data_types``:
-    e.g. with ``"instance_id_segmentation_fast"`` (raw ids; ``camera.data.info`` maps them to prim paths)."""
-    focal, aperture = wcam.focal_and_aperture()
+def with_wrist_camera(cfg, update_period: float = 0.0, tiled: bool = True,
+                      data_types: tuple[str, ...] = wcam.DATA_TYPES, camera: wcam.CameraModel | None = None):
+    """Add the wrist RGB-D camera (``update_period`` 0: rendered every control step) to any env config with a
+    Steve. ``tiled``: one render of all sub-envs' cameras (``TiledCamera``), ~12x faster with 32 sub-envs; same depth,
+    RGB within the renderer's own frame-to-frame noise. Datasets are rendered tiled, so a policy should see the tiled
+    camera too. ``data_types``: e.g. with ``"instance_id_segmentation_fast"`` (raw ids; ``camera.data.info`` maps them
+    to prim paths). ``camera``: a ``wrist_camera.CameraModel`` (intrinsics + mount); None: the pick-place datasets'
+    D405-like camera, built as it always was."""
+    if camera is None:
+        focal, aperture = wcam.focal_and_aperture()
+        spawn = sim_utils.PinholeCameraCfg(focal_length=focal, horizontal_aperture=aperture, clipping_range=wcam.CLIP)
+        size, pos, quat = (wcam.WIDTH, wcam.HEIGHT), wcam.MOUNT_POS, wcam.mount_quat()
+    else:
+        # camera_info's principal point counts pixel centres from 0; Isaac's offset is from the image's middle (w / 2)
+        k = camera.intrinsic_matrix()
+        k[2], k[5] = camera.cx + 0.5, camera.cy + 0.5
+        spawn = sim_utils.PinholeCameraCfg.from_intrinsic_matrix(k, camera.width, camera.height,
+                                                                 clipping_range=camera.clip, focal_length=2.0)
+        size, pos, quat = (camera.width, camera.height), camera.mount_pos, camera.mount_quat()
     cfg.scene.wrist_cam = (TiledCameraCfg if tiled else CameraCfg)(
         prim_path=f"{{ENV_REGEX_NS}}/Robot/{wcam.MOUNT_LINK}/{WRIST_CAM}",
         update_period=update_period,
-        width=wcam.WIDTH,
-        height=wcam.HEIGHT,
+        width=size[0],
+        height=size[1],
         data_types=list(data_types),
         colorize_instance_id_segmentation=False,
-        spawn=sim_utils.PinholeCameraCfg(focal_length=focal, horizontal_aperture=aperture, clipping_range=wcam.CLIP),
-        offset=CameraCfg.OffsetCfg(pos=wcam.MOUNT_POS, rot=tuple(float(v) for v in wcam.mount_quat()), convention="ros"),
+        spawn=spawn,
+        offset=CameraCfg.OffsetCfg(pos=tuple(pos), rot=tuple(float(v) for v in quat), convention="ros"),
     )
     return cfg
 

@@ -158,21 +158,22 @@ class WholeBodyMpc:
         return self.tcp_poses(q)[0]
 
     # -- comfort term ----------------------------------------------------------------------
-    def _tabulate_comfort_poses(self, iters: int = 60) -> np.ndarray:
-        """Arm configurations [len(_COMFORT_HEIGHTS), 6] with the TCP COMFORT_REACH ahead of the base at each height,
-        tool down, fingers closing along the base x axis (damped least squares from ARM_READY, finite differences)."""
-        h = len(_COMFORT_HEIGHTS)
-        q = np.tile(np.array([0.0, 0.0, 0.0, *n.ARM_READY]), (h, 1))
-        goal_q = np.array(n.READY_TCP_QUAT)
-        goal_p = np.stack([np.full(h, COMFORT_REACH), np.zeros(h), _COMFORT_HEIGHTS], axis=1)
+    def arm_ik(self, goals: np.ndarray, arm_q0=None, iters: int = 60) -> tuple[np.ndarray, np.ndarray]:
+        """Arm configurations [N, 6] whose TCP reaches the poses ``goals`` [N, 7] with the base at the origin (so the
+        goals are in the base frame), and the remaining error [N] (max over position [m] and 2 x the rotation's
+        vector part). Damped least squares with finite-difference Jacobians from ``arm_q0`` (default ARM_READY)."""
+        goals = np.atleast_2d(np.asarray(goals, dtype=float))
+        h = len(goals)
+        q = np.zeros((h, 9))
+        q[:, 3:] = np.asarray(n.ARM_READY if arm_q0 is None else arm_q0, dtype=float)
         eps = 1e-4
 
         def err(poses):
             e = np.zeros((len(poses), 6))
             for k, p in enumerate(poses):
-                dq = geo.quat_mul(goal_q, geo.quat_conj(p[3:]))
+                dq = geo.quat_mul(goals[k % h, 3:], geo.quat_conj(p[3:]))
                 dq = dq if dq[0] >= 0 else -dq
-                e[k] = [*(goal_p[k % h] - p[:3]), *(2 * dq[1:])]
+                e[k] = [*(goals[k % h, :3] - p[:3]), *(2 * dq[1:])]
             return e
 
         for _ in range(iters):
@@ -182,9 +183,17 @@ class WholeBodyMpc:
             J = np.stack([(e0 - err(poses[(j + 1) * h : (j + 2) * h])) / eps for j in range(6)], axis=2)  # de/dq [h,6,6]
             for k in range(h):
                 q[k, 3:] += np.linalg.solve(J[k].T @ J[k] + 1e-4 * np.eye(6), J[k].T @ e0[k])
-        residual = np.abs(err(self.tcp_poses(q))).max(axis=1)
+        return q[:, 3:], np.abs(err(self.tcp_poses(q))).max(axis=1)
+
+    def _tabulate_comfort_poses(self, iters: int = 60) -> np.ndarray:
+        """Arm configurations [len(_COMFORT_HEIGHTS), 6] with the TCP COMFORT_REACH ahead of the base at each height,
+        tool down, fingers closing along the base x axis (``arm_ik`` from ARM_READY)."""
+        h = len(_COMFORT_HEIGHTS)
+        goals = np.stack([np.full(h, COMFORT_REACH), np.zeros(h), _COMFORT_HEIGHTS], axis=1)
+        goals = np.concatenate([goals, np.tile(n.READY_TCP_QUAT, (h, 1))], axis=1)
+        q, residual = self.arm_ik(goals, iters=iters)
         self.comfort_residual = residual  # heights the arm cannot reach keep a residual; the table is only a preference
-        return q[:, 3:]
+        return q
 
     def comfort_pose(self, tcp_height: float) -> np.ndarray:
         """Arm configuration [6] of the comfort term for a TCP at ``tcp_height`` (interpolated)."""

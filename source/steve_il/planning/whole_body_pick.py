@@ -38,10 +38,12 @@ class PickCommand:
 
 
 class WholeBodyPickController:
-    def __init__(self, mpc: WholeBodyMpc, schedule: wbc.WeightSchedule | None = None, close_time: float = 0.6):
+    def __init__(self, mpc: WholeBodyMpc, schedule: wbc.WeightSchedule | None = None, close_time: float = 0.6,
+                 lift_height: float = 0.20):
         self.mpc = mpc
         self.schedule = schedule or wbc.WeightSchedule()
         self.close_time = close_time
+        self.lift_height = lift_height  # [m] the TCP goes this far up from the grasp
         self.dt = mpc.control_dt
 
     def reset(self, prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, close_time: float | None = None) -> np.ndarray:
@@ -49,7 +51,8 @@ class WholeBodyPickController:
         at the grasp while the gripper closes (default: the constructor's). Returns the latched grasp pose [7]."""
         cands = grasps.topdown_grasps(cube, support_z)
         self.grasp = cands[wbc.choose_grasp(cands, base_xy_yaw)]
-        self.task = wbc.PickTask(self.grasp, close_time=self.close_time if close_time is None else close_time)
+        self.task = wbc.PickTask(self.grasp, close_time=self.close_time if close_time is None else close_time,
+                                 lift_height=self.lift_height)
         self.stall = wbc.StallDetector()
         self.cube_name = cube.name
         self.mpc.set_world(prims)  # the cube is an obstacle again

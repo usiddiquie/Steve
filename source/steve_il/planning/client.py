@@ -8,6 +8,8 @@
     with ExpertPool(n_envs=32, n_servers=4) as pool:         # one pick-place controller per env, 4 processes (MPS)
         pool.reset({i: (prims, cube, base, arm, support_z, place_xy_yaw, carry_waypoint, close_time), ...})
         cmds = pool.act({i: (base, arm, cube_pose), ...})    # {i: PickCommand}; the servers work in parallel
+                                                             # client_cls=PickLiftClient: the pick-and-lift expert,
+                                                             # reset (prims, cube, base, arm, support_z, close_time)
         pool.failed                                          # envs whose server failed in that call (restarted)
 
 A server runs the *same python interpreter* in a clean environment (the Kit app changes
@@ -158,10 +160,23 @@ class _ServerClient:
         self.close()
 
 
+def _pick_reset_args(prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float,
+                     close_time: float | None = None) -> tuple:
+    return (prims, cube, tuple(float(v) for v in base_xy_yaw), np.asarray(arm_q, dtype=float), float(support_z),
+            close_time)
+
+
+def _pick_act_args(base_xy_yaw, arm_q, cube_pose=None) -> tuple:
+    """The pick expert does not need the cube's pose once it has latched the grasp."""
+    return (np.asarray(base_xy_yaw, dtype=float), np.asarray(arm_q, dtype=float))
+
+
 class WholeBodyPickClient(_ServerClient):
     """``WholeBodyPickController`` (whole-body cuRobo MPC + pick task logic) in the server process."""
 
     KIND = "whole_body_pick"
+    reset_args = staticmethod(_pick_reset_args)  # ExpertPool's requests -> the server's arguments
+    act_args = staticmethod(_pick_act_args)
 
     def reset(self, prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, close_time: float | None = None) -> np.ndarray:
         return self._call(
@@ -186,10 +201,18 @@ def _pick_place_act_args(base_xy_yaw, arm_q, cube_pose) -> tuple:
     return (np.asarray(base_xy_yaw, dtype=float), np.asarray(arm_q, dtype=float), np.asarray(cube_pose, dtype=float))
 
 
+class PickLiftClient(WholeBodyPickClient):
+    """The pick-and-lift expert (``server._pick_lift``): the pick controller with the base held still."""
+
+    KIND = "pick_lift"
+
+
 class WholeBodyPickPlaceClient(_ServerClient):
     """``WholeBodyPickPlaceController`` (pick, carry, place) in the server process."""
 
     KIND = "whole_body_pick_place"
+    reset_args = staticmethod(_pick_place_reset_args)
+    act_args = staticmethod(_pick_place_act_args)
 
     def reset(self, prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, place_xy_yaw, carry_waypoint,
               close_time: float | None = None) -> np.ndarray:
@@ -205,7 +228,7 @@ class WholeBodyPickPlaceClient(_ServerClient):
 
 
 class ExpertPool:
-    """One ``WholeBodyPickPlaceController`` per env, spread over ``n_servers`` server processes (env ``i`` is
+    """One controller per env (``client_cls``'s kind; default ``WholeBodyPickPlaceController``), spread over ``n_servers`` server processes (env ``i`` is
     controller ``i // n_servers`` of server ``i % n_servers``). A call for several envs sends one batch to every
     server involved before waiting for any, so the servers work in parallel; within a server the controllers take
     turns. ``mps``: run the servers under a private CUDA MPS daemon (``planning.mps``), without it their solves do not
@@ -286,13 +309,13 @@ class ExpertPool:
         return out
 
     def reset(self, requests: dict[int, tuple]) -> dict[int, np.ndarray]:
-        """New episodes: ``{env: (prims, cube, base_xy_yaw, arm_q, support_z, place_xy_yaw, carry_waypoint,
-        close_time)}`` as ``WholeBodyPickPlaceClient.reset``; returns ``{env: grasp pose}``."""
-        return self._batch("reset", {i: _pick_place_reset_args(*a) for i, a in requests.items()})
+        """New episodes: ``{env: reset arguments}`` as ``client_cls.reset`` takes them (pick-place: ``(prims, cube,
+        base_xy_yaw, arm_q, support_z, place_xy_yaw, carry_waypoint, close_time)``); returns ``{env: grasp pose}``."""
+        return self._batch("reset", {i: self._client_cls.reset_args(*a) for i, a in requests.items()})
 
     def act(self, requests: dict[int, tuple]) -> dict:
         """One control step: ``{env: (base_xy_yaw, arm_q, cube_pose)}`` -> ``{env: PickCommand}``."""
-        return self._batch("act", {i: _pick_place_act_args(*a) for i, a in requests.items()})
+        return self._batch("act", {i: self._client_cls.act_args(*a) for i, a in requests.items()})
 
     def close(self) -> None:
         for s in getattr(self, "_servers", []):

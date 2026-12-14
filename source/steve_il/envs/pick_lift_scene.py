@@ -1,0 +1,139 @@
+"""Pick-and-lift scene, the first real-robot experiment: Steve stands next to a table, the arm starts in a fixed pose
+looking down at the table, the cube is somewhere in view; pick it up and lift it 30 cm (12 in). The base does not move.
+
+Plain python / numpy (no Isaac imports): the sizes are shared by the Isaac Lab scene config, the scenario sampler and
+the planner's collision world. Frame: the environment frame (the world), z up; the table's near edge (the side the
+robot stands at) runs along the y axis at x = 0, the table extends to +x.
+
+    y
+    ^      +---------+
+    |      |  table  |       the robot stands at x < 0, facing +x (+- BASE_YAW), anywhere along the edge
+    | [R]> |    c    |       (BASE_LATERAL); the cube c is sampled in the robot's base frame, in the camera's view
+    |      +---------+
+    +----------------> x
+
+Everything that depends on the real setup is in the first block: replace the placeholders with the measured numbers,
+then run ``scripts/pick_lift_start_pose.py`` (start arm joints and where the camera looks) if the table height or
+the start pose changed.
+
+Randomised per episode (``sample_scenario``):
+* the table top height: the measured height +- ``TABLE_TOP_Z_NOISE`` (measuring error);
+* where the robot stands: ``BASE_EDGE_DIST`` from the table edge (base_link origin), ``BASE_LATERAL`` along it,
+  turned ``BASE_YAW`` from facing it; the base footprint circle (``BASE_RADIUS``) stays clear of the table;
+* the arm start: ``ARM_START`` + ``ARM_START_NOISE`` per joint;
+* the cube: in the base frame, ``CUBE_REGION`` around the point the camera looks at in the start pose (so it is in
+  view however the robot stands), any heading; at least ``CUBE_EDGE_MARGIN`` in from the table's edges.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from steve_il.planning import geometry as geo
+from steve_il.planning.world import Prim
+
+# --- the real setup: MEASURE (placeholders) -------------------------------------------------------------------
+TABLE_TOP_Z = 0.75  # [m] table top above the floor
+TABLE_DEPTH = 0.80  # [m] along x (away from the robot)
+TABLE_WIDTH = 1.20  # [m] along y (along the edge the robot stands at)
+CUBE_SIZE = 0.05  # [m] edge length
+CUBE_COLOR = (0.85, 0.15, 0.15)  # red: the detector's prompt is "a red cube."
+CUBE_MASS = 0.10  # [kg]
+TABLE_COLOR = (0.55, 0.40, 0.25)
+
+# --- chosen ------------------------------------------------------------------------------------------------------
+TABLE_TOP_Z_NOISE = 0.02  # [m] uniform +-: the measurement's error
+LIFT_HEIGHT = 0.305  # [m] the expert lifts the TCP this far above the grasp (12 in)
+LIFT_SUCCESS = 0.25  # [m] success: the cube's centre this far above where it rested, at the end
+# where the robot stands (base_link origin, the base's centre), relative to the table's near edge
+BASE_EDGE_DIST = (0.50, 0.60)  # [m] from the edge (x = -dist)
+BASE_LATERAL = (-0.30, 0.30)  # [m] along the edge (y), from the table's middle
+BASE_YAW = (-np.radians(15.0), np.radians(15.0))  # [rad] 0 = facing the table (+x)
+BASE_RADIUS = 0.48  # [m] circle around base_link that holds the chassis and the swerve modules (pick_place_scene)
+BASE_TABLE_CLEARANCE = 0.02  # [m] between that circle and the table edge
+# the arm's start pose: TCP START_TCP_REACH ahead of base_link, START_TCP_HOVER above the table top (nominal), tool
+# pointing down, fingers closing along the base's x axis. ARM_START: those joints, from scripts/pick_lift_start_pose.py
+START_TCP_REACH = 0.70  # [m]
+START_TCP_HOVER = 0.30  # [m]
+ARM_START = (-0.273, -1.121, 1.179, 1.513, 1.571, 1.298)  # ARM_JOINTS order, for TABLE_TOP_Z = 0.75
+ARM_START_NOISE = 0.02  # [rad] uniform +- per joint
+# the cube: base frame, around where the camera's optical axis meets the table top in the start pose
+# (CAMERA_LOOK_XY, from scripts/pick_lift_start_pose.py), +- these; any heading
+CAMERA_LOOK_XY = (0.700, 0.066)  # [m] base frame, for the start pose and the D435i guess of wrist_camera.py
+CUBE_REGION = (0.08, 0.10)  # [m] +- along the base's x, y
+CUBE_EDGE_MARGIN = 0.06  # [m] the cube's centre at least this far in from every table edge
+
+# --- derived -----------------------------------------------------------------------------------------------------
+TABLE_NAME = "table"
+CUBE_NAME = "cube_red"
+
+
+def table_prim(top_z: float = TABLE_TOP_Z) -> Prim:
+    """The table as one box from the floor to its top (near edge at x = 0, centred on y = 0)."""
+    return Prim(TABLE_NAME, "box", (TABLE_DEPTH, TABLE_WIDTH, top_z),
+                np.array([TABLE_DEPTH / 2, 0.0, top_z / 2, 1, 0, 0, 0]))
+
+
+def cube_prim(x: float, y: float, yaw: float, top_z: float = TABLE_TOP_Z) -> Prim:
+    """The cube resting on a table top at ``top_z``."""
+    return Prim(CUBE_NAME, "box", (CUBE_SIZE,) * 3, np.array([x, y, top_z + CUBE_SIZE / 2, *geo.quat_from_yaw(yaw)]))
+
+
+def cube_prim_at(pose) -> Prim:
+    """The cube at a measured pose [7] (env frame)."""
+    return Prim(CUBE_NAME, "box", (CUBE_SIZE,) * 3, np.asarray(pose, dtype=float))
+
+
+@dataclass(frozen=True)
+class PickLiftScenario:
+    table_top_z: float
+    base_start: tuple[float, float, float]  # x, y, yaw of base_link in the world
+    arm_start: tuple[float, ...]  # 6 arm joints, ARM_JOINTS order
+    cube_xy_yaw: tuple[float, float, float]  # world
+
+    @property
+    def cube_name(self) -> str:
+        return CUBE_NAME
+
+    def cube_prim(self) -> Prim:
+        return cube_prim(*self.cube_xy_yaw, top_z=self.table_top_z)
+
+    def table_prim(self) -> Prim:
+        return table_prim(self.table_top_z)
+
+    def prims(self) -> list[Prim]:
+        """Everything the planner has to avoid at the start: the table and the cube."""
+        return [self.table_prim(), self.cube_prim()]
+
+
+def base_to_world_xy(base_xy_yaw, p_base) -> np.ndarray:
+    x, y, yaw = base_xy_yaw
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([x + c * p_base[0] - s * p_base[1], y + s * p_base[0] + c * p_base[1]])
+
+
+def on_table(xy, margin: float = CUBE_EDGE_MARGIN) -> bool:
+    return bool(margin <= xy[0] <= TABLE_DEPTH - margin and abs(xy[1]) <= TABLE_WIDTH / 2 - margin)
+
+
+def base_clear_of_table(base_xy) -> bool:
+    """The base's footprint circle is clear of the table (its near edge at x = 0; the robot stands at x < 0)."""
+    return bool(base_xy[0] <= -(BASE_RADIUS + BASE_TABLE_CLEARANCE))
+
+
+def sample_scenario(rng: np.random.Generator) -> PickLiftScenario:
+    top = TABLE_TOP_Z + float(rng.uniform(-TABLE_TOP_Z_NOISE, TABLE_TOP_Z_NOISE))
+    for _ in range(1000):
+        base = (-float(rng.uniform(*BASE_EDGE_DIST)), float(rng.uniform(*BASE_LATERAL)), float(rng.uniform(*BASE_YAW)))
+        local = (CAMERA_LOOK_XY[0] + rng.uniform(-CUBE_REGION[0], CUBE_REGION[0]),
+                 CAMERA_LOOK_XY[1] + rng.uniform(-CUBE_REGION[1], CUBE_REGION[1]))
+        xy = base_to_world_xy(base, local)
+        if base_clear_of_table(base) and on_table(xy):
+            break
+    else:
+        raise RuntimeError("no scenario with the cube on the table: check BASE_* / CUBE_REGION / the table size")
+    yaw = geo.wrap_angle(base[2] + rng.uniform(0.0, np.pi / 2))  # a cube looks the same every 90 deg
+    arm = tuple(float(q) for q in np.asarray(ARM_START) + rng.uniform(-ARM_START_NOISE, ARM_START_NOISE, 6))
+    return PickLiftScenario(top, base, arm, (float(xy[0]), float(xy[1]), float(yaw)))

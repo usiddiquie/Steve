@@ -1,9 +1,10 @@
-"""Collect expert pick-place episodes: N sub-envs in parallel, one cuRobo controller each (``collect.parallel``),
+"""Collect expert episodes of a task (``collect.tasks``: pick_place, pick_lift): N sub-envs in parallel, one cuRobo controller each (``collect.parallel``),
 every step the expert acts in recorded; successful episodes written to HDF5 (``collect.dataset``). No cameras: the
 wrist images are rendered later from the recorded states (render pass).
 
     OMNI_KIT_ACCEPT_EULA=YES python scripts/collect_expert.py --headless --episodes 100
     OMNI_KIT_ACCEPT_EULA=YES python scripts/collect_expert.py --headless --episodes 300   # tops the same set up to 300
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/collect_expert.py --headless --task pick_lift --episodes 1000
 
 ``--episodes`` is the number of successful episodes wanted in ``--out``; seeds already in its ``index.jsonl``
 (success or fail) are skipped, so a run can be stopped and started again, or extended. Seeds count up from
@@ -25,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
 from isaaclab.app import AppLauncher  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "data" / "pick_place_v1")
+parser.add_argument("--task", default="pick_place", choices=["pick_place", "pick_lift"])
+parser.add_argument("--out", type=Path, default=None, help="default: data/pick_place_v1, data/pick_lift_v1")
 parser.add_argument("--episodes", type=int, default=100, help="successful episodes wanted in --out")
 parser.add_argument("--envs", type=int, default=64, help="sub-envs (one expert each)")
 parser.add_argument("--servers", type=int, default=4, help="planner server processes")
@@ -41,9 +43,8 @@ from isaaclab.envs import ManagerBasedRLEnv  # noqa: E402
 
 from steve_il import PROJECT_ROOT  # noqa: E402
 from steve_il.collect import dataset as ds  # noqa: E402
-from steve_il.collect import episode as epi  # noqa: E402
+from steve_il.collect import tasks  # noqa: E402
 from steve_il.collect.parallel import PHASES, ParallelExpertRunner  # noqa: E402
-from steve_il.envs.pick_place_env_cfg import PickPlaceEnvCfg  # noqa: E402
 from steve_il.envs.steve_env_cfg import ARM, BASE, GRIPPER  # noqa: E402
 from steve_il.planning.client import ExpertPool  # noqa: E402
 from steve_il.robots import base_limits as lim  # noqa: E402
@@ -56,7 +57,7 @@ def git_commit() -> str:
     return out.stdout.strip() + ("-dirty" if dirty else "")
 
 
-def write_meta(root: Path, runner: ParallelExpertRunner) -> None:
+def write_meta(root: Path, runner: ParallelExpertRunner, task: tasks.Task) -> None:
     """meta.json: what the files mean; refuses a directory written with a different robot or layout."""
     root.mkdir(parents=True, exist_ok=True)
     path = root / ds.META
@@ -67,34 +68,38 @@ def write_meta(root: Path, runner: ParallelExpertRunner) -> None:
         "action_layout": {"base": [BASE.start, BASE.stop], "arm": [ARM.start, ARM.stop],
                           "gripper": [GRIPPER, GRIPPER + 1]},
         "base_action_scale": list(lim.SIM_MAX_SPEED),
-        "success": {"place_tol": epi.PLACE_TOL, "place_yaw_tol": epi.PLACE_YAW_TOL, "rest_tol": epi.REST_TOL},
+        "success": task.success_info,
+        "task": task.name,
     }
     runs = []
     if path.exists():
         old = json.loads(path.read_text())
+        old.setdefault("task", "pick_place")  # written before there were tasks
         runs = old.pop("runs", [])
         if old != json.loads(json.dumps(meta)):
             raise SystemExit(f"{path} describes a different robot / layout; use another --out")
     runs.append({"started": datetime.now().isoformat(timespec="seconds"), "commit": git_commit(),
-                 "args": {k: str(v) for k, v in vars(args).items() if k in ("episodes", "envs", "servers", "seed", "no_mps")}})
+                 "args": {k: str(v) for k, v in vars(args).items()
+                          if k in ("task", "episodes", "envs", "servers", "seed", "no_mps")}})
     path.write_text(json.dumps({**meta, "runs": runs}, indent=1))
 
 
 def main() -> int:
-    root = args.out
+    task = tasks.get(args.task)
+    root = args.out or PROJECT_ROOT / "data" / f"{args.task}_v1"
     index = ds.Index(root)
     if index.successes >= args.episodes:
         print(f"{root} already has {index.successes} successful episodes (>= {args.episodes})")
         return 0
     seeds = ds.SeedSource(index, args.seed, args.episodes)
     print(f"{root}: {index.successes} successful episodes so far, collecting up to {args.episodes}", flush=True)
-    cfg = PickPlaceEnvCfg()
+    cfg = task.env_cfg()
     cfg.scene.num_envs = args.envs
     cfg.seed = args.seed
     env = ManagerBasedRLEnv(cfg)
-    with ExpertPool(args.envs, args.servers, mps=not args.no_mps) as pool:
-        runner = ParallelExpertRunner(env, pool, seeds, record=True)
-        write_meta(root, runner)
+    with ExpertPool(args.envs, args.servers, mps=not args.no_mps, client_cls=task.client_cls()) as pool:
+        runner = ParallelExpertRunner(env, pool, seeds, record=True, task=task)
+        write_meta(root, runner, task)
         start = last_report = time.perf_counter()
         counts = {"success": 0, "fail": 0, "aborted": 0}
         while runner.active:
@@ -109,7 +114,8 @@ def main() -> int:
                 if r["status"] != "success":
                     print(f"[{r['status'].upper()}] seed {r['seed']} (env {r['env']}): ended in {r['phase']} after "
                           f"{r['time']:.1f} s" + ("" if r["status"] == "aborted" else
-                                                  f", cube {r['place_err'] * 1000:.0f} mm off, lifted "
+                                                  ("" if r.get("place_err") is None else
+                                                   f", cube {r['place_err'] * 1000:.0f} mm off") + ", lifted "
                                                   f"{'-' if r['lifted'] is None else round(r['lifted'] * 100, 1)} cm"),
                           flush=True)
             now = time.perf_counter()

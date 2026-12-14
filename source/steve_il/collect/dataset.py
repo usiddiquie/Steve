@@ -25,6 +25,7 @@ h5py is imported where it is used, so the rest imports without it.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -35,6 +36,7 @@ META = "meta.json"
 RENDER = "render.json"
 RENDER_PERIOD = 3  # render every 3rd recorded row: 30 Hz -> 10 Hz, the policy's rate
 OUTCOME_KEYS = ("success", "place_err", "yaw_err", "height_err", "tilt", "phase", "time", "stall_resets", "lifted")
+# (pick-lift episodes have no place_* / *_err: NaN)
 
 
 def episode_path(root: Path, seed: int, failed: bool = False) -> Path:
@@ -54,10 +56,8 @@ def write_episode(path: Path, result: dict) -> None:
             v = result.get(k)
             f.attrs[k] = np.nan if v is None else v
         f.attrs["phase_start"] = json.dumps(result.get("phase_start", {}))
-        sc = result["scenario"]
-        f.attrs["scenario/cube_xy_yaw"] = np.asarray(sc.cube_xy_yaw, dtype=float)
-        f.attrs["scenario/base_start"] = np.asarray(sc.base_start, dtype=float)
-        f.attrs["scenario/arm_start"] = np.asarray(sc.arm_start, dtype=float)
+        for k, v in dataclasses.asdict(result["scenario"]).items():  # pick-place: cube_xy_yaw, base_start, arm_start
+            f.attrs[f"scenario/{k}"] = np.asarray(v, dtype=float)
         for k, v in result["frames"].items():
             f.create_dataset(k, data=v, compression="gzip", compression_opts=4, shuffle=True)
         for k, v in result.get("final", {}).items():

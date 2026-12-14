@@ -37,7 +37,7 @@ output goes to `logs/planner_server.log`. The first start compiles kernels (~1 m
 ## Run
 ```bash
 python3 -m unittest discover -s tests -v       # URDF / planning checks; the base model tests skip without torch
-$PY -m unittest discover -s tests -v           # everything (133 tests), no Isaac Sim or GPU needed
+$PY -m unittest discover -s tests -v           # everything (144 tests), no Isaac Sim or GPU needed
 
 $PY scripts/base_response_check.py --headless  # base model in Isaac Sim, 16 random bases; plot in logs/
 
@@ -59,6 +59,11 @@ $PY scripts/train_fm.py --name v1                                    # flow-matc
 $PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 30000 100000   # closed loop, 50 held-out seeds
 $PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 100000 --episodes 3 --envs 3 --video 3
 
+# pick and lift (the first real-robot experiment)
+$PY scripts/pick_lift_start_pose.py                                  # start arm joints + what the camera sees (no Isaac)
+$PY scripts/pick_lift_demo.py --headless --envs 8 --episodes 16      # expert, videos + start images in logs/pick_lift/
+$PY scripts/collect_expert.py --headless --task pick_lift --episodes 1000   # -> data/pick_lift_v1/
+
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
 python3 tools/make_whole_body_planning_urdf.py       # steve_holonomic.urdf -> steve_whole_body_planning.urdf
@@ -72,29 +77,47 @@ assets/steve/      urdf/  steve_minimal (the robot), steve_holonomic (+ virtual 
                    curobo/steve_whole_body.yml (collision spheres, limits), meshes/, README.md (URDF provenance)
 source/steve_il/
   robots/          steve_names (joint / link names, poses), steve_cfg (Isaac Lab articulation), gripper,
-                   base_limits, base_response (swerve base response model, pure torch), wrist_camera (RGB-D mount)
+                   base_limits, base_response (swerve base response model, pure torch), wrist_camera (RGB-D
+                   cameras: intrinsics + mount; the D405-like one of pick_place, the real D435i)
   mdp/             actions (base twist -> virtual joints via the response model; gripper), observations
   envs/            steve_env_cfg (robot alone, action layout), whole_body_pick_env_cfg (table + cube),
                    pick_place_env_cfg (room; policy / privileged observations; wrist and video cameras),
                    whole_body_scene (sizes and scenario sampler, plain numpy), pick_place_scene (room, two tables,
-                   fixed place pose, sampler; plain numpy)
+                   fixed place pose, sampler; plain numpy), pick_lift_scene / pick_lift_env_cfg (one table, the
+                   robot next to it, base still; the measured numbers of the real setup)
   planning/        whole_body_mpc (cuRobo MPC), whole_body_control (task logic, numpy), whole_body_pick (expert),
                    whole_body_pick_place (expert: pick, carry, place),
                    grasps, geometry, world, server / client (the cuRobo processes; ExpertPool), mps (CUDA MPS)
-  collect/         episode (one expert episode: gripper schedule, success check; numpy), parallel (N sub-envs,
+  collect/         tasks (pick_place / pick_lift: scenario, expert, success), episode (one expert episode:
+                   gripper schedule, success check; numpy), parallel (N sub-envs,
                    each running its own episodes, one controller each; records them), dataset (HDF5 episodes,
                    index, resumable seeds)
   perception/      tracker (Grounding DINO finds the cube from a prompt, SAM 2 tracks it; causal, many streams)
   policy/          data (10 Hz samples from the dataset, normalisers), model (RGB-D ResNet-18 + 1D U-Net, flow matching),
                    rollout (10 Hz chunks -> 30 Hz env actions, gripper driver, episode judge; numpy)
 scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput,
-                   collect_expert, render_dataset, segment_dataset, mask_report, show_masks, train_fm, eval_policy
+                   collect_expert, render_dataset, segment_dataset, mask_report, show_masks, train_fm, eval_policy,
+                   pick_lift_start_pose, pick_lift_demo
 tools/             derive the URDFs and the cuRobo model
 tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect,
-                   test_policy, test_perception
+                   test_policy, test_perception, test_pick_lift_scene
 ```
 
 ## How it fits together
+- **Pick and lift** (`envs/pick_lift_scene.py`, `envs/pick_lift_env_cfg.py`, task `pick_lift` in
+  `collect/tasks.py`): the first real-robot experiment. Steve stands at a table (0.50-0.60 m from its edge, anywhere
+  +-0.30 m along it, turned +-15 deg), the arm starts in a fixed pose with the TCP 0.70 m ahead and 0.30 m above the
+  table, tool down, the wrist camera looking at the table; the cube is put within +-8 x +-10 cm of where the camera
+  looks (so it is in view however the robot stands), any heading; the table top is the measured height +-2 cm. The
+  expert is the pick expert with the base held still (no comfort term, base hold on all the way; the env gets a zero
+  base twist) and a 30.5 cm (12 in) lift; success: the cube ends 25 cm or more above where it rested. 16/16 in the
+  demo, ~11 s per episode. Every number of the real setup (table size and height, cube size) is in the first block
+  of `pick_lift_scene.py`, with placeholders until measured; `scripts/pick_lift_start_pose.py` gives the start
+  joints (`ARM_START`, also the real robot's start pose) and where the camera looks (`CAMERA_LOOK_XY`) for them.
+  The camera is `wrist_camera.D435I`: nominal 640 x 480 colour intrinsics resized to 128 x 96 (the depth is aligned
+  to the colour stream on the robot), mount guessed, minimum depth ~0.28 m; replace with the robot's `camera_info`
+  and the measured mount. From the start pose the table is 0.44 m away; in the last ~15 cm of the approach and while
+  grasping everything in view is closer than 0.28 m, so the D435i gives no depth there.
 - **Simulated base.** The base moves on three velocity-driven virtual joints (x, y prismatic; yaw) under a
   world-welded anchor, like Isaac Lab's Ridgeback-Franka. The policy never sees them: it commands a body twist
   (vx, vy, wz).

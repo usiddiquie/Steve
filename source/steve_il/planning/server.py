@@ -1,6 +1,8 @@
 """Process that owns cuRobo experts and answers requests from its client in the Isaac Sim process:
 ``whole_body_pick`` -> ``WholeBodyPickController`` on a ``WholeBodyMpc`` (client ``WholeBodyPickClient``),
-``whole_body_pick_place`` -> ``WholeBodyPickPlaceController`` (clients ``WholeBodyPickPlaceClient``, ``ExpertPool``).
+``whole_body_pick_place`` -> ``WholeBodyPickPlaceController`` (clients ``WholeBodyPickPlaceClient``, ``ExpertPool``),
+``pick_lift`` -> ``WholeBodyPickController`` with the base held still and the lift of ``envs.pick_lift_scene``
+(``PickLiftClient``, ``ExpertPool(client_cls=PickLiftClient)``).
 
 Started by the client (never by hand); one client per server. The server builds ``n`` independent controllers of
 its kind (one per simulated env it serves). Protocol over a ``multiprocessing.connection`` Unix socket; the client
@@ -41,6 +43,17 @@ def _whole_body_pick_place():
     return ctrl
 
 
+def _pick_lift():
+    from steve_il.envs import pick_lift_scene as pls
+    from steve_il.planning.whole_body_control import FIXED_BASE_SCHEDULE
+    from steve_il.planning.whole_body_mpc import WholeBodyMpc
+    from steve_il.planning.whole_body_pick import WholeBodyPickController
+
+    ctrl = WholeBodyPickController(WholeBodyMpc(), schedule=FIXED_BASE_SCHEDULE, lift_height=pls.LIFT_HEIGHT)
+    ctrl.tcp_pose = ctrl.mpc.tcp_pose
+    return ctrl
+
+
 class _Echo:
     """For tests (no cuRobo): ``reset`` remembers its arguments, ``act`` returns them with its own; an ``act`` whose
     first argument starts with a negative number kills the process, as a crashed CUDA context would."""
@@ -62,6 +75,7 @@ class _Echo:
 KINDS = {
     "whole_body_pick": (_whole_body_pick, frozenset({"reset", "act", "tcp_pose"})),
     "whole_body_pick_place": (_whole_body_pick_place, frozenset({"reset", "act", "tcp_pose"})),
+    "pick_lift": (_pick_lift, frozenset({"reset", "act", "tcp_pose"})),
     "echo": (_Echo, frozenset({"reset", "act"})),
 }
 

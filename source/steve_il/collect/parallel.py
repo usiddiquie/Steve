@@ -2,12 +2,14 @@
 (``planning.client.ExpertPool``). Requires a running Isaac Sim app.
 
     runner = ParallelExpertRunner(env, pool, next_seed=itertools.count(0).__next__, record=True)
+    # task=tasks.get("pick_lift") for the pick-and-lift task (its env and its ExpertPool client)
     while runner.active:
         for result in runner.step():          # one control step of every sub-env
             ...                               # the episodes that ended in this step (dicts, see ``_finish``)
 
-Every sub-env runs its own episode (``collect.episode``): reset to the scenario of the next seed, settle, the
-expert, settle, check where the cube is; then the next seed. Sub-envs are reset on their own (Isaac Lab's
+Every sub-env runs its own episode (``collect.episode``): reset to the scenario of the next seed (``task.sample``;
+``task.place_scene`` for the scene state besides the robot and the cube), settle, the expert, settle, check where
+the cube is (``task.outcome``); then the next seed. Sub-envs are reset on their own (Isaac Lab's
 ``_reset_idx``, the path of its auto-reset, then the scenario's joint and cube state is written), so episodes of
 different lengths do not wait for each other. ``next_seed()`` returning None leaves a sub-env idle; idle sub-envs
 ask again every step.
@@ -31,7 +33,7 @@ import numpy as np
 import torch
 
 from steve_il.collect import episode as epi
-from steve_il.envs import pick_place_scene as pps
+from steve_il.collect import tasks
 from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER
 from steve_il.planning import whole_body_control as wbc
 from steve_il.robots import base_limits as lim
@@ -49,7 +51,7 @@ class Slot:
     """The episode a sub-env is running."""
 
     seed: int
-    scenario: pps.PickPlaceScenario
+    scenario: object  # the task's scenario
     stage: str = SETTLE
     steps_left: int = 0  # of the settle / final stage
     t: float = 0.0  # [s] expert time
@@ -67,8 +69,9 @@ class Slot:
 
 class ParallelExpertRunner:
     def __init__(self, env, pool, next_seed: Callable[[], int | None], max_time: float = epi.MAX_TIME,
-                 record: bool = False):
+                 record: bool = False, task: tasks.Task | None = None):
         self.env, self.pool, self.next_seed, self.max_time, self.record = env, pool, next_seed, max_time, record
+        self.task = task or tasks.get("pick_place")
         self.n = env.num_envs
         self.dt = env.step_dt
         self.device = env.device
@@ -88,7 +91,7 @@ class ParallelExpertRunner:
     # -- state ---------------------------------------------------------------------------------
     def _measured(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Base pose [n, 3] (yaw wrapped to the planner's +-pi), arm joints [n, 6], cube pose [n, 7]; env frames."""
-        base = self.obs["policy"]["base_pose"].cpu().numpy().astype(float)
+        base = self.obs["privileged"]["base_pose"].cpu().numpy().astype(float)
         base[:, 2] = (base[:, 2] + np.pi) % (2 * np.pi) - np.pi
         arm = self.obs["policy"]["arm_joint_pos"].cpu().numpy().astype(float)
         cube = self.obs["privileged"]["cube_pose"].cpu().numpy().astype(float)
@@ -111,7 +114,7 @@ class ParallelExpertRunner:
             seed = self.next_seed()
             if seed is None:
                 continue
-            sc = pps.sample_scenario(np.random.default_rng(seed))
+            sc = self.task.sample(np.random.default_rng(seed))
             self.slots[i] = Slot(seed, sc, steps_left=round(epi.SETTLE_TIME / self.dt), arm_target=np.array(sc.arm_start))
             started.append(i)
         if not started:
@@ -119,6 +122,8 @@ class ParallelExpertRunner:
         t0 = time.perf_counter()
         env_ids = torch.tensor(started, dtype=torch.long, device=self.device)
         self.env._reset_idx(env_ids)
+        if self.task.place_scene is not None:
+            self.task.place_scene(self.env, env_ids, [self.slots[i].scenario for i in started])
         q = torch.tensor([[*self.slots[i].scenario.base_start, *self.slots[i].scenario.arm_start] for i in started],
                          dtype=torch.float32, device=self.device)
         self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), joint_ids=self._q_ids, env_ids=env_ids)
@@ -138,9 +143,9 @@ class ParallelExpertRunner:
             requests = {}
             for i in starting:
                 s = self.slots[i]
-                prim = epi.cube_prim(cube[i])
+                prim = self.task.cube_prim(cube[i])
                 s.schedule = epi.GripperSchedule(prim)
-                requests[i] = epi.expert_reset_args(prim, base[i], arm[i], s.schedule.close_time)
+                requests[i] = self.task.expert_reset_args(s.scenario, prim, base[i], arm[i], s.schedule.close_time)
                 s.stage, s.phase_start = EXPERT, {wbc.APPROACH: 0.0}
             t0 = time.perf_counter()
             self.pool.reset(requests)
@@ -168,7 +173,8 @@ class ParallelExpertRunner:
             if cmd.phase == wbc.DONE or s.t >= self.max_time:  # hold the last command while the cube settles
                 s.stage, s.steps_left, s.twist = FINAL, round(epi.FINAL_SETTLE_TIME / self.dt), np.zeros(3)
             else:
-                s.twist, s.arm_target = np.asarray(cmd.base_twist, dtype=float), np.asarray(cmd.arm_target, dtype=float)
+                s.twist = np.zeros(3) if self.task.fixed_base else np.asarray(cmd.base_twist, dtype=float)
+                s.arm_target = np.asarray(cmd.arm_target, dtype=float)
                 s.grip = s.schedule.command(cmd.phase, self.dt)
                 acting.append(i)
 
@@ -229,8 +235,8 @@ class ParallelExpertRunner:
         r = dict(env=i, seed=s.seed, phase=s.phase, time=s.t, phase_start=s.phase_start, stall_resets=s.stall_resets,
                  lifted=s.lifted, wall=time.perf_counter() - s.wall_start, scenario=s.scenario,
                  final={"state/joint_pos": self.robot.data.joint_pos[i].cpu().numpy().astype(np.float32),
-                        "state/cube_pose": cube.astype(np.float32)},
-                 **epi.outcome(cube, s.phase))
+                        "state/cube_pose": cube.astype(np.float32)})
+        r.update(self.task.outcome(s.scenario, cube, s.phase))
         r["status"] = "success" if r["success"] else "fail"
         if self.record:
             r["frames"] = {k: np.stack([f[k] for f in s.frames]) for k in s.frames[0]} if s.frames else {}

@@ -138,6 +138,11 @@ class WeightSchedule:
         )
 
 
+# the base stands still (the pick-and-lift task): no comfort term (it would pull the arm towards a pose 0.6 m ahead of
+# the base, wherever the cube is) and the base hold on all the way, not only near the grasp. The env gets a zero base
+# twist whatever the plan says; the hold keeps the plan from counting on base motion.
+FIXED_BASE_SCHEDULE = WeightSchedule(comfort_far=0.0, comfort_near=0.0, base_hold_far=1000.0, base_hold_near=1000.0)
+
 APPROACH, CLOSING, LIFT, DONE = "approach", "closing", "lift", "done"
 
 
