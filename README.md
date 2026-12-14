@@ -54,6 +54,7 @@ $PY scripts/render_dataset.py --headless --video 3                   # wrist RGB
 $PY scripts/segment_dataset.py --shard 0/3 & ...                     # cube masks: Grounding DINO + SAM 2 (no Isaac)
 $PY scripts/render_dataset.py --headless --gt-mask                   # the cube's true masks, to measure them against
 $PY scripts/mask_report.py                                           # mask quality vs the true masks
+$PY scripts/show_masks.py                                           # look at them: videos + image grids in logs/masks/
 $PY scripts/train_fm.py --name v1                                    # flow-matching policy -> outputs/fm/v1/ (~70 min)
 $PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 30000 100000   # closed loop, 50 held-out seeds
 $PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 100000 --episodes 3 --envs 3 --video 3
@@ -87,7 +88,7 @@ source/steve_il/
   policy/          data (10 Hz samples from the dataset, normalisers), model (RGB-D ResNet-18 + 1D U-Net, flow matching),
                    rollout (10 Hz chunks -> 30 Hz env actions, gripper driver, episode judge; numpy)
 scripts/           convert_urdf, base_response_check, whole_body_demo, pick_place_demo, expert_throughput,
-                   collect_expert, render_dataset, segment_dataset, mask_report, train_fm, eval_policy
+                   collect_expert, render_dataset, segment_dataset, mask_report, show_masks, train_fm, eval_policy
 tools/             derive the URDFs and the cuRobo model
 tests/             test_urdf, test_planning, test_base_response, test_pick_place_scene, test_wrist_camera, test_collect,
                    test_policy, test_perception
