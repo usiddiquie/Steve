@@ -2,7 +2,7 @@
 ``START_TCP_HOVER`` above the table top, tool down, and what the wrist camera sees from there. No Isaac Sim (cuRobo's
 kinematics, in this python).
 
-    python scripts/pick_lift_start_pose.py                     # pick_lift_scene's numbers, the D435i camera guess
+    python scripts/pick_lift_start_pose.py                     # pick_lift_scene's numbers, the D435i (calibrated mount)
     python scripts/pick_lift_start_pose.py --table-z 0.73      # another table height
 
 Prints ``ARM_START`` (for ``envs/pick_lift_scene.py`` and for the real robot's start pose) and ``CAMERA_LOOK_XY`` (where

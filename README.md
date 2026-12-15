@@ -119,10 +119,12 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   demo, ~11 s per episode. Every number of the real setup (table size and height, cube size) is in the first block
   of `pick_lift_scene.py`, with placeholders until measured; `scripts/pick_lift_start_pose.py` gives the start
   joints (`ARM_START`, also the real robot's start pose) and where the camera looks (`CAMERA_LOOK_XY`) for them.
-  The camera is `wrist_camera.D435I`: nominal 640 x 480 colour intrinsics resized to 128 x 96 (the depth is aligned
-  to the colour stream on the robot), mount guessed, minimum depth ~0.28 m; replace with the robot's `camera_info`
-  and the measured mount. From the start pose the table is 0.44 m away; in the last ~15 cm of the approach and while
-  grasping everything in view is closer than 0.28 m, so the D435i gives no depth there.
+  The camera is `wrist_camera.D435I`: the real D435i's 640 x 480 colour intrinsics (factory calibration,
+  55.8 x 43.4 deg) resized to 128 x 96 (the depth is aligned to the colour stream on the robot), at the mount
+  calibrated on the robot on 2026-12-15 (the `droid_d435i` frame of the URDF: gripper's -y side, 8.7 cm out, tilted
+  21.8 deg towards the approach axis); no depth closer than 0.155 m (the nearest valid depth in every real capture).
+  The fingers are low in the image as on the robot (the -x finger in view, the +x one at the right edge). From the
+  start pose the table is 0.47 m away along the optical axis.
 - **Simulated base.** The base moves on three velocity-driven virtual joints (x, y prismatic; yaw) under a
   world-welded anchor, like Isaac Lab's Ridgeback-Franka. The policy never sees them: it commands a body twist
   (vx, vy, wz).

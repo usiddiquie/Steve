@@ -57,12 +57,11 @@ BASE_TABLE_CLEARANCE = 0.02  # [m] between that circle and the table edge
 # pointing down, fingers closing along the base's x axis. ARM_START: those joints, from scripts/pick_lift_start_pose.py
 START_TCP_REACH = 0.70  # [m]
 START_TCP_HOVER = 0.30  # [m]
-ARM_START = (-1.844, -1.121, 1.179, 1.513, 1.571, 1.298)  # ARM_JOINTS order, for TABLE_TOP_Z = 0.75; old ARM_START with
-# the shoulder pan turned for the real arm mount (-pi/2): rerun pick_lift_start_pose.py once the table is measured
+ARM_START = (-1.846, -1.122, 1.156, 1.538, 1.565, 1.298)  # ARM_JOINTS order, for TABLE_TOP_Z = 0.75
 ARM_START_NOISE = 0.02  # [rad] uniform +- per joint
 # the cube: base frame, around where the camera's optical axis meets the table top in the start pose
 # (CAMERA_LOOK_XY, from scripts/pick_lift_start_pose.py), +- these; any heading
-CAMERA_LOOK_XY = (0.700, 0.066)  # [m] base frame, for the start pose and the D435i guess of wrist_camera.py
+CAMERA_LOOK_XY = (0.653, -0.087)  # [m] base frame, for the start pose and wrist_camera.D435I (calibrated mount)
 CUBE_REGION = (0.08, 0.10)  # [m] +- along the base's x, y
 CUBE_EDGE_MARGIN = 0.06  # [m] the cube's centre at least this far in from every table edge
 

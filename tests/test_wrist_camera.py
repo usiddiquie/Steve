@@ -65,9 +65,10 @@ class WristCameraTest(unittest.TestCase):
         import yaml
 
         spheres = yaml.safe_load(CUROBO_WHOLE_BODY_PATH.read_text())["robot_cfg"]["kinematics"]["collision_spheres"]
-        # the coupling is turned 90 deg about z on tool0, the gripper base 8.5 mm further along z (steve_minimal.urdf)
+        # the coupling is turned 90 deg about z on tool0, 9.5 mm out (the DROID mount), the gripper base 8.5 mm
+        # further along z (steve_minimal.urdf)
         q = geo.quat_from_yaw(np.pi / 2)
-        for link, dz in (("robotiq_coupling", 0.0), ("robotiq_arg2f_base_link", 0.0085)):
+        for link, dz in (("robotiq_coupling", 0.0095), ("robotiq_arg2f_base_link", 0.018)):
             for s in spheres[link]:
                 c = geo.quat_rotate(q, np.add(s["center"], [0, 0, dz]))
                 self.assertGreater(np.linalg.norm(np.subtract(cam.MOUNT_POS, c)) - s["radius"], 0.01, link)
@@ -75,6 +76,52 @@ class WristCameraTest(unittest.TestCase):
     def test_aperture_gives_the_field_of_view(self):
         f, a = cam.focal_and_aperture()
         self.assertAlmostEqual(np.degrees(2 * np.arctan(a / 2 / f)), cam.HFOV_DEG)
+
+
+class D435iTest(unittest.TestCase):
+    """The real robot's camera: the calibrated mount, the factory intrinsics."""
+
+    def test_mount_is_the_urdf_camera_frame(self):
+        import xml.etree.ElementTree as ET
+
+        from steve_il import URDF_PATH
+
+        joint = ET.parse(URDF_PATH).getroot().find("joint[@name='droid_d435i_joint']")
+        self.assertEqual(joint.find("parent").get("link"), cam.MOUNT_LINK)
+        o = joint.find("origin")
+        np.testing.assert_allclose([float(v) for v in o.get("xyz").split()], cam.D435I_SENSOR.mount_pos)
+        r, p, y = (float(v) for v in o.get("rpy").split())
+        rx = np.array([[1, 0, 0], [0, np.cos(r), -np.sin(r)], [0, np.sin(r), np.cos(r)]])
+        ry = np.array([[np.cos(p), 0, np.sin(p)], [0, 1, 0], [-np.sin(p), 0, np.cos(p)]])
+        rz = np.array([[np.cos(y), -np.sin(y), 0], [np.sin(y), np.cos(y), 0], [0, 0, 1]])
+        np.testing.assert_allclose(rz @ ry @ rx, cam.D435I_SENSOR.mount_rotation(), atol=1e-5)
+
+    def test_intrinsics(self):
+        c = cam.D435I_SENSOR
+        self.assertEqual((c.width, c.height), (640, 480))
+        self.assertAlmostEqual(c.hfov_deg, 55.8, places=1)
+        self.assertAlmostEqual(c.vfov_deg, 43.4, places=1)
+        s = cam.D435I  # the policy's image: the same field of view, 5x smaller
+        self.assertEqual((s.width, s.height), (128, 96))
+        self.assertAlmostEqual(s.hfov_deg, c.hfov_deg, places=6)
+        # a point lands on the same spot of the image at either size
+        u, v, _ = c.project([0.0, 0.0, 0.4])
+        us, vs, _ = s.project([0.0, 0.0, 0.4])
+        self.assertAlmostEqual((us + 0.5) * 5, u + 0.5, places=6)
+        self.assertAlmostEqual((vs + 0.5) * 5, v + 0.5, places=6)
+
+    def test_fingers_low_in_the_image(self):
+        """As in the real images: the -x finger near the bottom left, the +x one at the right edge, the approach
+        axis right of the middle (the camera sits 3.7 cm towards -x)."""
+        c = cam.D435I_SENSOR
+        tips_z = names.TCP_OFFSET_Z + 0.02
+        half_open = gripper.pad_distance(gripper.GRIP_OPEN) / 2 + 0.01
+        u, v, d = c.project([-half_open, 0, tips_z])
+        self.assertTrue(200 < u < 330 and v > 300 and d > c.min_depth, (u, v, d))
+        u, v, _ = c.project([half_open, 0, tips_z])
+        self.assertTrue(u > 600 and v > 300, (u, v))
+        u, v, _ = c.project([0, 0, 0.5])
+        self.assertTrue(c.width / 2 < u < c.width - 150 and v < c.height / 2, (u, v))
 
 
 if __name__ == "__main__":

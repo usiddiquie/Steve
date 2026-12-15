@@ -2,7 +2,7 @@
 
 Two cameras: the module constants below are the D405-like camera of the pick-place datasets (unchanged); ``CameraModel``
 describes any pinhole camera by its intrinsics (as ROS ``camera_info`` gives them) and its mount, and ``D435I`` is
-the real robot's camera (nominal numbers until the real ``camera_info`` and mount are measured).
+the real robot's camera: its factory intrinsics and the mount calibrated on the robot (2026-12-15).
 
 The D405-like camera:
 
@@ -72,9 +72,11 @@ def focal_and_aperture(focal_length: float = 2.0) -> tuple[float, float]:
 @dataclass(frozen=True)
 class CameraModel:
     """A pinhole camera on the gripper: intrinsics at ``width`` x ``height`` (``camera_info``'s K), and its mount: the
-    optical centre at ``mount_pos`` in the tool0 frame, the optical axis through ``look_at`` (tool0 frame), image
-    "down" towards the gripper. ``min_depth`` / ``max_depth``: the depth sensor's range (closer / farther: no depth);
-    the renderer itself sees everything, the range is applied to its depth by whoever uses it."""
+    optical centre at ``mount_pos`` in the tool0 frame, oriented either by ``mount_wxyz`` (the optical frame in tool0,
+    ROS convention: x right, y down, z forward; a measured mount) or by ``look_at`` (the optical axis through that
+    tool0 point, image "down" towards the gripper; a designed mount). ``min_depth`` / ``max_depth``: the depth
+    sensor's range (closer / farther: no depth); the renderer itself sees everything, the range is applied to its
+    depth by whoever uses it."""
 
     name: str
     width: int
@@ -84,7 +86,8 @@ class CameraModel:
     cx: float
     cy: float
     mount_pos: tuple[float, float, float]
-    look_at: tuple[float, float, float]
+    look_at: tuple[float, float, float] | None = None
+    mount_wxyz: tuple[float, float, float, float] | None = None
     min_depth: float = 0.0
     max_depth: float = DEPTH_MAX
     clip: tuple[float, float] = CLIP
@@ -108,6 +111,9 @@ class CameraModel:
         return float(np.degrees(2 * np.arctan(self.height / 2 / self.fy)))
 
     def mount_rotation(self) -> np.ndarray:
+        if self.mount_wxyz is not None:
+            q = np.asarray(self.mount_wxyz, dtype=float) / np.linalg.norm(self.mount_wxyz)
+            return np.stack([geo.quat_rotate(q, e) for e in np.eye(3)], axis=1)
         return mount_rotation(self.mount_pos, self.look_at)
 
     def mount_quat(self) -> np.ndarray:
@@ -131,11 +137,17 @@ def _d405_model() -> CameraModel:
 
 D405 = _d405_model()  # the pick-place datasets' camera
 
-# The real robot's camera: RealSense D435i, depth aligned to the colour stream, so the colour stream's intrinsics.
-# Nominal 640 x 480 colour intrinsics (~55 x 42 deg); REPLACE with the robot's camera_info (K, width, height).
-# The mount is a guess until measured: on the side of the gripper like the D405-like camera, a little further out
-# (the D435i is bigger), looking at the same point on the approach axis. min_depth: the D435i's depth starts at
-# ~0.28 m at 848 x 480 (less at lower depth resolutions); closer, the depth image has holes.
-D435I_SENSOR = CameraModel("d435i_color", 640, 480, 615.0, 615.0, 319.5, 239.5, mount_pos=(0.0, 0.08, 0.02),
-                           look_at=LOOK_AT, min_depth=0.28, max_depth=DEPTH_MAX)
+# The real robot's camera: RealSense D435i (serial 141722078001) on the DROID mount, depth aligned to the colour
+# stream (640 x 480 at 15 Hz, both streams over the robot's USB 2.1 link), so the colour stream's intrinsics: the
+# camera's factory calibration, camera_info of 2026-12-15 (distortion all zero; 55.8 x 43.4 deg).
+# Mount: the colour optical frame in tool0 from the hand-eye calibration of 2026-12-15 (8 views of a cube on a
+# table; cube top scatter 0.7-2.3 mm, leave-one-out <= 1.6 mm / 0.15 deg); the same pose as the droid_d435i joint of
+# steve_minimal.urdf. On the gripper's -y side, 8.7 cm out, tilted 21.8 deg towards the approach axis.
+# min_depth: the nearest valid depth in every capture at 640 x 480 is 0.155 m (the stereo matcher's disparity
+# limit); the fingers are closer and have no depth.
+D435I_MOUNT_POS = (-0.03652, -0.08741, 0.01333)  # [m] tool0 frame
+D435I_MOUNT_XYZW = (-0.188934, -0.012472, -0.007235, 0.981884)  # as calibrated (ROS order x, y, z, w)
+D435I_SENSOR = CameraModel("d435i_color", 640, 480, 604.140, 603.596, 318.468, 241.007, mount_pos=D435I_MOUNT_POS,
+                           mount_wxyz=(D435I_MOUNT_XYZW[3], *D435I_MOUNT_XYZW[:3]), min_depth=0.155,
+                           max_depth=DEPTH_MAX)
 D435I = D435I_SENSOR.scaled(128, 96)  # what the policy sees: the colour stream resized 5x, aspect ratio kept
