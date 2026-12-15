@@ -15,8 +15,8 @@ Gripper: closed -> close at ``FORCE`` (the real gripper stops on the cube), open
 
 Safety (stops at once, the arm where it is, and the trajectory cancelled):
 * the arm must start within 0.02 rad of ``ARM_START`` on every joint;
-* every target stays within ``MAX_FROM_START`` of the start on every joint, and within ``MAX_STEP`` of the target
-  before it (0.1 s);
+* every target stays within the demos' range of every joint around the start (``MIN_FROM_START`` ..
+  ``MAX_FROM_START``, plus 0.1 rad), and within ``MAX_STEP`` of the target before it (0.1 s);
 * at most ``--max-time`` seconds; Ctrl-C.
 Run it with someone at the E-stop and the teach pendant's speed slider low for the first runs: the scaled trajectory
 controller slows everything down with it.
@@ -46,8 +46,10 @@ NAMES = ['ur5eshoulder_pan_joint', 'ur5eshoulder_lift_joint', 'ur5eelbow_joint',
 GRIPPER_JOINT = 'robotiq_85_left_knuckle_joint'
 ARM_START = [-1.828, -1.463, 1.682, -1.791, -1.565, -0.253]  # Steve_il pick_lift_scene.ARM_START
 START_TOL = 0.02
-MAX_FROM_START = 0.9  # [rad] per joint
-MAX_STEP = 0.12  # [rad] per joint and 0.1 s
+# [rad] per joint, target - ARM_START: the range of the 999 demos of data/pick_lift_v1 plus 0.1
+MIN_FROM_START = np.array([-0.52, -0.79, -1.16, -2.27, -0.78, -1.89])
+MAX_FROM_START = np.array([0.85, 0.77, 1.28, 0.85, 0.69, 1.47])
+MAX_STEP = 0.15  # [rad] per joint and 0.1 s (the demos' expert targets: at most 0.12)
 DT = 0.1
 SIZE = (128, 96)  # Steve_il wrist_camera.D435I
 CLOSED, FORCE = 0.7929, 20.0
@@ -160,9 +162,11 @@ def execute(targets, q_now, at_last_but_one):
 def check(targets, q_now):
     prev = q_now
     for k, q in enumerate(targets):
-        far = np.max(np.abs(q - np.array(ARM_START)))
-        if far > MAX_FROM_START:
-            return f'step {k}: target {far:.2f} rad from the start pose'
+        d = q - np.array(ARM_START)
+        out = (d < MIN_FROM_START) | (d > MAX_FROM_START)
+        if out.any():
+            j = int(np.argmax(out))
+            return f'step {k}: joint {j} target {d[j]:+.2f} rad from the start pose, outside the demos\' range'
         jump = np.max(np.abs(q - prev))
         if jump > MAX_STEP:
             return f'step {k}: target jumps {jump:.3f} rad in 0.1 s'
