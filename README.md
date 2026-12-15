@@ -64,6 +64,12 @@ $PY scripts/pick_lift_start_pose.py                                  # start arm
 $PY scripts/pick_lift_demo.py --headless --envs 8 --episodes 16      # expert, videos + start images in logs/pick_lift/
 $PY scripts/collect_expert.py --headless --task pick_lift --episodes 1000   # -> data/pick_lift_v1/
 $PY scripts/twin_check.py --headless --views <real captures>/twin/views.json # real wrist views vs the same in Isaac
+$PY scripts/render_dataset.py --headless --data data/pick_lift_v1          # D435i images, 128 x 96
+$PY scripts/train_fm.py --data data/pick_lift_v1 --name pick_lift_v1     # crop 88 x 116, colour jitter, depth >= 155 mm
+$PY scripts/eval_policy.py --headless --run outputs/fm/pick_lift_v1 --ckpt 80000   # closed loop in sim, 50 seeds
+$PY scripts/serve_policy.py --run outputs/fm/pick_lift_v1 --ckpt 80000   # the policy for the real robot (port 5555)
+ssh -R 5555:127.0.0.1:5555 steve                                          # then on the robot, next to real/wire.py:
+  python3 policy_bridge.py --dry          # observe + ask, move nothing;  python3 policy_bridge.py --log RUN_DIR
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -149,6 +155,18 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   fingers centred a free cube 3.5-3.7 mm along -x of tool0 in two grasps 90 deg apart, and the same cube seen at two
   wrist angles agrees better with the committed camera than with the refined one. So the camera stays, and the gripper
   moved 4 mm along -x of tool0 in the model.
+- **Pick-lift policy on the real robot** (`scripts/serve_policy.py` here, `real/policy_bridge.py` on the robot:
+  the robot PC has no GPU or torch, this PC no ROS; they talk over an ssh tunnel, `real/wire.py`: length + npz).
+  The bridge observes (colour 640 x 480 -> 128 x 96, area average; aligned depth, nearest; arm joints; the gripper
+  reading), the server turns that into the policy's inputs as in sim (`gripper.sim_angle_from_real`, depth nearer
+  than 155 mm dropped, centre crop, base terms zero) and answers with 8 steps of absolute arm targets and gripper
+  closed. The bridge sends them as one joint trajectory (a point every 0.1 s, a smooth spline), observes at the last
+  two steps and asks again: the arm pauses while the policy thinks, as time stands still in sim. Closing: close at
+  20 N (the real gripper stops on the cube). It refuses to start unless the arm is within 0.02 rad of
+  `ARM_START`, and stops on a target more than 0.9 rad from it or jumping more than 0.12 rad in 0.1 s.
+- **Pick-lift images** match the real D435i: light 150 (the default 2500 overexposed everything), a neutral grey
+  table and a bluish-green cube top, set from the twin-check views (table ~143 in both, cube top real (15, 53, 34),
+  sim (13, 63, 36)); training jitters brightness 0.55-1.25, contrast 0.7-1.3 and each colour channel +-10 %.
 - **Gripper reading, real vs sim** (`robots/gripper.py`: `sim_angle_from_real`, `real_command_from_sim`). The real
   gripper's "rad" (real_steve_gripper: the URCap count, linear, 0.7929 at 255) is not the simulated `finger_joint`:
   the same finger pose is ~1.2 x larger in the sim. Measured on the robot 2026-12-15 from the wrist images of a sweep
