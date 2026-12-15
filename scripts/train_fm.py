@@ -50,6 +50,9 @@ parser.add_argument("--val-every", type=int, default=2000)
 parser.add_argument("--save-every", type=int, default=10_000)
 parser.add_argument("--log-every", type=int, default=200)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--resume", action="store_true",
+                    help="continue the run --name: from its resume.pt (full state), else its last ckpt_*.pt (weights "
+                         "only: fresh optimizer, warm-up again, the schedule continues from that step)")
 parser.add_argument("--crop", type=int, nargs="+", default=None,
                     help="random crop: one int (square) or H W; default 116 (128 x 128 images), 88 116 (128 x 96)")
 parser.add_argument("--jitter", action=argparse.BooleanOptionalAction, default=None,
@@ -127,7 +130,7 @@ def main() -> int:
     paths = sorted((args.data / "episodes").glob("seed_*.h5"))
     train_paths, val_paths = split(paths, args.val_episodes, args.seed)
     run = args.out / (args.name or datetime.now().strftime("%Y%m%d_%H%M%S"))
-    run.mkdir(parents=True, exist_ok=False)
+    run.mkdir(parents=True, exist_ok=args.resume)
     task = json.loads((args.data / "meta.json").read_text()).get("task", "pick_place")
     crop = args.crop or ([88, 116] if task == "pick_lift" else [116])
     cfg = PolicyConfig(crop=crop[0] if len(crop) == 1 else tuple(crop),
@@ -145,6 +148,20 @@ def main() -> int:
     policy.action_norm.fit(train.relative_actions(), "minmax")
     policy.to(dev)
     ema = copy.deepcopy(policy).eval().requires_grad_(False)
+    first, resume_state = 1, None
+    if args.resume:
+        if (run / "resume.pt").exists():
+            resume_state = torch.load(run / "resume.pt", map_location=dev, weights_only=True)
+            policy.load_state_dict(resume_state["policy"])
+            ema.load_state_dict(resume_state["ema"])
+            first = resume_state["step"] + 1
+        else:
+            last = sorted(run.glob("ckpt_*.pt"))[-1]
+            ck = torch.load(last, map_location=dev, weights_only=True)
+            policy.load_state_dict(ck["state_dict"])
+            ema.load_state_dict(ck["state_dict"])
+            first = ck["step"] + 1
+        print(f"resuming at step {first} ({'full state' if resume_state else 'weights only'})", flush=True)
     n_params = sum(p.numel() for p in policy.parameters())
     print(f"policy: {n_params / 1e6:.1f} M parameters (encoder {sum(p.numel() for p in policy.encoder.parameters()) / 1e6:.1f} M)",
           flush=True)
@@ -152,7 +169,8 @@ def main() -> int:
             "train_episodes": [p.name for p in train_paths], "val_episodes": [p.name for p in val_paths],
             "dataset_meta": json.loads((args.data / "meta.json").read_text()),
             "action_scale": policy.action_norm.scale.tolist(), "action_offset": policy.action_norm.offset.tolist()}
-    (run / "run.json").write_text(json.dumps(meta, indent=1))
+    if not args.resume:
+        (run / "run.json").write_text(json.dumps(meta, indent=1))
 
     decay, no_decay = [], []
     for name, p in policy.named_parameters():
@@ -165,10 +183,17 @@ def main() -> int:
     from torch.utils.tensorboard import SummaryWriter
 
     tb = SummaryWriter(run)
-    log = open(run / "train.csv", "w", newline="")
+    log = open(run / "train.csv", "a" if args.resume else "w", newline="")
     log_w = csv.writer(log)
-    log_w.writerow(["step", "split", "fm_loss", "base_twist_mae", "arm_mae_deg", "grip_acc"])
-    gen = torch.Generator(device=data_dev).manual_seed(args.seed)
+    if not args.resume:
+        log_w.writerow(["step", "split", "fm_loss", "base_twist_mae", "arm_mae_deg", "grip_acc"])
+    gen = torch.Generator(device=data_dev).manual_seed(args.seed + first - 1)
+    if resume_state is not None:
+        opt.load_state_dict(resume_state["opt"])
+        sched.load_state_dict(resume_state["sched"])
+    elif first > 1:  # weights only: the schedule where the run was, warmed up again (the optimizer's moments are new)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / args.warmup) * 0.5 * (
+            1 + math.cos(math.pi * min(s + first - 1, args.steps) / args.steps)))
     val_idx = torch.arange(len(val), device=data_dev)
     train_probe = torch.randperm(len(train), generator=torch.Generator().manual_seed(1))[: len(val)].to(data_dev)
 
@@ -182,7 +207,7 @@ def main() -> int:
 
     next_batch = Prefetcher(make_batch) if data_dev != dev else make_batch
     start, running, metrics = time.perf_counter(), 0.0, {}
-    for step in range(1, args.steps + 1):
+    for step in range(first, args.steps + 1):
         b = next_batch()
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
             loss = policy.loss(b.images, b.lowdim, b.action)
@@ -201,7 +226,7 @@ def main() -> int:
         if step % args.log_every == 0:
             mean = running / (args.log_every / 10)
             running = 0.0
-            rate = step / (time.perf_counter() - start)
+            rate = (step - first + 1) / (time.perf_counter() - start)
             eta = (args.steps - step) / rate / 60
             print(f"step {step:6d}  loss {mean:.4f}  grad {grad_norm.item():.2f}  lr {sched.get_last_lr()[0]:.2e}  "
                   f"{rate:.1f} steps/s  ~{eta:.0f} min left", flush=True)
@@ -223,6 +248,10 @@ def main() -> int:
                   f"{t['base_twist_mae']:.3f}, arm {t['arm_mae_deg']:.2f} deg, grip {t['grip_acc']:.3f}", flush=True)
         if step % args.save_every == 0 or step == args.steps:
             save(step, metrics)  # the metrics of the last validation
+        if step % args.val_every == 0:  # everything to continue after a crash (--resume)
+            torch.save({"policy": policy.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
+                        "sched": sched.state_dict(), "step": step}, run / "resume.tmp")
+            (run / "resume.tmp").replace(run / "resume.pt")
 
     wall = time.perf_counter() - start
     print(f"done: {args.steps} steps in {wall / 60:.1f} min; checkpoints in {run}", flush=True)
