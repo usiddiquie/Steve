@@ -43,7 +43,7 @@ class TestPickLiftScene(unittest.TestCase):
             d = cube.pose[:2] - [x, y]
             local = [np.cos(yaw) * d[0] + np.sin(yaw) * d[1], -np.sin(yaw) * d[0] + np.cos(yaw) * d[1]]
             for k in range(2):
-                self.assertLessEqual(abs(local[k] - pls.CAMERA_LOOK_XY[k]), pls.CUBE_REGION[k] + 1e-9)
+                self.assertLessEqual(abs(local[k] - pls.CUBE_REGION_XY[k]), pls.CUBE_REGION[k] + 1e-9)
             # any heading relative to the base (modulo 90 deg)
             rel = geo.wrap_angle(geo.quat_to_yaw(cube.pose[3:]) - yaw)
             self.assertTrue(-1e-9 <= rel % (np.pi / 2) < np.pi / 2)

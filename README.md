@@ -114,22 +114,27 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
 - **Pick and lift** (`envs/pick_lift_scene.py`, `envs/pick_lift_env_cfg.py`, task `pick_lift` in
   `collect/tasks.py`): the first real-robot experiment. Steve stands at a large table (its footprint 5-15 cm from
   the edge at the closest point, so base_link 0.40-0.56 m; anywhere +-0.30 m along it, turned +-15 deg), the arm
-  starts in a fixed pose with the TCP 0.70 m ahead and 0.30 m above the table, tool down, the wrist camera looking at
-  the table; the cube is put within +-8 x +-10 cm of where the camera looks (so it is in view however the robot
-  stands), any heading; the table top is the measured 0.717 m +-1 cm. The cube is the real one: 5 cm, green top,
+  starts in a fixed pose with the TCP 0.75 m ahead and 0.30 m above the table, tool down, fingers closing along the
+  base's y axis: the real arm's home view (the image's bottom towards the robot, the cabinet's edge in it) from the
+  same wrist configuration, at most 15 deg per joint from that home pose. The cube is put within +-8 x +-10 cm of the
+  table point the camera sees at row 170 of 480 (above the fingers: in view and clear of them in ~96% of the starts),
+  any heading; the table top is the measured 0.717 m +-1 cm. The cube is the real one: 5 cm, green top,
   white sides (`envs/two_tone_cube.py`), 10 g until weighed; the detector's prompt for this task is "a green cube."
   (it found the real cube in all 15 real wrist images). The
   expert is the pick expert with the base held still (no comfort term, base hold on all the way; the env gets a zero
-  base twist) and a 30.5 cm (12 in) lift; success: the cube ends 25 cm or more above where it rested. 16/16 in the
-  demo, ~12 s per episode. Every number of the real setup (table, base footprint, cube) is in the first block
+  base twist), the grasp with the least wrist turn from the start (`nearest_grasp`), and a 30.5 cm (12 in) lift;
+  success: the cube ends 25 cm or more above where it rested. 16/16 in the demo, ~14 s per episode. Every number of the real setup (table, base footprint, cube) is in the first block
   of `pick_lift_scene.py` (only the cube's mass is still a guess); `scripts/pick_lift_start_pose.py` gives the start
-  joints (`ARM_START`, also the real robot's start pose) and where the camera looks (`CAMERA_LOOK_XY`) for them.
+  joints (`ARM_START`, also the real robot's start pose) and the cube region's centre (`CUBE_REGION_XY`) for them.
   The camera is `wrist_camera.D435I`: the real D435i's 640 x 480 colour intrinsics (factory calibration,
   55.8 x 43.4 deg) resized to 128 x 96 (the depth is aligned to the colour stream on the robot), at the mount
   calibrated on the robot on 2026-12-15 (the `droid_d435i` frame of the URDF: gripper's -y side, 8.7 cm out, tilted
   21.8 deg towards the approach axis); no depth closer than 0.155 m (the nearest valid depth in every real capture).
   The fingers are low in the image as on the robot (the -x finger in view, the +x one at the right edge). From the
-  start pose the table is 0.47 m away along the optical axis.
+  start pose the cube region's centre is 0.45 m from the camera. **Checked on the robot** (2026-12-15): the real arm
+  moved from home to `ARM_START` and back; its capture rendered in Isaac (`twin_check.py` with RealSteve's
+  `twin/views_start.json`): table depth real - sim -1.0 mm median, cube outline IoU 0.82, fingers and cabinet edge
+  where the sim has them.
 - **Twin check** (`scripts/twin_check.py`). The real wrist-camera views of the 2026-12-15 calibration (arm joints,
   colour, depth aligned to it; table and cube measured from them, RealSteve `robot_reference/.../twin_scene.py`)
   rendered in Isaac with the same joints, table and cube at 640 x 480; compares depth on the table and the cube, the
@@ -140,8 +145,10 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   table + cube calibration pins the camera's translation down only to a few mm (4 mm in any direction raises its
   rms from 4.77 to 4.85 mm), so the gripper is the better measure there; with the camera moved by that (5.1 mm, the
   rotation refitted: 0.46 deg) the gripper lines up (left 2 mm) and the table and cube agree as well
-  (`--json-camera` with RealSteve's `twin/views_refined.json`). Not adopted yet. The base's front is white with a
-  mirrored logo in the sim, black on the robot.
+  (`--json-camera` with RealSteve's `twin/views_refined.json`). A test on the robot settled it the other way: the
+  fingers centred a free cube 3.5-3.7 mm along -x of tool0 in two grasps 90 deg apart, and the same cube seen at two
+  wrist angles agrees better with the committed camera than with the refined one. So the camera stays, and the gripper
+  moved 4 mm along -x of tool0 in the model.
 - **Simulated base.** The base moves on three velocity-driven virtual joints (x, y prismatic; yaw) under a
   world-welded anchor, like Isaac Lab's Ridgeback-Franka. The policy never sees them: it commands a body twist
   (vx, vy, wz).

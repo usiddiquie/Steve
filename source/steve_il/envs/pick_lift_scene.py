@@ -21,8 +21,8 @@ Randomised per episode (``sample_scenario``):
 * where the robot stands: turned ``BASE_YAW`` from facing the table, its footprint (``BASE_FRONT_X``,
   ``BASE_HALF_WIDTH``) ``BASE_EDGE_GAP`` from the table edge at the closest point, ``BASE_LATERAL`` along it;
 * the arm start: ``ARM_START`` + ``ARM_START_NOISE`` per joint;
-* the cube: in the base frame, ``CUBE_REGION`` around the point the camera looks at in the start pose (so it is in
-  view however the robot stands), any heading; at least ``CUBE_EDGE_MARGIN`` in from the table's edges.
+* the cube: in the base frame, ``CUBE_REGION`` around ``CUBE_REGION_XY``, a point in the start pose's image (so it is
+  in view however the robot stands), any heading; at least ``CUBE_EDGE_MARGIN`` in from the table's edges.
 """
 
 from __future__ import annotations
@@ -59,14 +59,19 @@ BASE_EDGE_GAP = (0.05, 0.15)  # [m] from the edge to the closest point of the fo
 BASE_LATERAL = (-0.30, 0.30)  # [m] base_link along the edge (y), from the table's middle
 BASE_YAW = (-np.radians(15.0), np.radians(15.0))  # [rad] 0 = facing the table (+x)
 # the arm's start pose: TCP START_TCP_REACH ahead of base_link, START_TCP_HOVER above the table top (nominal), tool
-# pointing down, fingers closing along the base's x axis. ARM_START: those joints, from scripts/pick_lift_start_pose.py
-START_TCP_REACH = 0.70  # [m]
+# pointing down, fingers closing along the base's y axis (START_CLOSING_YAW): the camera sits beyond the gripper and
+# the image's bottom faces the robot, as in the real arm's home view; the arm in the same wrist configuration as
+# that home pose (n.ARM_HOME_REAL), a small move from it. ARM_START: those joints, from scripts/pick_lift_start_pose.py
+START_TCP_REACH = 0.75  # [m]
 START_TCP_HOVER = 0.30  # [m]
-ARM_START = (-1.843, -1.106, 1.215, 1.462, 1.565, 1.300)  # ARM_JOINTS order, for TABLE_TOP_Z = 0.717
+START_CLOSING_YAW = -np.pi / 2  # [rad] tool x (the fingers' closing axis) in the base frame
+ARM_START = (-1.828, -1.463, 1.682, -1.791, -1.565, -0.253)  # ARM_JOINTS order, for TABLE_TOP_Z = 0.717
 ARM_START_NOISE = 0.02  # [rad] uniform +- per joint
-# the cube: base frame, around where the camera's optical axis meets the table top in the start pose
-# (CAMERA_LOOK_XY, from scripts/pick_lift_start_pose.py), +- these; any heading
-CAMERA_LOOK_XY = (0.657, -0.087)  # [m] base frame, for the start pose and wrist_camera.D435I (calibrated mount)
+# the cube: base frame, around CUBE_REGION_XY, the table point the start pose's camera sees at row CUBE_REGION_ROW of
+# the image's middle column (higher than its centre, 240: the fingers fill the bottom), +- CUBE_REGION; any heading.
+# In view and clear of the fingers in ~96% of the episodes, the rest partly behind a finger.
+CUBE_REGION_ROW = 170  # [px] of 480 (wrist_camera.D435I_SENSOR)
+CUBE_REGION_XY = (0.720, 0.042)  # [m] base frame, from scripts/pick_lift_start_pose.py
 CUBE_REGION = (0.08, 0.10)  # [m] +- along the base's x, y
 CUBE_EDGE_MARGIN = 0.06  # [m] the cube's centre at least this far in from every table edge
 
@@ -138,8 +143,8 @@ def sample_scenario(rng: np.random.Generator) -> PickLiftScenario:
     for _ in range(1000):
         yaw = float(rng.uniform(*BASE_YAW))
         base = (-float(rng.uniform(*BASE_EDGE_GAP)) - base_front_reach(yaw), float(rng.uniform(*BASE_LATERAL)), yaw)
-        local = (CAMERA_LOOK_XY[0] + rng.uniform(-CUBE_REGION[0], CUBE_REGION[0]),
-                 CAMERA_LOOK_XY[1] + rng.uniform(-CUBE_REGION[1], CUBE_REGION[1]))
+        local = (CUBE_REGION_XY[0] + rng.uniform(-CUBE_REGION[0], CUBE_REGION[0]),
+                 CUBE_REGION_XY[1] + rng.uniform(-CUBE_REGION[1], CUBE_REGION[1]))
         xy = base_to_world_xy(base, local)
         if on_table(xy):
             break

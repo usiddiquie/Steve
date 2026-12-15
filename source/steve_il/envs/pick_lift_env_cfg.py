@@ -53,7 +53,7 @@ class PickLiftSceneCfg(SteveSceneCfg):
     cube = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/cube",
         spawn=two_tone(_spawn_cfg(CUBE, kinematic=False), pls.CUBE_TOP_COLOR),  # green top, white sides
-        init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(pls.cube_prim(*pls.CAMERA_LOOK_XY, 0.0).pose[:3])),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0).pose[:3])),
     )
 
 

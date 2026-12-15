@@ -101,6 +101,8 @@ MOVABLE_JOINTS = frozenset(j for j, (t, _, _) in JOINTS.items() if t != "fixed")
 
 # --- reference arm poses (from steve_simulation_moveit/config/mmo_700.srdf) ------------------
 ARM_HOME = (1.5844, -1.4478, 2.2537, -0.8195, 1.5, 0.0)  # SRDF "home", order = ARM_JOINTS (not checked on the robot)
+# where the real arm rests (the colleagues' home: tool down, camera looking at the table ahead), read on the robot
+ARM_HOME_REAL = (-1.5708, -1.5708, 1.5708, -1.5708, -1.5708, 0.0)
 
 
 # --- holonomic variant (steve_holonomic.urdf): virtual planar base ----------------------------
