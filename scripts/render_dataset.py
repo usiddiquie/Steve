@@ -2,6 +2,10 @@
 
     OMNI_KIT_ACCEPT_EULA=YES python scripts/render_dataset.py --headless                    # data/pick_place_v1
     OMNI_KIT_ACCEPT_EULA=YES python scripts/render_dataset.py --headless --check --limit 4  # render twice, compare
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/render_dataset.py --headless --data data/pick_lift_v1  # the real D435i
+
+The task comes from the dataset's meta.json: pick_place with the D405-like 128 x 128 camera, pick_lift with the
+real robot's D435i (``wrist_camera.D435I``, 128 x 96) and each episode's table where it was (its recorded pose).
 
 No physics: N sub-envs each take an episode. Each iteration puts every sub-env into the recorded state of its next
 row: all robot joints and the cube. Then it renders once and reads the wrist camera. Every row of the 30 Hz
@@ -58,11 +62,25 @@ from steve_il.collect import dataset as ds  # noqa: E402
 from steve_il.envs.pick_place_env_cfg import WRIST_CAM, PickPlaceEnvCfg, with_wrist_camera  # noqa: E402
 from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
+TASK = json.loads((args.data / ds.META).read_text()).get("task", "pick_place")
+if TASK == "pick_lift":
+    from steve_il.envs.pick_lift_env_cfg import PickLiftEnvCfg  # noqa: E402
+
+    CAM_MODEL = wcam.D435I
+    EnvCfg = PickLiftEnvCfg
+    H, W = CAM_MODEL.height, CAM_MODEL.width
+else:
+    CAM_MODEL, EnvCfg, H, W = None, PickPlaceEnvCfg, wcam.HEIGHT, wcam.WIDTH
+
 SETTLE_RENDERS = 15  # frames of the first state before an episode's row 0 (0.5 s at 30 Hz)
 SEG = "instance_id_segmentation_fast"
-CAMERA = {"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG, "mount_link": wcam.MOUNT_LINK,
-          "mount_pos": list(wcam.MOUNT_POS), "look_at": list(wcam.LOOK_AT), "clip": list(wcam.CLIP),
-          "depth": "distance to the image plane, uint16 mm, 0 = no hit"}
+CAMERA = ({"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG, "mount_link": wcam.MOUNT_LINK,
+           "mount_pos": list(wcam.MOUNT_POS), "look_at": list(wcam.LOOK_AT), "clip": list(wcam.CLIP),
+           "depth": "distance to the image plane, uint16 mm, 0 = no hit"} if CAM_MODEL is None else
+          {"model": CAM_MODEL.name, "width": W, "height": H, "fx": CAM_MODEL.fx, "fy": CAM_MODEL.fy,
+           "cx": CAM_MODEL.cx, "cy": CAM_MODEL.cy, "mount_link": wcam.MOUNT_LINK,
+           "mount_pos": list(CAM_MODEL.mount_pos), "mount_wxyz": list(CAM_MODEL.mount_wxyz), "clip": list(CAM_MODEL.clip),
+           "depth": "distance to the image plane, uint16 mm, 0 = no hit"})
 
 
 class Job:
@@ -75,15 +93,16 @@ class Job:
             self.rows = ds.render_rows(self.n_rows)
             self.joint_pos = f["state/joint_pos"][()]
             self.cube_pose = f["state/cube_pose"][()]
+            self.table_pose = f["obs/privileged/table_pose"][0] if "obs/privileged/table_pose" in f else None
             self.t = f["t"][()][self.rows]
             self.phase = f["expert/phase"][()][self.rows]
             self.seed = int(f.attrs["seed"])
             self.depth_stored = f["render/wrist_depth_mm"][()] if gt_mask else None
         # row being rendered (negative: settling on row 0); --gt-mask: only the kept rows, no settling
         self.k, self.step = (0, ds.RENDER_PERIOD) if gt_mask else (-SETTLE_RENDERS, 1)
-        self.rgb = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH, 3), np.uint8)
-        self.depth = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH), np.uint16)
-        self.mask = np.zeros((len(self.rows), wcam.HEIGHT, wcam.WIDTH), np.uint8)
+        self.rgb = np.zeros((len(self.rows), H, W, 3), np.uint8)
+        self.depth = np.zeros((len(self.rows), H, W), np.uint16)
+        self.mask = np.zeros((len(self.rows), H, W), np.uint8)
 
 
 def write_video(job: Job, phases: list[str]) -> Path:
@@ -131,7 +150,7 @@ def main() -> int:
         return 0
 
     data_types = (*wcam.DATA_TYPES, SEG) if args.gt_mask else wcam.DATA_TYPES
-    cfg = with_wrist_camera(PickPlaceEnvCfg(), tiled=not args.no_tiled, data_types=data_types)
+    cfg = with_wrist_camera(EnvCfg(), tiled=not args.no_tiled, data_types=data_types, camera=CAM_MODEL)
     cfg.scene.num_envs = min(args.envs, len(todo))
     env = ManagerBasedRLEnv(cfg)
     env.reset()
@@ -148,8 +167,14 @@ def main() -> int:
         seg = cam.data.output[SEG][ids, ..., 0]
         return torch.isin(seg, torch.tensor(cube_ids, dtype=seg.dtype, device=seg.device)).cpu().numpy()
 
+    table = env.scene["table"] if TASK == "pick_lift" else None
+
     def render(ids: list[int], q: np.ndarray, pose: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         env_ids = torch.tensor(ids, dtype=torch.long, device=dev)
+        if table is not None:  # kinematic, per episode: where it stood
+            tp = torch.as_tensor(np.stack([slots[i].table_pose for i in ids]), dtype=torch.float32, device=dev)
+            tp[:, :3] += origins[env_ids]
+            table.write_root_pose_to_sim(tp, env_ids=env_ids)
         q = torch.as_tensor(q, dtype=torch.float32, device=dev)
         robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
         pose = torch.as_tensor(pose, dtype=torch.float32, device=dev).clone()
