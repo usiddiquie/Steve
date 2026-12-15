@@ -75,6 +75,10 @@ JOINTS = {
     "ur5e_base_link_base_fixed_joint": ("fixed", "ur5e_base_link", "ur5e_base"),
     "ur5e_wrist_3_flange": ("fixed", "ur5e_wrist_3_link", "ur5e_flange"),
     "ur5e_flange_tool0": ("fixed", "ur5e_flange", "ur5e_tool0"),
+    # DROID wrist-camera mount and the D435i housing (droid_d435i = the colour camera's optical frame, as calibrated
+    # on the real robot 2026-12-15)
+    "droid_camera_mount_joint": ("fixed", "ur5e_tool0", "droid_camera_mount"),
+    "droid_d435i_joint": ("fixed", "ur5e_tool0", "droid_d435i"),
     # gripper
     "ur5e_tool0_robotiq_coupling_joint": ("fixed", "ur5e_tool0", "robotiq_coupling"),
     "robotiq_coupling_base_joint": ("fixed", "robotiq_coupling", GRIPPER_BASE_LINK),
@@ -96,7 +100,7 @@ LINKS = frozenset({BASE_LINK} | {child for _, _, child in JOINTS.values()})
 MOVABLE_JOINTS = frozenset(j for j, (t, _, _) in JOINTS.items() if t != "fixed")
 
 # --- reference arm poses (from steve_simulation_moveit/config/mmo_700.srdf) ------------------
-ARM_HOME = (1.5844, -1.4478, 2.2537, -0.8195, 1.5, 0.0)  # SRDF "home", order = ARM_JOINTS
+ARM_HOME = (1.5844, -1.4478, 2.2537, -0.8195, 1.5, 0.0)  # SRDF "home", order = ARM_JOINTS (not checked on the robot)
 
 
 # --- holonomic variant (steve_holonomic.urdf): virtual planar base ----------------------------
@@ -122,14 +126,15 @@ WHOLE_BODY_JOINTS = (*BASE_PLANAR_JOINTS, *ARM_JOINTS)
 
 # Working "ready" configuration for the IL environments: TCP at READY_TCP_POS in the base_link frame,
 # tool z pointing straight down (READY_TCP_QUAT = 180 deg about x). Found with the IK controller;
-# wrist_3 is the 2*pi-equivalent solution closest to 0 (IK from ARM_HOME winds it ~-5 rad).
-ARM_READY = (-0.344, -1.112, 1.876, 0.807, 1.571, 1.226)
+# wrist_3 is the 2*pi-equivalent solution closest to 0 (IK from ARM_HOME winds it ~-5 rad). Solved again for the
+# real arm mount (turned 90 deg) and gripper offset; was (-0.344, -1.112, 1.876, 0.807, 1.571, 1.226).
+ARM_READY = (-1.916, -1.128, 1.867, 0.833, 1.567, 1.230)
 READY_TCP_POS = (0.60, 0.0, 0.80)
 READY_TCP_QUAT = (0.0, 1.0, 0.0, 0.0)  # (w, x, y, z)
 
 # --- tool centre point ------------------------------------------------------------------------
 # Midpoint between the two finger pads, expressed in the ur5e_tool0 frame (z = approach axis).
-# Hand-derived from the URDF chain (0.0085 + 0.054904 - 0.0041 + 0.0471 + 0.03242); checked
-# against the simulated pad positions (drive_test.py of the old steve_il project).
-TCP_OFFSET_Z = 0.138824
+# Hand-derived from the URDF chain (0.0095 DROID mount + 0.0085 + 0.054904 - 0.0041 + 0.0471 + 0.03242); the
+# chain without the mount was checked against the simulated pad positions (drive_test.py of the old steve_il project).
+TCP_OFFSET_Z = 0.148324
 FINGER_PAD_LINKS = ("left_inner_finger_pad", "right_inner_finger_pad")

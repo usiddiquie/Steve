@@ -67,7 +67,8 @@ $PY scripts/collect_expert.py --headless --task pick_lift --episodes 1000   # ->
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
 python3 tools/make_whole_body_planning_urdf.py       # steve_holonomic.urdf -> steve_whole_body_planning.urdf
-PYTHONPATH=<dir with websockets>=13> $PY tools/build_curobo_robot.py   # -> curobo/steve_whole_body.yml (GPU)
+PYTHONPATH=<dir with websockets>=13> $PY tools/build_curobo_robot.py   # -> curobo/steve_whole_body.yml (GPU);
+                                                     # fits only new links (--keep-spheres none: all)
 ```
 
 ## Layout
@@ -104,6 +105,10 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
 ```
 
 ## How it fits together
+- **Robot model** (`assets/steve/`). Matched to the real robot on 2026-12-15: the arm mounted turned 90 deg, its
+  factory calibration, the DROID wrist-camera mount (gripper 9.5 mm further out) and the D435i at its calibrated
+  pose; tool0 and the camera frame equal the real robot's description exactly. Details in `assets/steve/README.md`.
+  Everything before that commit (the pick-place datasets and policies) used the old model.
 - **Pick and lift** (`envs/pick_lift_scene.py`, `envs/pick_lift_env_cfg.py`, task `pick_lift` in
   `collect/tasks.py`): the first real-robot experiment. Steve stands at a table (0.50-0.60 m from its edge, anywhere
   +-0.30 m along it, turned +-15 deg), the arm starts in a fixed pose with the TCP 0.70 m ahead and 0.30 m above the

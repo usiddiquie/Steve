@@ -397,7 +397,7 @@
     </inertial>
   </link>
   <joint name="ur5e_base_joint" type="fixed">
-    <origin rpy="0.0 0.0 0.0" xyz="0.133 0.0 0.416" />
+    <origin rpy="0.0 0.0 1.5708" xyz="0.133 0.0 0.416" />
     <parent link="cabinet_link" />
     <child link="ur5e_base_link" />
   </joint>
@@ -409,7 +409,7 @@
   <joint name="ur5e_shoulder_pan_joint" type="revolute">
     <parent link="ur5e_base_link_inertia" />
     <child link="ur5e_shoulder_link" />
-    <origin rpy="0 0 0" xyz="0 0 0.1625" />
+    <origin rpy="3.141592653589793 -3.141592653589793 3.141592581211688" xyz="0 0 0.16250557107909383" />
     <axis xyz="0 0 1" />
     <limit effort="150.0" lower="-6.283185307179586" upper="6.283185307179586" velocity="3.141592653589793" />
     <dynamics damping="0" friction="0" />
@@ -417,7 +417,7 @@
   <joint name="ur5e_shoulder_lift_joint" type="revolute">
     <parent link="ur5e_shoulder_link" />
     <child link="ur5e_upper_arm_link" />
-    <origin rpy="1.570796327 0 0" xyz="0 0 0" />
+    <origin rpy="-1.5707713382567798 -3.1415906134639138 3.1415926535388135" xyz="5.784339029585871e-05 0 0" />
     <axis xyz="0 0 1" />
     <limit effort="150.0" lower="-6.283185307179586" upper="6.283185307179586" velocity="3.141592653589793" />
     <dynamics damping="0" friction="0" />
@@ -425,7 +425,7 @@
   <joint name="ur5e_elbow_joint" type="revolute">
     <parent link="ur5e_upper_arm_link" />
     <child link="ur5e_forearm_link" />
-    <origin rpy="0 0 0" xyz="-0.425 0 0" />
+    <origin rpy="3.1396923601985067 3.139880734474081 3.1415798228162384" xyz="-0.42522623930713144 0 0" />
     <axis xyz="0 0 1" />
     <limit effort="150.0" lower="-3.141592653589793" upper="3.141592653589793" velocity="3.141592653589793" />
     <dynamics damping="0" friction="0" />
@@ -433,7 +433,7 @@
   <joint name="ur5e_wrist_1_joint" type="revolute">
     <parent link="ur5e_forearm_link" />
     <child link="ur5e_wrist_1_link" />
-    <origin rpy="0 0 0" xyz="-0.3922 0 0.1333" />
+    <origin rpy="0.004880500256284378 0.00010770780415981898 8.741778308362722e-06" xyz="-0.39243494240595184 -0.0006527303472775651 0.1337414717003833" />
     <axis xyz="0 0 1" />
     <limit effort="28.0" lower="-6.283185307179586" upper="6.283185307179586" velocity="3.141592653589793" />
     <dynamics damping="0" friction="0" />
@@ -441,7 +441,7 @@
   <joint name="ur5e_wrist_2_joint" type="revolute">
     <parent link="ur5e_wrist_1_link" />
     <child link="ur5e_wrist_2_link" />
-    <origin rpy="1.570796327 0 0" xyz="0 -0.0997 -2.044881182297852e-11" />
+    <origin rpy="1.5698624326066666 -9.059130043155798e-08 8.460271357288958e-11" xyz="0.00010363502911374701 -0.09974831352224074 9.315439736596532e-05" />
     <axis xyz="0 0 1" />
     <limit effort="28.0" lower="-6.283185307179586" upper="6.283185307179586" velocity="3.141592653589793" />
     <dynamics damping="0" friction="0" />
@@ -449,7 +449,7 @@
   <joint name="ur5e_wrist_3_joint" type="revolute">
     <parent link="ur5e_wrist_2_link" />
     <child link="ur5e_wrist_3_link" />
-    <origin rpy="1.570796326589793 3.141592653589793 3.141592653589793" xyz="0 0.0996 -2.042830148012698e-11" />
+    <origin rpy="-1.5713414791408955 -2.2504384066562066e-07 1.226831898449143e-10" xyz="-7.041713301676243e-05 0.09973671216272566 -5.437170800398761e-05" />
     <axis xyz="0 0 1" />
     <limit effort="28.0" lower="-6.283185307179586" upper="6.283185307179586" velocity="3.141592653589793" />
     <dynamics damping="0" friction="0" />
@@ -505,10 +505,90 @@
   <material name="black">
     <color rgba="0.2 0.2 0.2 1" />
   </material>
+  <joint name="droid_camera_mount_joint" type="fixed">
+    <parent link="ur5e_tool0" />
+    <child link="droid_camera_mount" />
+    <origin rpy="0 0 0" xyz="0 0 0" />
+  </joint>
+  <link name="droid_camera_mount">
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 -0.04 0" />
+      <mass value="0.05" />
+      <inertia ixx="1e-05" ixy="0" ixz="0" iyy="1e-05" iyz="0" izz="1e-05" />
+    </inertial>
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.002" />
+      <geometry>
+        <box size="0.075 0.075 0.010" />
+      </geometry>
+      <material name="droid_mount_black">
+        <color rgba="0.12 0.12 0.12 1.0" />
+      </material>
+    </visual>
+    <collision>
+      <origin rpy="0 0 0" xyz="0 0 0.002" />
+      <geometry>
+        <box size="0.075 0.075 0.010" />
+      </geometry>
+    </collision>
+    <visual>
+      <origin rpy="0 0 0" xyz="-0.0063 -0.0651 -0.0064" />
+      <geometry>
+        <box size="0.064 0.034 0.019" />
+      </geometry>
+      <material name="droid_mount_black" />
+    </visual>
+    <collision>
+      <origin rpy="0 0 0" xyz="-0.0063 -0.0651 -0.0064" />
+      <geometry>
+        <box size="0.064 0.034 0.019" />
+      </geometry>
+    </collision>
+    <visual>
+      <origin rpy="0 0 0" xyz="-0.0063 -0.0959 -0.0137" />
+      <geometry>
+        <box size="0.064 0.027 0.015" />
+      </geometry>
+      <material name="droid_mount_black" />
+    </visual>
+    <collision>
+      <origin rpy="0 0 0" xyz="-0.0063 -0.0959 -0.0137" />
+      <geometry>
+        <box size="0.064 0.027 0.015" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="droid_d435i_joint" type="fixed">
+    <parent link="ur5e_tool0" />
+    <child link="droid_d435i" />
+    <origin rpy="-0.3800628979142852 -0.027227136331111543 -0.009494591130849153" xyz="-0.03652 -0.08741 0.01333" />
+  </joint>
+  <link name="droid_d435i">
+    <inertial>
+      <origin rpy="0 0 0" xyz="0.0325 0 -0.010" />
+      <mass value="0.072" />
+      <inertia ixx="1e-05" ixy="0" ixz="0" iyy="1e-05" iyz="0" izz="1e-05" />
+    </inertial>
+    <visual>
+      <origin rpy="0 0 0" xyz="0.0325 0 -0.010" />
+      <geometry>
+        <box size="0.090 0.025 0.025" />
+      </geometry>
+      <material name="d435i_silver">
+        <color rgba="0.75 0.75 0.78 1.0" />
+      </material>
+    </visual>
+    <collision>
+      <origin rpy="0 0 0" xyz="0.0325 0 -0.010" />
+      <geometry>
+        <box size="0.090 0.025 0.025" />
+      </geometry>
+    </collision>
+  </link>
   <joint name="ur5e_tool0_robotiq_coupling_joint" type="fixed">
     <parent link="ur5e_tool0" />
     <child link="robotiq_coupling" />
-    <origin rpy="0.0 0.0 1.5707963267948966" xyz="0.0 0.0 0.0" />
+    <origin rpy="0.0 0.0 1.5707963267948966" xyz="0.0 0.0 0.0095" />
   </joint>
   <link name="robotiq_coupling" type="fixed">
     <visual name="wrist_mesh">

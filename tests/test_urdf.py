@@ -42,8 +42,10 @@ class MinimalUrdfTest(unittest.TestCase):
     def test_no_stripped_content(self):
         self.assertEqual(self.robot.findall("gazebo"), [])
         self.assertEqual(self.robot.findall("transmission"), [])
-        for banned in ("imu", "lidar", "pan_tilt", "dynamixel", "camera"):
+        for banned in ("imu", "lidar", "pan_tilt", "dynamixel", "l515", "d405"):
             self.assertFalse([n for n in self.links if banned in n], banned)
+        # the wrist camera is back, as the real robot carries it: the DROID mount and the D435i housing
+        self.assertEqual({n for n in self.links if "camera" in n or "d435" in n}, {"droid_camera_mount", "droid_d435i"})
 
     def test_meshes_relative_and_present(self):
         meshes = list(self.robot.iter("mesh"))
@@ -131,6 +133,7 @@ class MinimalUrdfTest(unittest.TestCase):
             "cabinet": 2.0,
             "ur5e": 4.0 + 3.761 + 8.058 + 2.846 + 1.37 + 1.3 + 0.365,
             "gripper": 0.002 + 0.22652 + 10 * 0.002,
+            "wrist_camera": 0.05 + 0.072,  # DROID mount, D435i
             "frames": 5 * 0.001,  # ur5e_base_link, _base, _ft_frame, _flange, _tool0
         }
         total = sum(
