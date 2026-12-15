@@ -21,6 +21,11 @@ change. ``RobotBuilder`` imports ``viser``, which needs a newer ``websockets`` t
 
 Needs a CUDA GPU. Paths in the written file are relative to ``assets/steve``; ``steve_il.planning``
 resolves them at load time.
+
+The sphere fit is random: a new link changes every other link's spheres too. ``--keep-spheres`` (the default; the
+current committed file) keeps the spheres of every link it already has and their self-collision ignore lists, so
+adding a link (the wrist camera, 2026-12-15) fits only that link and leaves the planner's model of the rest as it
+was. A link whose geometry changed must be dropped from that file first, or use ``--keep-spheres none``.
 """
 
 from __future__ import annotations
@@ -99,7 +104,26 @@ def joint_limits(joints) -> tuple[list[float], list[float], list[float]]:
     return scale, acc, jerk
 
 
-def build(urdf: Path, out: Path, joints, seed: int, num_collision_samples: int) -> None:
+def keep_spheres(kin: dict, old: dict) -> list[str]:
+    """Spheres, buffers and self-collision ignore lists of the links ``old`` already has replace the new fit; new
+    links keep their fit and their ignore lists (mirrored into the kept links' lists). Returns the new links."""
+    new_links = [l for l in kin["collision_spheres"] if l not in old["collision_spheres"]]
+    for link, spheres in old["collision_spheres"].items():
+        if link in kin["collision_spheres"]:
+            kin["collision_spheres"][link] = spheres
+            kin["self_collision_buffer"][link] = old["self_collision_buffer"].get(link, 0.0)
+    ignore = {l: list(v) for l, v in old["self_collision_ignore"].items()}
+    for link in new_links:
+        ignore[link] = list(kin["self_collision_ignore"].get(link, []))
+    for link, others in kin["self_collision_ignore"].items():  # a new link may be listed under an old one
+        for other in others:
+            if other in new_links and other not in ignore.setdefault(link, []):
+                ignore[link].append(other)
+    kin["self_collision_ignore"] = ignore
+    return new_links
+
+
+def build(urdf: Path, out: Path, joints, seed: int, num_collision_samples: int, keep: dict | None) -> None:
     from curobo.robot_builder import RobotBuilder
 
     np.random.seed(seed)
@@ -116,6 +140,8 @@ def build(urdf: Path, out: Path, joints, seed: int, num_collision_samples: int) 
     builder.save(builder.build(), str(tmp))
     kin = yaml.safe_load(tmp.read_text())["kinematics"]
     tmp.unlink()
+    if keep is not None:
+        print(f"kept the earlier spheres; fitted only {keep_spheres(kin, keep)}")
 
     # --- repo-relative paths (resolved by steve_il.planning at load time)
     kin["asset_root_path"] = "urdf"
@@ -172,8 +198,13 @@ def main() -> None:
     p.add_argument("--out", type=Path, default=CUROBO_WHOLE_BODY_PATH)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num-collision-samples", type=int, default=1000)
+    p.add_argument("--keep-spheres", default=str(CUROBO_WHOLE_BODY_PATH),
+                   help="robot YAML whose links keep their spheres ('none': fit everything anew)")
     args = p.parse_args()
-    build(args.urdf.resolve(), args.out.resolve(), n.WHOLE_BODY_JOINTS, args.seed, args.num_collision_samples)
+    keep = None  # read before the build overwrites the file
+    if args.keep_spheres != "none":
+        keep = yaml.safe_load(Path(args.keep_spheres).read_text())["robot_cfg"]["kinematics"]
+    build(args.urdf.resolve(), args.out.resolve(), n.WHOLE_BODY_JOINTS, args.seed, args.num_collision_samples, keep)
 
 
 if __name__ == "__main__":
