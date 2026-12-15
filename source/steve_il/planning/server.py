@@ -49,7 +49,8 @@ def _pick_lift():
     from steve_il.planning.whole_body_mpc import WholeBodyMpc
     from steve_il.planning.whole_body_pick import WholeBodyPickController
 
-    ctrl = WholeBodyPickController(WholeBodyMpc(), schedule=FIXED_BASE_SCHEDULE, lift_height=pls.LIFT_HEIGHT)
+    ctrl = WholeBodyPickController(WholeBodyMpc(), schedule=FIXED_BASE_SCHEDULE, lift_height=pls.LIFT_HEIGHT,
+                                   nearest_grasp=True)
     ctrl.tcp_pose = ctrl.mpc.tcp_pose
     return ctrl
 

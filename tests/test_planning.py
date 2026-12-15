@@ -296,6 +296,14 @@ class WholeBodyControlTest(unittest.TestCase):
             err = abs(geo.wrap_angle(grasps.closing_yaw_of(cands[k][3:]) - bearing))
             self.assertLessEqual(err, np.pi / 4 + 1e-9)  # 4 grasps 90 degrees apart: the best is within 45 degrees
 
+    def test_nearest_grasp_turns_the_wrist_least(self):
+        cube = ws.CUBE.prim(0.8, 0.0, 0.4)
+        cands = grasps.topdown_grasps(cube, ws.TABLE_TOP_Z)
+        for now in (-np.pi / 2, 0.0, 0.3, 2.5):
+            k = wbc.nearest_grasp(cands, grasps.topdown_quat(now))
+            err = abs(geo.wrap_angle(grasps.closing_yaw_of(cands[k][3:]) - now))
+            self.assertLessEqual(err, np.pi / 4 + 1e-9)
+
     def test_funnel_goal_comes_down_as_the_gripper_gets_over_the_grasp(self):
         f = wbc.Funnel()
         above = np.array([*self.GRASP[:2], 0.7, *self.GRASP[3:]])

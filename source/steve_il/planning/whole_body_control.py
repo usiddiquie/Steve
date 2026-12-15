@@ -59,6 +59,13 @@ def choose_grasp(candidates: np.ndarray, base_xy_yaw) -> int:
     return int(np.argmin(err))
 
 
+def nearest_grasp(candidates: np.ndarray, tcp_quat: np.ndarray) -> int:
+    """Index of the top-down grasp whose closing direction is nearest the TCP's now: the least wrist turn (at most
+    45 deg for a box). For a start pose whose fingers do not close along the line to the base (pick_lift)."""
+    now = grasps.closing_yaw_of(tcp_quat)
+    return int(np.argmin([abs(geo.wrap_angle(grasps.closing_yaw_of(c[3:]) - now)) for c in candidates]))
+
+
 def yaw_error(tcp_quat: np.ndarray, goal_quat: np.ndarray) -> float:
     """Heading difference [rad] of the finger-closing lines of two top-down TCP orientations."""
     return abs(geo.wrap_angle(grasps.closing_yaw_of(tcp_quat) - grasps.closing_yaw_of(goal_quat)))

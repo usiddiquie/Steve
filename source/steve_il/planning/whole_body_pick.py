@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from steve_il.planning import geometry as geo
 from steve_il.planning import grasps
 from steve_il.planning import whole_body_control as wbc
 from steve_il.planning.whole_body_mpc import MpcPlan, WholeBodyMpc
@@ -39,8 +40,9 @@ class PickCommand:
 
 class WholeBodyPickController:
     def __init__(self, mpc: WholeBodyMpc, schedule: wbc.WeightSchedule | None = None, close_time: float = 0.6,
-                 lift_height: float = 0.20):
+                 lift_height: float = 0.20, nearest_grasp: bool = False):
         self.mpc = mpc
+        self.nearest_grasp = nearest_grasp  # the grasp with the least wrist turn, not the one along the line to the base
         self.schedule = schedule or wbc.WeightSchedule()
         self.close_time = close_time
         self.lift_height = lift_height  # [m] the TCP goes this far up from the grasp
@@ -50,7 +52,11 @@ class WholeBodyPickController:
         """New episode. ``prims``: the collision world including ``cube``; ``close_time``: how long the arm holds still
         at the grasp while the gripper closes (default: the constructor's). Returns the latched grasp pose [7]."""
         cands = grasps.topdown_grasps(cube, support_z)
-        self.grasp = cands[wbc.choose_grasp(cands, base_xy_yaw)]
+        if self.nearest_grasp:
+            world_tcp = geo.base_to_world(self.mpc.tcp_pose(np.array([0.0, 0.0, 0.0, *arm_q])), base_xy_yaw)
+            self.grasp = cands[wbc.nearest_grasp(cands, world_tcp[3:])]
+        else:
+            self.grasp = cands[wbc.choose_grasp(cands, base_xy_yaw)]
         self.task = wbc.PickTask(self.grasp, close_time=self.close_time if close_time is None else close_time,
                                  lift_height=self.lift_height)
         self.stall = wbc.StallDetector()
