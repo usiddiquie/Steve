@@ -13,6 +13,14 @@ Observation per step: the colour image (640 x 480 -> 128 x 96, area average) and
 arm joints, the gripper's reading; the last two steps are sent.
 Gripper: closed -> close at ``FORCE`` (the real gripper stops on the cube), open -> open; sent when it changes.
 
+Table floor: every target's TCP (``kinematics.Chain`` on the robot's own /robot_description, base_link ->
+gripper_tcp) must stay ``--clearance`` above ``--table-z``; a target below is raised straight up (a few Jacobian
+steps: the TCP's x, y and orientation kept). The demos close with the TCP 2.4-3.6 cm above the table; the policy on
+the real robot aimed 0.4-1 cm above it and scraped the table (2026-12-15, run 2).
+Lifted: once the gripper has been told to close and reads between empty-open and empty-closed (it holds
+something), the run ends as soon as the TCP is ``--lift`` above where it closed (checked while moving too: the
+trajectory is cancelled there, the arm holds).
+
 Safety (stops at once, the arm where it is, and the trajectory cancelled):
 * the arm must start within 0.02 rad of ``ARM_START`` on every joint;
 * every target stays within the demos' range of every joint around the start (``MIN_FROM_START`` ..
@@ -40,6 +48,9 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wire  # noqa: E402
+from kinematics import Chain  # noqa: E402
+from rclpy.qos import DurabilityPolicy  # noqa: E402
+from std_msgs.msg import String  # noqa: E402
 
 NAMES = ['ur5eshoulder_pan_joint', 'ur5eshoulder_lift_joint', 'ur5eelbow_joint',
          'ur5ewrist_1_joint', 'ur5ewrist_2_joint', 'ur5ewrist_3_joint']
@@ -60,6 +71,9 @@ p.add_argument('--dry', action='store_true')
 p.add_argument('--log', default=None, help='save every observation and action here')
 p.add_argument('--max-time', type=float, default=40.0)
 p.add_argument('--port', type=int, default=5555)
+p.add_argument('--table-z', type=float, default=0.717, help='[m] table top in base_link (twin check 2026-12-15)')
+p.add_argument('--clearance', type=float, default=0.020, help='[m] lowest TCP height above the table top')
+p.add_argument('--lift', type=float, default=0.10, help='[m] stop once the held cube is this far up')
 args = p.parse_args()
 
 rclpy.init()
@@ -87,6 +101,11 @@ node.create_subscription(JointState, '/joint_states', on_joints, 10)
 node.create_subscription(Image, f'{CAM}/color/image_raw', lambda m: latest.__setitem__('rgb', m), sensor)
 node.create_subscription(Image, f'{CAM}/aligned_depth_to_color/image_raw', lambda m: latest.__setitem__('depth', m),
                          sensor)
+desc = []
+node.create_subscription(String, '/robot_description', lambda m: desc.append(m.data),
+                         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                    reliability=ReliabilityPolicy.RELIABLE))
+HOLDING = (0.15, 0.65)  # [rad] gripper reading when closed on something (empty: 0.712; the 5 cm cube: 0.32)
 arm = ActionClient(node, FollowJointTrajectory, '/scaled_joint_trajectory_controller/follow_joint_trajectory')
 grip = ActionClient(node, GripperCommand, '/gripper_controller/gripper_cmd')
 
@@ -125,7 +144,37 @@ def gripper_goal(closed):
     return grip.send_goal_async(goal)
 
 
-def execute(targets, q_now, at_last_but_one):
+def tcp_z(q):
+    return CHAIN.fk(dict(zip(NAMES, q)))[2, 3]
+
+
+def floor(targets):
+    """Targets with the TCP at least FLOOR high (raised straight up where below); how many were raised."""
+    out, n = [], 0
+    for q in targets:
+        q = np.array(q, dtype=float)
+        for _ in range(8):
+            T = CHAIN.fk(dict(zip(NAMES, q)))
+            dz = FLOOR - T[2, 3]
+            if dz <= 1e-4:
+                break
+            J = CHAIN.jacobian(dict(zip(NAMES, q)), NAMES)
+            q = q + np.linalg.pinv(J) @ np.array([0, 0, dz + 5e-4, 0, 0, 0])
+            n += 1 if _ == 0 else 0
+        out.append(q)
+    return np.array(out), n
+
+
+def lifted(z_close):
+    """While the gripper holds something: the TCP at least --lift above where it closed (latest joint states)."""
+    if z_close is None or not (HOLDING[0] < latest.get(GRIPPER_JOINT, 0.0) < HOLDING[1]):
+        return False
+    if not all(n in latest for n in NAMES):
+        return False
+    return tcp_z([latest[n] for n in NAMES]) - z_close >= args.lift
+
+
+def execute(targets, q_now, at_last_but_one, stop_when=lambda: False):
     """One trajectory through the targets, a point every DT (velocities by central differences, 0 at the end: a
     smooth spline); ``at_last_but_one()`` is called when the second-to-last point is reached."""
     goal = FollowJointTrajectory.Goal()
@@ -146,6 +195,10 @@ def execute(targets, q_now, at_last_but_one):
     called = False
     end = start + DT * len(targets) + 3
     while not r.done() and time.monotonic() < end:
+        if stop_when():
+            handle.cancel_goal_async()
+            spin(0.3)
+            return 'stopped'
         if not called and time.monotonic() - start >= DT * (len(targets) - 1):
             called = True
             at_last_but_one()
@@ -175,8 +228,15 @@ def check(targets, q_now):
 
 
 def main():
+    global CHAIN, FLOOR
     if not args.dry and (not arm.wait_for_server(timeout_sec=5) or not grip.wait_for_server(timeout_sec=5)):
         sys.exit('arm or gripper action server missing')
+    end = time.monotonic() + 5
+    while not desc and time.monotonic() < end:
+        rclpy.spin_once(node, timeout_sec=0.05)
+    if not desc:
+        sys.exit('no /robot_description: no table floor, not running')
+    CHAIN, FLOOR = Chain(desc[0], 'base_link', 'gripper_tcp'), args.table_z + args.clearance
     sock = socket.create_connection(('127.0.0.1', args.port), timeout=10)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if args.log:
@@ -186,7 +246,9 @@ def main():
     print(f'arm {off:.3f} rad from the start pose, gripper reading {hist[0]["gripper_reading"]:.3f}', flush=True)
     if off > START_TOL and not args.dry:
         sys.exit('not at the start pose: not running')
-    closed, t0, step, log = False, time.monotonic(), 0, []
+    print(f'TCP {tcp_z(hist[0]["arm_q"]) - args.table_z:.3f} m above the table; floor {args.clearance:.3f} m, '
+          f'stop {args.lift:.2f} m above the grasp', flush=True)
+    closed, t0, step, log, z_close = False, time.monotonic(), 0, [], None
     try:
         while time.monotonic() - t0 < args.max_time:
             obs = [hist[0]] * (2 - len(hist)) + hist[-2:]
@@ -195,9 +257,13 @@ def main():
             ans = wire.recv(sock)
             targets, want = ans['arm'], ans['closed']
             q_now = obs[-1]['arm_q']
+            targets, raised = floor(targets)
             err = check(targets, q_now)
             print(f'[{time.monotonic() - t0:5.1f} s] step {step}: {float(ans["ms"]):.0f} ms, move '
-                  f'{np.max(np.abs(targets[-1] - q_now)):.3f} rad, closed {want.astype(int).tolist()}', flush=True)
+                  f'{np.max(np.abs(targets[-1] - q_now)):.3f} rad, TCP {tcp_z(q_now) - args.table_z:.3f} m up, '
+                  f'lowest target {min(tcp_z(t) for t in targets) - args.table_z:.3f} m'
+                  f'{f" ({raised} raised to the floor)" if raised else ""}, closed {want.astype(int).tolist()}',
+                  flush=True)
             if args.log:
                 np.savez(os.path.join(args.log, f'step_{step:04d}.npz'), **obs[-1], targets=targets, closed=want)
             if err:
@@ -211,10 +277,18 @@ def main():
             if bool(want[0]) != closed:  # the gripper follows the chunk's first step
                 closed = bool(want[0])
                 gripper_goal(closed)
+                z_close = tcp_z(q_now) if closed else None
                 print('  gripper', 'close' if closed else 'open', flush=True)
             # observations at the chunk's last two steps, as in simulation
-            execute(targets, q_now, lambda: hist.append(observe()))
+            if execute(targets, q_now, lambda: hist.append(observe()), lambda: lifted(z_close)) == 'stopped':
+                print(f'lifted: the cube {args.lift:.2f} m up, gripper reading {latest[GRIPPER_JOINT]:.3f}; done',
+                      flush=True)
+                break
             hist.append(observe())
+            if lifted(z_close):
+                print(f'lifted: the cube {args.lift:.2f} m up, gripper reading {latest[GRIPPER_JOINT]:.3f}; done',
+                      flush=True)
+                break
             step += len(targets)
         else:
             print(f'time limit {args.max_time:.0f} s', flush=True)
