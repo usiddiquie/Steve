@@ -24,6 +24,9 @@ camera frame match that model exactly (0.000 mm at 200 random arm poses).
 | Gripper 4 mm along -x of tool0, the fingers' closing axis (`ur5e_tool0_robotiq_coupling_joint` x 0 -> -0.004); `TCP_OFFSET` (-0.004, 0, 0.148324). Measured on the robot 2026-12-15: the fingers centred a free cube 3.5 / 3.7 mm that way in two grasps 90 deg apart, and their outlines in the wrist camera are 4 mm off the same way | the real description (RealSteve 99700c1) |
 | `droid_camera_mount` (3 boxes, 50 g) and `droid_d435i` (housing box, 72 g) on tool0; the `droid_d435i` frame is the colour camera's optical frame (x right, y down, z forward) as calibrated on 2026-12-15 (8 views of a cube; 0.7-2.3 mm) | the real description (box sizes measured by the colleagues) |
 
+The cabinet (`meshes/mmo_700/cabin.dae`) is recoloured like the real one: black (was white), the logo dark grey
+(was cyan), less specular.
+
 So the shoulder pan of every arm pose is -pi/2 from the same world pose before; `ARM_READY` was solved again.
 Datasets and policies recorded before this change (`pick_place_v1`, `outputs/fm/v1_*`) used the old model.
 
