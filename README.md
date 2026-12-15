@@ -63,6 +63,7 @@ $PY scripts/eval_policy.py --headless --run outputs/fm/v1 --ckpt 100000 --episod
 $PY scripts/pick_lift_start_pose.py                                  # start arm joints + what the camera sees (no Isaac)
 $PY scripts/pick_lift_demo.py --headless --envs 8 --episodes 16      # expert, videos + start images in logs/pick_lift/
 $PY scripts/collect_expert.py --headless --task pick_lift --episodes 1000   # -> data/pick_lift_v1/
+$PY scripts/twin_check.py --headless --views <real captures>/twin/views.json # real wrist views vs the same in Isaac
 
 # only when the robot description or the base limits change
 python3 tools/make_holonomic_urdf.py                 # steve_minimal.urdf -> steve_holonomic.urdf
@@ -125,6 +126,18 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   21.8 deg towards the approach axis); no depth closer than 0.155 m (the nearest valid depth in every real capture).
   The fingers are low in the image as on the robot (the -x finger in view, the +x one at the right edge). From the
   start pose the table is 0.47 m away along the optical axis.
+- **Twin check** (`scripts/twin_check.py`). The real wrist-camera views of the 2026-12-15 calibration (arm joints,
+  colour, depth aligned to it; table and cube measured from them, RealSteve `robot_reference/.../twin_scene.py`)
+  rendered in Isaac with the same joints, table and cube at 640 x 480; compares depth on the table and the cube, the
+  cube's outline, and writes real | sim | blend panels. Result (9 views): table depth real - sim median -0.4 .. +2.5
+  mm (p10..p90 within -6.5 .. +8.3: the D435i's noise), cube outline IoU 0.73-0.89, its centre within 0-4.5 px of 640.
+  The gripper is 13-20 px off in every view: in the real images it sits at (-4, +3, +1) mm in the camera frame
+  relative to the model (a 3D shift of the rendered gripper surface matched to the real gripper's dark pixels). The
+  table + cube calibration pins the camera's translation down only to a few mm (4 mm in any direction raises its
+  rms from 4.77 to 4.85 mm), so the gripper is the better measure there; with the camera moved by that (5.1 mm, the
+  rotation refitted: 0.46 deg) the gripper lines up (left 2 mm) and the table and cube agree as well
+  (`--json-camera` with RealSteve's `twin/views_refined.json`). Not adopted yet. The base's front is white with a
+  mirrored logo in the sim, black on the robot.
 - **Simulated base.** The base moves on three velocity-driven virtual joints (x, y prismatic; yaw) under a
   world-welded anchor, like Isaac Lab's Ridgeback-Franka. The policy never sees them: it commands a body twist
   (vx, vy, wz).
