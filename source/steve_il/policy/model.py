@@ -25,7 +25,10 @@ class PolicyConfig:
     obs_horizon: int = pdata.OBS_HORIZON
     horizon: int = pdata.HORIZON
     n_action_steps: int = pdata.N_ACTION_STEPS
-    crop: int = 116  # training: random crop of the 128 x 128 image; inference: centre crop
+    crop: int | tuple[int, int] = 116  # training: random crop (int: square, or (h, w)); inference: centre crop
+    color_jitter: bool = False  # training: random brightness / contrast / white balance (data.color_jitter)
+    min_depth_mm: int = 0  # nearer depth is "no hit" (the real camera's range; 155 for the D435i)
+    task: str = "pick_place"
     num_keypoints: int = 32  # spatial softmax
     image_features: int = 64
     down_dims: tuple[int, ...] = (128, 256, 512)
@@ -41,6 +44,8 @@ class PolicyConfig:
     def from_dict(cls, d: dict) -> PolicyConfig:
         d = dict(d)
         d["down_dims"] = tuple(d["down_dims"])
+        if isinstance(d.get("crop"), list):
+            d["crop"] = tuple(d["crop"])
         return cls(**d)
 
 

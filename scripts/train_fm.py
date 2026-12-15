@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "source"))
 
 from steve_il.policy import data as pdata  # noqa: E402
 from steve_il.policy.model import FlowMatchingPolicy, PolicyConfig  # noqa: E402
+from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument("--data", type=Path, default=ROOT / "data" / "pick_place_v1")
@@ -49,6 +50,10 @@ parser.add_argument("--val-every", type=int, default=2000)
 parser.add_argument("--save-every", type=int, default=10_000)
 parser.add_argument("--log-every", type=int, default=200)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--crop", type=int, nargs="+", default=None,
+                    help="random crop: one int (square) or H W; default 116 (128 x 128 images), 88 116 (128 x 96)")
+parser.add_argument("--jitter", action=argparse.BooleanOptionalAction, default=None,
+                    help="random brightness / contrast / white balance; default on for pick_lift (the real camera)")
 parser.add_argument("--device", default="cuda")
 parser.add_argument("--data-device", default=None,
                     help="where the dataset lives (default: --device if it fits, ~24 MB per episode, else cpu)")
@@ -123,11 +128,15 @@ def main() -> int:
     train_paths, val_paths = split(paths, args.val_episodes, args.seed)
     run = args.out / (args.name or datetime.now().strftime("%Y%m%d_%H%M%S"))
     run.mkdir(parents=True, exist_ok=False)
-    cfg = PolicyConfig()
+    task = json.loads((args.data / "meta.json").read_text()).get("task", "pick_place")
+    crop = args.crop or ([88, 116] if task == "pick_lift" else [116])
+    cfg = PolicyConfig(crop=crop[0] if len(crop) == 1 else tuple(crop),
+                       color_jitter=args.jitter if args.jitter is not None else task == "pick_lift",
+                       min_depth_mm=round(wcam.D435I.min_depth * 1000) if task == "pick_lift" else 0, task=task)
 
     t0 = time.perf_counter()
-    train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon)
-    val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon)
+    train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm)
+    val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm)
     print(f"data: {len(train_paths)} train episodes ({len(train)} steps), {len(val_paths)} val ({len(val)} steps); "
           f"loaded to {data_dev} in {time.perf_counter() - t0:.0f} s", flush=True)
 
@@ -169,7 +178,7 @@ def main() -> int:
 
     def make_batch() -> pdata.Batch:
         idx = torch.randint(0, len(train), (args.batch,), device=data_dev, generator=gen)
-        return train.batch(idx, cfg.crop, random_crop=True, generator=gen, device=dev)
+        return train.batch(idx, cfg.crop, random_crop=True, generator=gen, device=dev, jitter=cfg.color_jitter)
 
     next_batch = Prefetcher(make_batch) if data_dev != dev else make_batch
     start, running, metrics = time.perf_counter(), 0.0, {}

@@ -102,7 +102,8 @@ class TestData(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, \
                 unittest.mock.patch.object(ds, "read_episode", side_effect=lambda p: fake_episode(10, int(Path(p).stem))), \
-                unittest.mock.patch.object(pdata.ChunkDataset, "_length", return_value=4):
+                unittest.mock.patch.object(pdata.ChunkDataset, "_length", return_value=4), \
+                unittest.mock.patch.object(pdata.ChunkDataset, "_image_shape", return_value=(128, 128)):
             data = pdata.ChunkDataset([Path(d) / "0", Path(d) / "1"], horizon=4)
         self.assertEqual(len(data), 8)
         b = data.batch(torch.tensor([5, 7]), crop=116, random_crop=True)
@@ -114,6 +115,42 @@ class TestData(unittest.TestCase):
         centre = data.batch(torch.tensor([4]), crop=116, random_crop=False)
         rgb = torch.as_tensor(s["rgb"][0, 6:122, 6:122])
         torch.testing.assert_close(centre.images[0, 1, :3], (rgb.float() / 255 * 2 - 1).movedim(-1, 0))
+
+
+    def test_pick_lift_data(self):
+        """A pick-lift episode: no base observations (zeros), 96 x 128 images, a rectangular crop, the near depth
+        cut, colour jitter."""
+        from steve_il.collect import dataset as ds
+
+        def lift_episode(p):
+            e = fake_episode(10, int(Path(p).stem))
+            del e["obs/policy/base_pose"], e["obs/policy/base_odom_vel"]
+            e["render/wrist_rgb"] = e["render/wrist_rgb"][:, :96]
+            e["render/wrist_depth_mm"] = e["render/wrist_depth_mm"][:, :96]
+            return e
+
+        s = pdata.episode_steps(lift_episode("0"))
+        np.testing.assert_array_equal(s["lowdim"][:, 7:], np.tile([0, 0, 0, 1, 0, 0, 0], (4, 1)))  # sin 0, cos 0
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(ds, "read_episode", side_effect=lift_episode), \
+                unittest.mock.patch.object(pdata.ChunkDataset, "_length", return_value=4), \
+                unittest.mock.patch.object(pdata.ChunkDataset, "_image_shape", return_value=(96, 128)):
+            data = pdata.ChunkDataset([Path(d) / "0", Path(d) / "1"], horizon=4, min_depth_mm=155)
+        self.assertTrue(((data.depth == 0) | (data.depth >= 155)).all())
+        b = data.batch(torch.tensor([1, 6]), crop=(88, 116), random_crop=True, jitter=True)
+        self.assertEqual(b.images.shape, (2, 2, 4, 88, 116))
+        self.assertTrue((b.images >= -1).all() and (b.images <= 1).all())
+        c = data.batch(torch.tensor([1]), crop=(88, 116), random_crop=False)
+        torch.testing.assert_close(c.images[0, 1, :3], pdata.image_tensor(
+            pdata.center_crop(data.rgb[1], (88, 116)), torch.zeros(88, 116, dtype=torch.int32))[:3])
+
+    def test_color_jitter(self):
+        rgb = torch.full((64, 2, 8, 8, 3), 120, dtype=torch.uint8)
+        out = pdata.color_jitter(rgb, torch.Generator().manual_seed(0))
+        self.assertEqual(out.shape, rgb.shape)
+        torch.testing.assert_close(out[:, 0], out[:, 1])  # the same for a sample's observation steps
+        m = out.mean(dim=(1, 2, 3, 4))
+        self.assertTrue(m.min() < 120 * 0.7 and m.max() > 120 * 1.1, (m.min(), m.max()))
 
 
 @unittest.skipIf(torch is None, "torch not installed")
@@ -221,6 +258,21 @@ class TestRollout(unittest.TestCase):
         j = rollout.Judge(start[2], max_time=0.3)
         self.assertEqual([j.update(start, False) for _ in range(3)], [None, None, "timeout"])
         self.assertFalse(j.result(start, False)["success"])
+
+    def test_lift_judge(self):
+        start = np.array([0.7, 0.0, 0.74, 1, 0, 0, 0])
+        up = start.copy()
+        up[2] += 0.28
+        j = rollout.LiftJudge(start[2], lift_success=0.25, max_time=10.0)
+        self.assertIsNone(j.update(start, False))
+        overs = [j.update(up, True) for _ in range(20)]
+        self.assertEqual(overs[:19], [None] * 19)
+        self.assertEqual(overs[19], "lifted")  # held up for 2 s
+        self.assertTrue(j.result(up, True)["success"])
+        self.assertFalse(j.result(start, False)["success"])  # dropped back during the final settle
+        down = start.copy()
+        down[2] -= 0.2
+        self.assertEqual(rollout.LiftJudge(start[2], 0.25).update(down, False), "dropped")
 
 
 if __name__ == "__main__":

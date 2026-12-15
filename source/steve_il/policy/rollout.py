@@ -59,8 +59,9 @@ class ActionQueue:
 
 
 class GripperDriver:
-    def __init__(self):
-        self.pre = epi.GripperSchedule(pps.PickPlaceScenario.place_prim()).pre  # the nominal cube (fixed size)
+    def __init__(self, cube=None):
+        """``cube``: the nominal cube (a ``Prim``; default pick_place's, fixed size)."""
+        self.pre = epi.GripperSchedule(cube if cube is not None else pps.PickPlaceScenario.place_prim()).pre
         self.t_closed: float | None = None
 
     def reset(self) -> None:
@@ -111,3 +112,38 @@ class Judge:
         r.update(reason=self.over, time=self.t, picked=self.t_picked is not None, t_picked=self.t_picked,
                  t_placed=self.t_placed, max_lift=self.max_lift)
         return r
+
+
+class LiftJudge:
+    """Pick and lift: like ``Judge``. Over when the cube has been at least ``lift_success`` above where it rested for
+    ``HOLD_TIME`` (``lifted``), when it is 10 cm below that (``dropped``), or at ``max_time``; success: lifted that
+    far at the end (after the final settle, the gripper still closed)."""
+
+    HOLD_TIME = 2.0
+
+    def __init__(self, cube_start_z: float, lift_success: float, max_time: float = 30.0):
+        self.cube_start_z, self.lift_success, self.max_time = cube_start_z, lift_success, max_time
+        self.t, self.held, self.max_lift = 0.0, 0.0, 0.0
+        self.t_picked: float | None = None
+        self.over: str | None = None
+
+    def update(self, cube_pose, gripper_closed: bool, dt: float = pdata.POLICY_DT) -> str | None:
+        self.t += dt
+        lift = float(cube_pose[2] - self.cube_start_z)
+        self.max_lift = max(self.max_lift, lift)
+        if self.t_picked is None and lift >= LIFTED:
+            self.t_picked = self.t
+        self.held = self.held + dt if lift >= self.lift_success else 0.0
+        if self.held >= self.HOLD_TIME - 1e-9:
+            self.over = "lifted"
+        elif lift < -0.1:
+            self.over = "dropped"
+        elif self.t >= self.max_time - 1e-9:
+            self.over = "timeout"
+        return self.over
+
+    def result(self, cube_pose, gripper_closed: bool) -> dict:
+        lift = float(cube_pose[2] - self.cube_start_z)
+        return dict(success=bool(lift >= self.lift_success), lifted=lift, reason=self.over, time=self.t,
+                    picked=self.t_picked is not None, t_picked=self.t_picked, max_lift=self.max_lift,
+                    place_err=float("nan"), yaw_err=float("nan"))

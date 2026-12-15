@@ -62,7 +62,9 @@ def episode_steps(e: dict) -> dict[str, np.ndarray]:
     action[:, BASE] = act_p[:, :3].reshape(T, p, 3).mean(axis=1)
     action[:, ARM] = target_p.reshape(T, p, 6)[:, -1]
     action[:, GRIPPER] = (grip_p.reshape(T, p).max(axis=1) > 1e-3).astype(np.float32)
-    obs = {k: e[f"obs/policy/{k}"][rows] for k in ("arm_joint_pos", "gripper_pos", "base_pose", "base_odom_vel")}
+    # tasks with a fixed base (pick_lift) record no base pose or odometry: constant zeros (the base never moves)
+    obs = {k: e[f"obs/policy/{k}"][rows] if f"obs/policy/{k}" in e else np.zeros((len(rows), 3), np.float32)
+           for k in ("arm_joint_pos", "gripper_pos", "base_pose", "base_odom_vel")}
     return dict(rgb=e["render/wrist_rgb"], depth_mm=e["render/wrist_depth_mm"], arm_q=obs["arm_joint_pos"],
                 lowdim=lowdim_obs(obs["arm_joint_pos"], obs["gripper_pos"], obs["base_pose"], obs["base_odom_vel"]),
                 action=action)
@@ -148,12 +150,14 @@ class ChunkDataset:
     so training needs no data loader (100 episodes: ~2.4 GB)."""
 
     def __init__(self, paths: list[Path], device: str | torch.device = "cpu", obs_horizon: int = OBS_HORIZON,
-                 horizon: int = HORIZON):
+                 horizon: int = HORIZON, min_depth_mm: int = 0):
+        """``min_depth_mm``: nearer depth becomes "no hit" (0), as the real camera gives none there (the D435i:
+        155 mm; the renderer sees everything, the fingers included)."""
         self.paths = [Path(p) for p in paths]
         self.device = torch.device(device)
         lengths = [self._length(p) for p in self.paths]
         n = self.n_steps = sum(lengths)
-        H, W = wcam.HEIGHT, wcam.WIDTH
+        H, W = self._image_shape(self.paths[0])  # the dataset's camera (pick_place 128 x 128, pick_lift 96 x 128)
         dev = self.device
         # filled episode by episode: loading never holds the images twice
         self.rgb = torch.empty((n, H, W, 3), dtype=torch.uint8, device=dev)
@@ -174,7 +178,10 @@ class ChunkDataset:
             o, a = chunk_indices(T, obs_horizon, horizon)
             sl = slice(start, start + T)
             self.rgb[sl] = torch.from_numpy(s["rgb"])
-            self.depth[sl] = torch.from_numpy(s["depth_mm"].astype(np.int16))
+            d = s["depth_mm"]
+            if min_depth_mm:
+                d = np.where(d < min_depth_mm, 0, d)
+            self.depth[sl] = torch.from_numpy(d.astype(np.int16))
             self.lowdim[sl] = torch.from_numpy(s["lowdim"])
             self.arm_q[sl] = torch.from_numpy(s["arm_q"])
             self.action[sl] = torch.from_numpy(s["action"])
@@ -182,6 +189,13 @@ class ChunkDataset:
             self.act_idx[sl] = torch.from_numpy(a + start)
             self.episode[sl] = k
             start += T
+
+    @staticmethod
+    def _image_shape(path: Path) -> tuple[int, int]:
+        import h5py
+
+        with h5py.File(path, "r") as f:
+            return tuple(f["render/wrist_rgb"].shape[1:3])
 
     @staticmethod
     def _length(path: Path) -> int:
@@ -198,11 +212,12 @@ class ChunkDataset:
         idx = torch.arange(self.n_steps, device=self.device) if idx is None else idx
         return relative(self.action[self.act_idx[idx]], self.arm_q[idx])
 
-    def batch(self, idx: torch.Tensor, crop: int, random_crop: bool, generator: torch.Generator | None = None,
-              device: str | torch.device | None = None) -> Batch:
-        """Samples ``idx`` (steps): images cropped to ``crop`` x ``crop`` (random offset per sample, the same for its
-        observation steps; else centred). Gathered where the data is, then moved to ``device`` (default: there) as
-        uint8 / int16 and only there turned into floats."""
+    def batch(self, idx: torch.Tensor, crop, random_crop: bool, generator: torch.Generator | None = None,
+              device: str | torch.device | None = None, jitter: bool = False) -> Batch:
+        """Samples ``idx`` (steps): images cropped to ``crop`` (int: square, or (h, w); random offset per sample, the
+        same for its observation steps; else centred); ``jitter``: random colour (``color_jitter``). Gathered where
+        the data is, then moved to ``device`` (default: there) as uint8 / int16 and only there turned into floats."""
+        ch, cw = crop_hw(crop)
         idx = idx.to(self.device)
         o = self.obs_idx[idx]  # [B, To]
         B, To = o.shape
@@ -216,15 +231,49 @@ class ChunkDataset:
                 (x.pin_memory() if pin else x).to(out, non_blocking=pin) for x in (rgb, depth, lowdim, action))
         H, W = rgb.shape[1:3]
         if random_crop:
-            oy = torch.randint(0, H - crop + 1, (B,), device=self.device, generator=generator).to(out)
-            ox = torch.randint(0, W - crop + 1, (B,), device=self.device, generator=generator).to(out)
+            oy = torch.randint(0, H - ch + 1, (B,), device=self.device, generator=generator).to(out)
+            ox = torch.randint(0, W - cw + 1, (B,), device=self.device, generator=generator).to(out)
         else:
-            oy = torch.full((B,), (H - crop) // 2, device=out)
-            ox = torch.full((B,), (W - crop) // 2, device=out)
-        r = torch.arange(crop, device=out)
-        rows = (oy[:, None] + r)[:, None, :, None]  # [B, 1, crop, 1]
-        cols = (ox[:, None] + r)[:, None, None, :]  # [B, 1, 1, crop]
+            oy = torch.full((B,), (H - ch) // 2, device=out)
+            ox = torch.full((B,), (W - cw) // 2, device=out)
+        rows = (oy[:, None] + torch.arange(ch, device=out))[:, None, :, None]  # [B, 1, ch, 1]
+        cols = (ox[:, None] + torch.arange(cw, device=out))[:, None, None, :]  # [B, 1, 1, cw]
         frames = torch.arange(B * To, device=out).reshape(B, To)[:, :, None, None]
-        rgb = rgb[frames, rows, cols]  # [B, To, crop, crop, 3]
+        rgb = rgb[frames, rows, cols]  # [B, To, ch, cw, 3]
         depth = depth[frames, rows, cols]
+        if jitter:
+            rgb = color_jitter(rgb, generator=generator if out == self.device else None)
         return Batch(image_tensor(rgb, depth.to(torch.int32)), lowdim, action)
+
+
+def crop_hw(crop) -> tuple[int, int]:
+    """``PolicyConfig.crop``: an int (square) or (h, w)."""
+    return (int(crop), int(crop)) if np.isscalar(crop) else (int(crop[0]), int(crop[1]))
+
+
+def center_crop(x: torch.Tensor, crop, h_axis: int = -3) -> torch.Tensor:
+    """Centre crop of [..., H, W, ...] images (``h_axis``: the height axis; width follows it)."""
+    ch, cw = crop_hw(crop)
+    H, W = x.shape[h_axis], x.shape[h_axis + 1]
+    y0, x0 = (H - ch) // 2, (W - cw) // 2
+    return x.narrow(h_axis, y0, ch).narrow(h_axis + 1, x0, cw)
+
+
+JITTER_BRIGHTNESS = (0.55, 1.25)  # the sim renders brighter than the real D435i (twin check 2026-12-15)
+JITTER_CONTRAST = (0.7, 1.3)
+JITTER_GAIN = 0.1  # per colour channel, +-
+
+
+def color_jitter(rgb: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
+    """uint8 RGB [B, To, h, w, 3] -> float [0, 255], one random brightness / contrast / white balance per sample
+    (the same for its observation steps): the real camera's exposure and colours differ from the renderer's."""
+    B, dev = rgb.shape[0], rgb.device
+
+    def u(lo, hi, *shape):
+        return lo + (hi - lo) * torch.rand((B, *shape), device=dev, generator=generator)
+
+    x = rgb.float()
+    mean = x.mean(dim=(1, 2, 3, 4), keepdim=True)
+    x = (x - mean) * u(*JITTER_CONTRAST, 1, 1, 1, 1) + mean
+    x = x * u(*JITTER_BRIGHTNESS, 1, 1, 1, 1) * u(1 - JITTER_GAIN, 1 + JITTER_GAIN, 1, 1, 1, 3)
+    return x.clamp(0, 255)

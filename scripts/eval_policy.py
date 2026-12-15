@@ -1,4 +1,8 @@
-"""Closed-loop evaluation of flow-matching policy checkpoints in the pick-place env (``policy.rollout``).
+"""Closed-loop evaluation of flow-matching policy checkpoints in the pick-place or pick-lift env (``policy.rollout``;
+the task the policy was trained on).
+
+Pick and lift: the real robot's camera (``wrist_camera.D435I``), the table where the seed puts it; an episode ends
+when the cube has been 25 cm up for 2 s, falls, or at ``--max-time`` (default 30 s); success: still up at the end.
 
     OMNI_KIT_ACCEPT_EULA=YES python scripts/eval_policy.py --headless --run outputs/fm/v1_100ep --ckpt 10000 100000
     OMNI_KIT_ACCEPT_EULA=YES python scripts/eval_policy.py --headless --run outputs/fm/v1_100ep --ckpt 100000 \\
@@ -34,7 +38,7 @@ parser.add_argument("--ckpt", nargs="+", default=["last"], help="checkpoint step
 parser.add_argument("--episodes", type=int, default=50)
 parser.add_argument("--seed", type=int, default=10_000, help="first seed")
 parser.add_argument("--envs", type=int, default=50, help="sub-envs (episodes at once)")
-parser.add_argument("--max-time", type=float, default=60.0, help="[s] of policy time per episode")
+parser.add_argument("--max-time", type=float, default=None, help="[s] of policy time per episode (60; pick_lift 30)")
 parser.add_argument("--flow-steps", type=int, default=None, help="Euler steps (default: the checkpoint's)")
 parser.add_argument("--video", type=int, default=0, help="MP4s of the first K episodes (adds video cameras: few envs)")
 AppLauncher.add_app_launcher_args(parser)
@@ -49,16 +53,8 @@ from isaaclab.envs import ManagerBasedRLEnv  # noqa: E402
 from steve_il import PROJECT_ROOT  # noqa: E402
 from steve_il.collect import dataset as ds  # noqa: E402
 from steve_il.collect import episode as epi  # noqa: E402
-from steve_il.envs import pick_place_scene as pps  # noqa: E402
-from steve_il.envs.pick_place_env_cfg import (  # noqa: E402
-    VIDEO_SIZE,
-    VIDEO_VIEWS,
-    WRIST_CAM,
-    PickPlaceEnvCfg,
-    place_video_cameras,
-    with_video_cameras,
-    with_wrist_camera,
-)
+from steve_il.collect import tasks  # noqa: E402
+from steve_il.envs.pick_place_env_cfg import WRIST_CAM, with_wrist_camera  # noqa: E402
 from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER  # noqa: E402
 from steve_il.policy import data as pdata  # noqa: E402
 from steve_il.policy import rollout  # noqa: E402
@@ -69,6 +65,25 @@ from steve_il.robots.gripper import GRIP_OPEN  # noqa: E402
 
 SETTLE_STEPS = round(epi.SETTLE_TIME / pdata.POLICY_DT)  # 10 Hz steps
 FINAL_STEPS = round(epi.FINAL_SETTLE_TIME / pdata.POLICY_DT)
+
+
+TASK = json.loads((args.run / "run.json").read_text())["config"].get("task", "pick_place")
+if TASK == "pick_lift":
+    from steve_il.envs import pick_lift_scene as pls  # noqa: E402
+    from steve_il.envs.pick_lift_env_cfg import VIDEO_SIZE, VIDEO_VIEWS, place_video_cameras, with_video_cameras  # noqa: E402
+
+    CAM_MODEL = wcam.D435I
+else:
+    from steve_il.envs.pick_place_env_cfg import (  # noqa: E402
+        VIDEO_SIZE,
+        VIDEO_VIEWS,
+        place_video_cameras,
+        with_video_cameras,
+    )
+
+    CAM_MODEL = None
+TASK_DEF = tasks.get(TASK)
+MAX_TIME = args.max_time or (30.0 if TASK == "pick_lift" else 60.0)
 
 
 def checkpoints(run: Path, which: list[str]) -> list[Path]:
@@ -93,14 +108,16 @@ class Evaluator:
         self.timing = {"env_step": 0.0, "inference": 0.0, "chunks": 0, "control_steps": 0}
 
     def observe(self, obs) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
-        """Images [N, 4, crop, crop] as the policy was trained on them, low-dim [N, LOWDIM_DIM], arm joints [N, 6]."""
-        c, (H, W) = self.crop, (wcam.HEIGHT, wcam.WIDTH)
-        y0, x0 = (H - c) // 2, (W - c) // 2
+        """Images [N, 4, h, w] as the policy was trained on them, low-dim [N, LOWDIM_DIM], arm joints [N, 6]."""
         out = self.cam.data.output
-        rgb = out["rgb"][:, y0:y0 + c, x0:x0 + c, :3]
-        depth = pdata.depth_mm_tensor(out["distance_to_image_plane"][:, y0:y0 + c, x0:x0 + c, 0])
+        rgb = pdata.center_crop(out["rgb"][..., :3], self.crop, h_axis=-3)
+        depth = pdata.depth_mm_tensor(pdata.center_crop(out["distance_to_image_plane"][..., 0], self.crop, h_axis=-2))
+        if self.min_depth_mm:
+            depth = torch.where(depth < self.min_depth_mm, torch.zeros_like(depth), depth)
         p = {k: v.cpu().numpy() for k, v in obs["policy"].items()}
-        low = pdata.lowdim_obs(p["arm_joint_pos"], p["gripper_pos"], p["base_pose"], p["base_odom_vel"])
+        zeros = np.zeros((self.n, 3), np.float32)  # pick_lift: the base stands still, no base observations
+        low = pdata.lowdim_obs(p["arm_joint_pos"], p["gripper_pos"], p.get("base_pose", zeros),
+                               p.get("base_odom_vel", zeros))
         return pdata.image_tensor(rgb, depth), torch.as_tensor(low, device=self.dev), p["arm_joint_pos"].astype(float)
 
     def reset(self, scenarios: list) -> dict:
@@ -108,6 +125,8 @@ class Evaluator:
         ids = torch.arange(len(scenarios), device=self.dev)
         q = torch.tensor([[*sc.base_start, *sc.arm_start] for sc in scenarios], dtype=torch.float32, device=self.dev)
         self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), joint_ids=self.q_ids, env_ids=ids)
+        if TASK_DEF.place_scene is not None:
+            TASK_DEF.place_scene(self.env, ids, scenarios)
         pose = torch.tensor(np.array([sc.cube_prim().pose for sc in scenarios]), dtype=torch.float32, device=self.dev)
         pose[:, :3] += self.env.scene.env_origins[ids]
         self.cube.write_root_pose_to_sim(pose, env_ids=ids)
@@ -115,15 +134,16 @@ class Evaluator:
         return obs
 
     def run_wave(self, policy: FlowMatchingPolicy, seeds: list[int], writers: dict) -> list[dict]:
-        self.crop = policy.cfg.crop
+        self.crop, self.min_depth_mm = policy.cfg.crop, policy.cfg.min_depth_mm
         To = policy.cfg.obs_horizon
         N = self.n
-        scen = [pps.sample_scenario(np.random.default_rng(s)) for s in seeds]
+        scen = [TASK_DEF.sample(np.random.default_rng(s)) for s in seeds]
         obs = self.reset(scen)
         stage = ["settle"] * len(seeds) + ["idle"] * (N - len(seeds))
         left = [SETTLE_STEPS] * N
         queue = [rollout.ActionQueue(policy.cfg.n_action_steps) for _ in range(N)]
-        driver = [rollout.GripperDriver() for _ in range(N)]
+        driver = [rollout.GripperDriver(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0) if TASK == "pick_lift" else None)
+                  for _ in range(N)]
         judge: list[rollout.Judge | None] = [None] * N
         hist = [deque(maxlen=To) for _ in range(N)]
         closed = [False] * N
@@ -185,7 +205,8 @@ class Evaluator:
                     if left[i] == 0:
                         stage[i] = "run"
                         queue[i].reset(obs["policy"]["arm_joint_pos"][i].cpu().numpy())
-                        judge[i] = rollout.Judge(cube[i, 2], args.max_time)
+                        judge[i] = (rollout.LiftJudge(cube[i, 2], pls.LIFT_SUCCESS, MAX_TIME) if TASK == "pick_lift"
+                                    else rollout.Judge(cube[i, 2], MAX_TIME))
                 elif stage[i] == "run":
                     if judge[i].update(cube[i], closed[i]):
                         stage[i], left[i] = "final", FINAL_STEPS
@@ -206,7 +227,8 @@ class Evaluator:
         depth = out["distance_to_image_plane"][i, ..., 0].cpu().numpy()
         depth = np.nan_to_num(depth, nan=wcam.DEPTH_MAX, posinf=wcam.DEPTH_MAX).clip(0.0, wcam.DEPTH_MAX)
         depth = cv2.applyColorMap((depth / wcam.DEPTH_MAX * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
-        wrist = [cv2.resize(np.ascontiguousarray(im), (h, h), interpolation=cv2.INTER_NEAREST) for im in (rgb, depth)]
+        ww = round(h * rgb.shape[1] / rgb.shape[0])
+        wrist = [cv2.resize(np.ascontiguousarray(im), (ww, h), interpolation=cv2.INTER_NEAREST) for im in (rgb, depth)]
         img = np.ascontiguousarray(np.concatenate([*views, *wrist], axis=1))
         t = judge.t if judge is not None else 0.0
         lines = [f"policy  seed {seed}  t={t:5.1f}s  {stage}", f"gripper {'closed' if closed else 'open'}  chunk {chunks}"]
@@ -218,7 +240,7 @@ class Evaluator:
 
 def main() -> int:
     ckpts = checkpoints(args.run, args.ckpt)
-    cfg = with_wrist_camera(PickPlaceEnvCfg())
+    cfg = with_wrist_camera(TASK_DEF.env_cfg(), camera=CAM_MODEL)
     if args.video:
         cfg = with_video_cameras(cfg)
     cfg.scene.num_envs = min(args.envs, args.episodes)
@@ -254,7 +276,8 @@ def main() -> int:
         wall = time.perf_counter() - start
         for r in results:
             print(f"  [{'PASS' if r['success'] else 'FAIL'}] seed {r['seed']}: {r['reason']} after {r['time']:.1f} s, "
-                  f"cube {r['place_err'] * 1000:.0f} mm / {np.degrees(r['yaw_err']):.1f} deg off, picked "
+                  f"cube {r['place_err'] * 1000:.0f} mm / {np.degrees(r['yaw_err']):.1f} deg off, lifted "
+                  f"{r.get('lifted', float('nan')) * 100:.0f} cm, picked "
                   f"{'-' if r['t_picked'] is None else round(r['t_picked'], 1)} s, max lift "
                   f"{r['max_lift'] * 100:.0f} cm, {r['chunks']} chunks", flush=True)
         ok = [r for r in results if r["success"]]
