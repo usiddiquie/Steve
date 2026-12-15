@@ -7,7 +7,7 @@ gripper only.
 The table is a kinematic box: its height is randomised per episode by moving it up or down
 (``place_table``, called by the episode runner after a reset); the box is as tall as the nominal table, so it floats
 up to ``TABLE_TOP_Z_NOISE`` above the floor or sinks as far into it, which nothing sees. No walls: the real room only
-roughly matches, and the policy sees depth to ``max_depth`` and the cube's mask, not the room.
+roughly matches, and the policy sees the wrist camera's RGB and its depth only to ``max_depth``, not the room.
 
 Observation groups (dicts, one tensor per term):
 * ``policy``: what the policy gets besides the wrist camera, both read on the real robot: arm joints, gripper.
