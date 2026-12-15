@@ -149,6 +149,14 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   fingers centred a free cube 3.5-3.7 mm along -x of tool0 in two grasps 90 deg apart, and the same cube seen at two
   wrist angles agrees better with the committed camera than with the refined one. So the camera stays, and the gripper
   moved 4 mm along -x of tool0 in the model.
+- **Gripper reading, real vs sim** (`robots/gripper.py`: `sim_angle_from_real`, `real_command_from_sim`). The real
+  gripper's "rad" (real_steve_gripper: the URCap count, linear, 0.7929 at 255) is not the simulated `finger_joint`:
+  the same finger pose is ~1.2 x larger in the sim. Measured on the robot 2026-12-15 from the wrist images of a sweep
+  of the count (finger outlines matched to the sim's, about +-0.02 rad); the fingers meet at count 229 = sim 0.8.
+  For a policy on the robot: its gripper observation is `sim_angle_from_real(reading)`, its command
+  `real_command_from_sim(action)` (the sim's squeeze target 0.75 is count 200; the real gripper stops on the object at
+  its force). Holding the 5 cm cube the real fingers close ~4 mm further than the sim's (0.41 vs 0.37 in sim terms:
+  soft pads, underactuated fingertips).
 - **Simulated base.** The base moves on three velocity-driven virtual joints (x, y prismatic; yaw) under a
   world-welded anchor, like Isaac Lab's Ridgeback-Franka. The policy never sees them: it commands a body twist
   (vx, vy, wz).
