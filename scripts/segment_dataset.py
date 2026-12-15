@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "source"))
 
 from steve_il.collect import dataset as ds  # noqa: E402
+from steve_il.collect.tasks import TASKS  # noqa: E402
 from steve_il.perception import tracker as tr  # noqa: E402
 
 MASKS = "masks.json"
@@ -98,7 +99,9 @@ def write_video(job: Job) -> Path:
 
 def main() -> int:
     k_shard, n_shard = (int(v) for v in args.shard.split("/"))
-    cfg = tr.TrackerConfig()
+    meta_path = args.data / "meta.json"
+    task = json.loads(meta_path.read_text()).get("task", "pick_place") if meta_path.exists() else "pick_place"
+    cfg = tr.TrackerConfig(prompt=TASKS[task]().detector_prompt)  # the dataset's task's object
     paths = sorted((args.data / "episodes").glob("seed_*.h5"))
     if args.seeds_file is not None:
         seeds = {int(v) for v in args.seeds_file.read_text().split()}

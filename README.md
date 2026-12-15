@@ -112,14 +112,17 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
   description exactly. Details in `assets/steve/README.md`.
   Everything before that commit (the pick-place datasets and policies) used the old model.
 - **Pick and lift** (`envs/pick_lift_scene.py`, `envs/pick_lift_env_cfg.py`, task `pick_lift` in
-  `collect/tasks.py`): the first real-robot experiment. Steve stands at a table (0.50-0.60 m from its edge, anywhere
-  +-0.30 m along it, turned +-15 deg), the arm starts in a fixed pose with the TCP 0.70 m ahead and 0.30 m above the
-  table, tool down, the wrist camera looking at the table; the cube is put within +-8 x +-10 cm of where the camera
-  looks (so it is in view however the robot stands), any heading; the table top is the measured height +-2 cm. The
+  `collect/tasks.py`): the first real-robot experiment. Steve stands at a large table (its footprint 5-15 cm from
+  the edge at the closest point, so base_link 0.40-0.56 m; anywhere +-0.30 m along it, turned +-15 deg), the arm
+  starts in a fixed pose with the TCP 0.70 m ahead and 0.30 m above the table, tool down, the wrist camera looking at
+  the table; the cube is put within +-8 x +-10 cm of where the camera looks (so it is in view however the robot
+  stands), any heading; the table top is the measured 0.717 m +-1 cm. The cube is the real one: 5 cm, green top,
+  white sides (`envs/two_tone_cube.py`), 10 g until weighed; the detector's prompt for this task is "a green cube."
+  (it found the real cube in all 15 real wrist images). The
   expert is the pick expert with the base held still (no comfort term, base hold on all the way; the env gets a zero
   base twist) and a 30.5 cm (12 in) lift; success: the cube ends 25 cm or more above where it rested. 16/16 in the
-  demo, ~11 s per episode. Every number of the real setup (table size and height, cube size) is in the first block
-  of `pick_lift_scene.py`, with placeholders until measured; `scripts/pick_lift_start_pose.py` gives the start
+  demo, ~12 s per episode. Every number of the real setup (table, base footprint, cube) is in the first block
+  of `pick_lift_scene.py` (only the cube's mass is still a guess); `scripts/pick_lift_start_pose.py` gives the start
   joints (`ARM_START`, also the real robot's start pose) and where the camera looks (`CAMERA_LOOK_XY`) for them.
   The camera is `wrist_camera.D435I`: the real D435i's 640 x 480 colour intrinsics (factory calibration,
   55.8 x 43.4 deg) resized to 128 x 96 (the depth is aligned to the colour stream on the robot), at the mount

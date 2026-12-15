@@ -30,6 +30,7 @@ from isaaclab.utils import configclass
 import steve_il.mdp as mdp
 from steve_il.envs import pick_lift_scene as pls
 from steve_il.envs.steve_env_cfg import SteveEnvCfg, SteveSceneCfg
+from steve_il.envs.two_tone_cube import two_tone
 from steve_il.envs.whole_body_pick_env_cfg import _spawn_cfg
 from steve_il.envs.whole_body_scene import ObjectSpec
 from steve_il.robots import steve_names as n
@@ -39,7 +40,7 @@ VIDEO_SIZE = (640, 480)
 VIDEO_VIEWS = {"video_side": ((-1.6, -1.9, 1.9), (0.3, 0.0, 0.8))}
 
 TABLE = ObjectSpec(pls.TABLE_NAME, "box", (pls.TABLE_DEPTH, pls.TABLE_WIDTH, pls.TABLE_TOP_Z), pls.TABLE_COLOR)
-CUBE = ObjectSpec(pls.CUBE_NAME, "box", (pls.CUBE_SIZE,) * 3, pls.CUBE_COLOR, mass=pls.CUBE_MASS)
+CUBE = ObjectSpec(pls.CUBE_NAME, "box", (pls.CUBE_SIZE,) * 3, pls.CUBE_SIDE_COLOR, mass=pls.CUBE_MASS)
 
 
 @configclass
@@ -51,7 +52,7 @@ class PickLiftSceneCfg(SteveSceneCfg):
     )
     cube = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/cube",
-        spawn=_spawn_cfg(CUBE, kinematic=False),
+        spawn=two_tone(_spawn_cfg(CUBE, kinematic=False), pls.CUBE_TOP_COLOR),  # green top, white sides
         init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(pls.cube_prim(*pls.CAMERA_LOOK_XY, 0.0).pose[:3])),
     )
 

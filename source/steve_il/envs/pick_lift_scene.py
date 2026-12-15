@@ -12,14 +12,14 @@ robot stands at) runs along the y axis at x = 0, the table extends to +x.
     |      +---------+
     +----------------> x
 
-Everything that depends on the real setup is in the first block: replace the placeholders with the measured numbers,
-then run ``scripts/pick_lift_start_pose.py`` (start arm joints and where the camera looks) if the table height or
-the start pose changed.
+Everything that depends on the real setup is in the first block (measured 2026-12-15, see each line); after a change of
+the table height or the start pose, run ``scripts/pick_lift_start_pose.py`` (start arm joints and where the camera
+looks).
 
 Randomised per episode (``sample_scenario``):
 * the table top height: the measured height +- ``TABLE_TOP_Z_NOISE`` (measuring error);
-* where the robot stands: ``BASE_EDGE_DIST`` from the table edge (base_link origin), ``BASE_LATERAL`` along it,
-  turned ``BASE_YAW`` from facing it; the base footprint circle (``BASE_RADIUS``) stays clear of the table;
+* where the robot stands: turned ``BASE_YAW`` from facing the table, its footprint (``BASE_FRONT_X``,
+  ``BASE_HALF_WIDTH``) ``BASE_EDGE_GAP`` from the table edge at the closest point, ``BASE_LATERAL`` along it;
 * the arm start: ``ARM_START`` + ``ARM_START_NOISE`` per joint;
 * the cube: in the base frame, ``CUBE_REGION`` around the point the camera looks at in the start pose (so it is in
   view however the robot stands), any heading; at least ``CUBE_EDGE_MARGIN`` in from the table's edges.
@@ -34,40 +34,45 @@ import numpy as np
 from steve_il.planning import geometry as geo
 from steve_il.planning.world import Prim
 
-# --- the real setup: MEASURE (placeholders) -------------------------------------------------------------------
-TABLE_TOP_Z = 0.75  # [m] table top above the floor
-TABLE_DEPTH = 0.80  # [m] along x (away from the robot)
-TABLE_WIDTH = 1.20  # [m] along y (along the edge the robot stands at)
-CUBE_SIZE = 0.05  # [m] edge length
-CUBE_COLOR = (0.85, 0.15, 0.15)  # red: the detector's prompt is "a red cube."
-CUBE_MASS = 0.10  # [kg]
-TABLE_COLOR = (0.55, 0.40, 0.25)
+# --- the real setup -------------------------------------------------------------------------------------------
+TABLE_TOP_Z = 0.717  # [m] table top above the floor: the wrist camera's plane fits of 2026-12-15 (0.7171-0.7179)
+TABLE_DEPTH = 1.20  # [m] along x (away from the robot): "a large table", only its near edge is ever close
+TABLE_WIDTH = 2.40  # [m] along y (along the edge the robot stands at)
+TABLE_COLOR = (0.60, 0.56, 0.48)  # light birch
+CUBE_SIZE = 0.05  # [m] edge length (its top measured 49.4 x 50.7 mm by the camera)
+CUBE_TOP_COLOR = (0.03, 0.20, 0.06)  # green top (what the camera mostly sees) ...
+CUBE_SIDE_COLOR = (0.80, 0.80, 0.78)  # ... white sides
+CUBE_MASS = 0.010  # [kg] a hollow 3D print, "a few grams": MEASURE
+DETECTOR_PROMPT = "a green cube."  # Grounding DINO found the real cube in all 15 real wrist images (median score 0.84)
+# the base's footprint in base_link, what comes closest to a table: the cabinet's front (x 0.347 in the model; the
+# real one at 0.31-0.32 in the wrist camera's depth) and the laser scanners at the corners (y 0.288)
+BASE_FRONT_X = 0.35  # [m]
+BASE_HALF_WIDTH = 0.29  # [m]
 
 # --- chosen ------------------------------------------------------------------------------------------------------
-TABLE_TOP_Z_NOISE = 0.02  # [m] uniform +-: the measurement's error
+TABLE_TOP_Z_NOISE = 0.01  # [m] uniform +-: other tables, and the calibration's error
 LIFT_HEIGHT = 0.305  # [m] the expert lifts the TCP this far above the grasp (12 in)
 LIFT_SUCCESS = 0.25  # [m] success: the cube's centre this far above where it rested, at the end
-# where the robot stands (base_link origin, the base's centre), relative to the table's near edge
-BASE_EDGE_DIST = (0.50, 0.60)  # [m] from the edge (x = -dist)
-BASE_LATERAL = (-0.30, 0.30)  # [m] along the edge (y), from the table's middle
+# where the robot stands, relative to the table's near edge (the user's setup: 5-15 cm from the edge, +-15 deg; in the
+# calibration views of 2026-12-15 the edge was 0.4435 m ahead of base_link, a gap of ~0.10 m)
+BASE_EDGE_GAP = (0.05, 0.15)  # [m] from the edge to the closest point of the footprint
+BASE_LATERAL = (-0.30, 0.30)  # [m] base_link along the edge (y), from the table's middle
 BASE_YAW = (-np.radians(15.0), np.radians(15.0))  # [rad] 0 = facing the table (+x)
-BASE_RADIUS = 0.48  # [m] circle around base_link that holds the chassis and the swerve modules (pick_place_scene)
-BASE_TABLE_CLEARANCE = 0.02  # [m] between that circle and the table edge
 # the arm's start pose: TCP START_TCP_REACH ahead of base_link, START_TCP_HOVER above the table top (nominal), tool
 # pointing down, fingers closing along the base's x axis. ARM_START: those joints, from scripts/pick_lift_start_pose.py
 START_TCP_REACH = 0.70  # [m]
 START_TCP_HOVER = 0.30  # [m]
-ARM_START = (-1.846, -1.122, 1.156, 1.538, 1.565, 1.298)  # ARM_JOINTS order, for TABLE_TOP_Z = 0.75
+ARM_START = (-1.843, -1.106, 1.215, 1.462, 1.565, 1.300)  # ARM_JOINTS order, for TABLE_TOP_Z = 0.717
 ARM_START_NOISE = 0.02  # [rad] uniform +- per joint
 # the cube: base frame, around where the camera's optical axis meets the table top in the start pose
 # (CAMERA_LOOK_XY, from scripts/pick_lift_start_pose.py), +- these; any heading
-CAMERA_LOOK_XY = (0.653, -0.087)  # [m] base frame, for the start pose and wrist_camera.D435I (calibrated mount)
+CAMERA_LOOK_XY = (0.657, -0.087)  # [m] base frame, for the start pose and wrist_camera.D435I (calibrated mount)
 CUBE_REGION = (0.08, 0.10)  # [m] +- along the base's x, y
 CUBE_EDGE_MARGIN = 0.06  # [m] the cube's centre at least this far in from every table edge
 
 # --- derived -----------------------------------------------------------------------------------------------------
 TABLE_NAME = "table"
-CUBE_NAME = "cube_red"
+CUBE_NAME = "cube"
 
 
 def table_prim(top_z: float = TABLE_TOP_Z) -> Prim:
@@ -118,19 +123,25 @@ def on_table(xy, margin: float = CUBE_EDGE_MARGIN) -> bool:
     return bool(margin <= xy[0] <= TABLE_DEPTH - margin and abs(xy[1]) <= TABLE_WIDTH / 2 - margin)
 
 
-def base_clear_of_table(base_xy) -> bool:
-    """The base's footprint circle is clear of the table (its near edge at x = 0; the robot stands at x < 0)."""
-    return bool(base_xy[0] <= -(BASE_RADIUS + BASE_TABLE_CLEARANCE))
+def base_front_reach(yaw: float) -> float:
+    """How far the footprint reaches ahead of base_link along +x (towards the table) with the base turned ``yaw``."""
+    return BASE_FRONT_X * float(np.cos(yaw)) + BASE_HALF_WIDTH * abs(float(np.sin(yaw)))
+
+
+def base_edge_gap(base_xy_yaw) -> float:
+    """Gap between the table's near edge (x = 0) and the closest point of the base's footprint."""
+    return -base_xy_yaw[0] - base_front_reach(base_xy_yaw[2])
 
 
 def sample_scenario(rng: np.random.Generator) -> PickLiftScenario:
     top = TABLE_TOP_Z + float(rng.uniform(-TABLE_TOP_Z_NOISE, TABLE_TOP_Z_NOISE))
     for _ in range(1000):
-        base = (-float(rng.uniform(*BASE_EDGE_DIST)), float(rng.uniform(*BASE_LATERAL)), float(rng.uniform(*BASE_YAW)))
+        yaw = float(rng.uniform(*BASE_YAW))
+        base = (-float(rng.uniform(*BASE_EDGE_GAP)) - base_front_reach(yaw), float(rng.uniform(*BASE_LATERAL)), yaw)
         local = (CAMERA_LOOK_XY[0] + rng.uniform(-CUBE_REGION[0], CUBE_REGION[0]),
                  CAMERA_LOOK_XY[1] + rng.uniform(-CUBE_REGION[1], CUBE_REGION[1]))
         xy = base_to_world_xy(base, local)
-        if base_clear_of_table(base) and on_table(xy):
+        if on_table(xy):
             break
     else:
         raise RuntimeError("no scenario with the cube on the table: check BASE_* / CUBE_REGION / the table size")

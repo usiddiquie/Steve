@@ -33,6 +33,7 @@ class Task:
     success_info: dict  # what success means, for meta.json
     place_scene: Callable | None = None  # (env, env_ids tensor, scenarios) -> None: scene state besides robot and cube
     fixed_base: bool = False  # the env always gets a zero base twist (the expert's plan may still move the base a little)
+    detector_prompt: str = "a red cube."  # the object detector's text prompt (perception.tracker)
 
     def client_cls(self):
         from steve_il.planning import client
@@ -95,6 +96,7 @@ def _pick_lift() -> Task:
         success_info={"lift_success": pls.LIFT_SUCCESS, "lift_height": pls.LIFT_HEIGHT},
         place_scene=_pick_lift_place_scene,
         fixed_base=True,
+        detector_prompt=pls.DETECTOR_PROMPT,
     )
 
 
