@@ -35,6 +35,10 @@ parser.add_argument("--out", type=Path, default=ROOT / "logs" / "twin_check")
 parser.add_argument("--renders", type=int, default=30, help="frames rendered per state (the RTX accumulation)")
 parser.add_argument("--json-camera", action="store_true",
                     help="mount the camera at views.json's camera_in_tool0 (4x4) instead of wrist_camera.D435I_SENSOR's")
+parser.add_argument("--light", type=float, default=None, help="dome light intensity (default: the env's)")
+parser.add_argument("--table-color", type=float, nargs=3, default=None)
+parser.add_argument("--cube-top-color", type=float, nargs=3, default=None)
+parser.add_argument("--cube-side-color", type=float, nargs=3, default=None)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -45,6 +49,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from isaaclab.envs import ManagerBasedRLEnv  # noqa: E402
 from PIL import Image  # noqa: E402
+import isaaclab.sim as sim_utils  # noqa: E402
 
 from steve_il.envs import pick_lift_scene as pls  # noqa: E402
 from steve_il.envs.pick_lift_env_cfg import PickLiftEnvCfg  # noqa: E402
@@ -109,8 +114,14 @@ def main() -> int:
     top = scene["table_top_z"]
 
     cfg = with_wrist_camera(PickLiftEnvCfg(), camera=cam_model, data_types=(*wcam.DATA_TYPES, SEG))
-    table = ObjectSpec(pls.TABLE_NAME, "box", (*TABLE_SIZE, top), pls.TABLE_COLOR)
+    table = ObjectSpec(pls.TABLE_NAME, "box", (*TABLE_SIZE, top), tuple(args.table_color or pls.TABLE_COLOR))
     cfg.scene.table.spawn = _spawn_cfg(table, kinematic=True)
+    if args.light is not None:
+        cfg.scene.light.spawn.intensity = args.light
+    if args.cube_top_color:
+        cfg.scene.cube.spawn.top_color = tuple(args.cube_top_color)
+    if args.cube_side_color:
+        cfg.scene.cube.spawn.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=tuple(args.cube_side_color))
     cfg.scene.num_envs = len(views)
     env = ManagerBasedRLEnv(cfg)
     env.reset()

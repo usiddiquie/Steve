@@ -20,7 +20,7 @@ wrist camera, ``with_video_cameras`` a view from the side for videos.
 
 import isaaclab.sim as sim_utils
 import torch
-from isaaclab.assets import RigidObjectCfg
+from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
@@ -45,6 +45,7 @@ CUBE = ObjectSpec(pls.CUBE_NAME, "box", (pls.CUBE_SIZE,) * 3, pls.CUBE_SIDE_COLO
 
 @configclass
 class PickLiftSceneCfg(SteveSceneCfg):
+    light = AssetBaseCfg(prim_path="/World/light", spawn=sim_utils.DomeLightCfg(intensity=pls.LIGHT_INTENSITY))
     table = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/table",
         spawn=_spawn_cfg(TABLE, kinematic=True),

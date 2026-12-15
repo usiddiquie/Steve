@@ -38,9 +38,13 @@ from steve_il.planning.world import Prim
 TABLE_TOP_Z = 0.717  # [m] table top above the floor: the wrist camera's plane fits of 2026-12-15 (0.7171-0.7179)
 TABLE_DEPTH = 1.20  # [m] along x (away from the robot): "a large table", only its near edge is ever close
 TABLE_WIDTH = 2.40  # [m] along y (along the edge the robot stands at)
-TABLE_COLOR = (0.60, 0.56, 0.48)  # light birch
+# Colours and light matched to the real wrist camera (twin check views of 2026-12-15, scripts/twin_check.py --light
+# --table-color --cube-top-color): the table reads ~140 grey in the real images (sim 142-146), the cube's top a
+# dark bluish green (real (15, 53, 34) at the start pose, green 13-68 over the views). The default light (2500) overexposed everything.
+LIGHT_INTENSITY = 150.0  # dome light
+TABLE_COLOR = (0.55, 0.55, 0.53)  # light birch, as the D435i sees it: neutral grey
 CUBE_SIZE = 0.05  # [m] edge length (its top measured 49.4 x 50.7 mm by the camera)
-CUBE_TOP_COLOR = (0.03, 0.20, 0.06)  # green top (what the camera mostly sees) ...
+CUBE_TOP_COLOR = (0.018, 0.15, 0.07)  # green top (what the camera mostly sees) ...
 CUBE_SIDE_COLOR = (0.80, 0.80, 0.78)  # ... white sides
 CUBE_MASS = 0.010  # [kg] a hollow 3D print, "a few grams": MEASURE
 DETECTOR_PROMPT = "a green cube."  # Grounding DINO found the real cube in all 15 real wrist images (median score 0.84)
