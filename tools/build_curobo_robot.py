@@ -4,7 +4,7 @@ Pipeline: ``steve_whole_body_planning.urdf`` (virtual base joints + arm, world f
 (collision spheres fitted to the collision meshes + self-collision ignore matrix) -> patched with the Steve-specific
 parts:
 
-* ``tcp``              extra link at ``ur5e_tool0`` + TCP_OFFSET_Z; the planner's only tool frame
+* ``tcp``              extra link at ``ur5e_tool0`` + TCP_OFFSET; the planner's only tool frame
 * ``attached_object``  extra link on ``tcp`` with sphere slots for a grasped object
 * grasp-contact links  finger links whose collision is disabled while approaching / lifting an object
 * joint limits         conservative velocity / acceleration / jerk for the arm joints; the planner's limits for the
@@ -151,7 +151,7 @@ def build(urdf: Path, out: Path, joints, seed: int, num_collision_samples: int, 
     identity = [1, 0, 0, 0]
     kin["extra_links"] = {
         TCP_LINK: {
-            "fixed_transform": [0.0, 0.0, n.TCP_OFFSET_Z, *identity],
+            "fixed_transform": [*n.TCP_OFFSET, *identity],
             "joint_name": "tcp_joint",
             "joint_type": "FIXED",
             "link_name": TCP_LINK,

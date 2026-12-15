@@ -19,7 +19,7 @@ def tcp_pose_in_base(
     env: ManagerBasedEnv,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     tool_body: str = n.EE_LINK,
-    tcp_offset_z: float = n.TCP_OFFSET_Z,
+    tcp_offset: tuple[float, float, float] = n.TCP_OFFSET,
     base_body: str = n.BASE_LINK,
 ) -> torch.Tensor:
     """Tool-centre-point pose in the base_link frame: [x, y, z, qw, qx, qy, qz]."""
@@ -32,8 +32,7 @@ def tcp_pose_in_base(
         robot.data.body_pos_w[:, tool_id],
         robot.data.body_quat_w[:, tool_id],
     )
-    offset = torch.zeros_like(pos_b)
-    offset[:, 2] = tcp_offset_z
+    offset = torch.tensor(tcp_offset, dtype=pos_b.dtype, device=pos_b.device).expand_as(pos_b)
     identity = torch.zeros_like(quat_b)
     identity[:, 0] = 1.0
     pos_b, quat_b = math_utils.combine_frame_transforms(pos_b, quat_b, offset, identity)

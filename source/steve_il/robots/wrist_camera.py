@@ -32,7 +32,7 @@ from steve_il.robots import steve_names as n
 
 MOUNT_LINK = n.EE_LINK  # ur5e_tool0
 MOUNT_POS = (0.0, 0.065, 0.02)  # [m] in the tool0 frame
-LOOK_AT = (0.0, 0.0, n.TCP_OFFSET_Z + 0.11)  # [m] tool0 frame: on the approach axis, beyond the TCP
+LOOK_AT = (n.TCP_OFFSET[0], 0.0, n.TCP_OFFSET_Z + 0.11)  # [m] tool0 frame: on the approach axis, beyond the TCP
 WIDTH = HEIGHT = 128
 HFOV_DEG = 87.0
 CLIP = (0.01, 10.0)  # [m] near / far clipping plane of the renderer

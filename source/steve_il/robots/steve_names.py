@@ -133,8 +133,12 @@ READY_TCP_POS = (0.60, 0.0, 0.80)
 READY_TCP_QUAT = (0.0, 1.0, 0.0, 0.0)  # (w, x, y, z)
 
 # --- tool centre point ------------------------------------------------------------------------
-# Midpoint between the two finger pads, expressed in the ur5e_tool0 frame (z = approach axis).
-# Hand-derived from the URDF chain (0.0095 DROID mount + 0.0085 + 0.054904 - 0.0041 + 0.0471 + 0.03242); the
+# Midpoint between the two finger pads, expressed in the ur5e_tool0 frame (z = approach axis, x = closing axis).
+# z hand-derived from the URDF chain (0.0095 DROID mount + 0.0085 + 0.054904 - 0.0041 + 0.0471 + 0.03242); the
 # chain without the mount was checked against the simulated pad positions (drive_test.py of the old steve_il project).
-TCP_OFFSET_Z = 0.148324
+# x: the real gripper sits 4 mm along -x of tool0 (ur5e_tool0_robotiq_coupling_joint), measured 2026-12-15: the fingers
+# centred a free cube 3.5-3.7 mm that way in two grasps 90 deg apart; their outlines in the camera agree.
+GRIPPER_OFFSET_X = -0.004
+TCP_OFFSET = (GRIPPER_OFFSET_X, 0.0, 0.148324)
+TCP_OFFSET_Z = TCP_OFFSET[2]
 FINGER_PAD_LINKS = ("left_inner_finger_pad", "right_inner_finger_pad")

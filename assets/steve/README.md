@@ -21,6 +21,7 @@ camera frame match that model exactly (0.000 mm at 200 random arm poses).
 | UR5e mounted turned 90 deg: `ur5e_base_joint` yaw 0 -> 1.5708 | the real description; the camera calibration of 2026-12-15 ran on it |
 | The 6 arm joint origins: the UR5e's factory calibration (link lengths differ up to 1.2 mm, angles up to 0.3 deg) | read from the robot's controller |
 | Gripper 9.5 mm further from the flange (`ur5e_tool0_robotiq_coupling_joint` z 0 -> 0.0095): the DROID mount's 7 mm plate + the 11 mm UR-to-Robotiq adapter put the gripper base 18 mm from tool0, not 8.5 mm. `TCP_OFFSET_Z` 0.138824 -> 0.148324 | the real description |
+| Gripper 4 mm along -x of tool0, the fingers' closing axis (`ur5e_tool0_robotiq_coupling_joint` x 0 -> -0.004); `TCP_OFFSET` (-0.004, 0, 0.148324). Measured on the robot 2026-12-15: the fingers centred a free cube 3.5 / 3.7 mm that way in two grasps 90 deg apart, and their outlines in the wrist camera are 4 mm off the same way | the real description (RealSteve 99700c1) |
 | `droid_camera_mount` (3 boxes, 50 g) and `droid_d435i` (housing box, 72 g) on tool0; the `droid_d435i` frame is the colour camera's optical frame (x right, y down, z forward) as calibrated on 2026-12-15 (8 views of a cube; 0.7-2.3 mm) | the real description (box sizes measured by the colleagues) |
 
 So the shoulder pan of every arm pose is -pi/2 from the same world pose before; `ARM_READY` was solved again.

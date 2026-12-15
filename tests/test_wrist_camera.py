@@ -52,7 +52,8 @@ class WristCameraTest(unittest.TestCase):
     def test_fingertips_in_view_near_the_bottom(self):
         half_open = gripper.pad_distance(gripper.GRIP_OPEN) / 2 + 0.01  # outer side of the open fingers
         tips_z = names.TCP_OFFSET_Z + 0.02  # the fingertips reach ~2 cm past the TCP (grasps.TIP_CLEARANCE)
-        for p in ([0, 0, names.TCP_OFFSET_Z], [half_open, 0, tips_z], [-half_open, 0, tips_z]):
+        x0 = names.GRIPPER_OFFSET_X
+        for p in (list(names.TCP_OFFSET), [x0 + half_open, 0, tips_z], [x0 - half_open, 0, tips_z]):
             u, v, d = cam.project(p)
             self.assertTrue(10 < u < cam.WIDTH - 10 and cam.HEIGHT / 2 < v < cam.HEIGHT - 5, (p, u, v))
             self.assertGreater(d, 0.05)  # beyond the near clipping plane, with room to spare
@@ -65,12 +66,12 @@ class WristCameraTest(unittest.TestCase):
         import yaml
 
         spheres = yaml.safe_load(CUROBO_WHOLE_BODY_PATH.read_text())["robot_cfg"]["kinematics"]["collision_spheres"]
-        # the coupling is turned 90 deg about z on tool0, 9.5 mm out (the DROID mount), the gripper base 8.5 mm
-        # further along z (steve_minimal.urdf)
+        # the coupling is turned 90 deg about z on tool0, 9.5 mm out (the DROID mount) and 4 mm along -x, the gripper
+        # base 8.5 mm further along z (steve_minimal.urdf)
         q = geo.quat_from_yaw(np.pi / 2)
         for link, dz in (("robotiq_coupling", 0.0095), ("robotiq_arg2f_base_link", 0.018)):
             for s in spheres[link]:
-                c = geo.quat_rotate(q, np.add(s["center"], [0, 0, dz]))
+                c = geo.quat_rotate(q, np.add(s["center"], [0, 0, dz])) + [names.GRIPPER_OFFSET_X, 0, 0]
                 self.assertGreater(np.linalg.norm(np.subtract(cam.MOUNT_POS, c)) - s["radius"], 0.01, link)
 
     def test_aperture_gives_the_field_of_view(self):
@@ -116,9 +117,10 @@ class D435iTest(unittest.TestCase):
         c = cam.D435I_SENSOR
         tips_z = names.TCP_OFFSET_Z + 0.02
         half_open = gripper.pad_distance(gripper.GRIP_OPEN) / 2 + 0.01
-        u, v, d = c.project([-half_open, 0, tips_z])
+        x0 = names.GRIPPER_OFFSET_X
+        u, v, d = c.project([x0 - half_open, 0, tips_z])
         self.assertTrue(200 < u < 330 and v > 300 and d > c.min_depth, (u, v, d))
-        u, v, _ = c.project([half_open, 0, tips_z])
+        u, v, _ = c.project([x0 + half_open, 0, tips_z])
         self.assertTrue(u > 600 and v > 300, (u, v))
         u, v, _ = c.project([0, 0, 0.5])
         self.assertTrue(c.width / 2 < u < c.width - 150 and v < c.height / 2, (u, v))

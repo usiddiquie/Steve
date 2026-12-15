@@ -963,7 +963,7 @@ robot_cfg:
     extra_collision_spheres: {attached_object: 32}
     extra_links:
       tcp:
-        fixed_transform: [0.0, 0.0, 0.148324, 1, 0, 0, 0]
+        fixed_transform: [-0.004, 0.0, 0.148324, 1, 0, 0, 0]
         joint_name: tcp_joint
         joint_type: FIXED
         link_name: tcp

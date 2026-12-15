@@ -610,7 +610,7 @@
   <joint name="ur5e_tool0_robotiq_coupling_joint" type="fixed">
     <parent link="ur5e_tool0" />
     <child link="robotiq_coupling" />
-    <origin rpy="0.0 0.0 1.5707963267948966" xyz="0.0 0.0 0.0095" />
+    <origin rpy="0.0 0.0 1.5707963267948966" xyz="-0.004 0.0 0.0095" />
   </joint>
   <link name="robotiq_coupling" type="fixed">
     <visual name="wrist_mesh">

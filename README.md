@@ -107,8 +107,9 @@ tests/             test_urdf, test_planning, test_base_response, test_pick_place
 
 ## How it fits together
 - **Robot model** (`assets/steve/`). Matched to the real robot on 2026-12-15: the arm mounted turned 90 deg, its
-  factory calibration, the DROID wrist-camera mount (gripper 9.5 mm further out) and the D435i at its calibrated
-  pose; tool0 and the camera frame equal the real robot's description exactly. Details in `assets/steve/README.md`.
+  factory calibration, the DROID wrist-camera mount (gripper 9.5 mm further out, and 4 mm along -x of tool0 as
+  measured) and the D435i at its calibrated pose; tool0, the gripper and the camera frame equal the real robot's
+  description exactly. Details in `assets/steve/README.md`.
   Everything before that commit (the pick-place datasets and policies) used the old model.
 - **Pick and lift** (`envs/pick_lift_scene.py`, `envs/pick_lift_env_cfg.py`, task `pick_lift` in
   `collect/tasks.py`): the first real-robot experiment. Steve stands at a table (0.50-0.60 m from its edge, anywhere

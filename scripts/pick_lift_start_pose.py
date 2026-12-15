@@ -47,7 +47,7 @@ def main() -> int:
     arm[5] = (arm[5] + np.pi) % (2 * np.pi) - np.pi  # wrist 3 within +-pi
     tcp = mpc.tcp_pose(np.array([0.0, 0.0, 0.0, *arm]))
     r_tool = rot(tcp[3:])
-    tool0 = tcp[:3] - r_tool @ np.array([0.0, 0.0, n.TCP_OFFSET_Z])  # the TCP frame is tool0 moved along its z
+    tool0 = tcp[:3] - r_tool @ np.array(n.TCP_OFFSET)  # the TCP frame is tool0 moved (not turned)
     r_cam = r_tool @ cam.mount_rotation()
     p_cam = tool0 + r_tool @ np.asarray(cam.mount_pos)
 
