@@ -132,14 +132,16 @@ def main() -> int:
     run = args.out / (args.name or datetime.now().strftime("%Y%m%d_%H%M%S"))
     run.mkdir(parents=True, exist_ok=args.resume)
     task = json.loads((args.data / "meta.json").read_text()).get("task", "pick_place")
-    crop = args.crop or ([88, 116] if task == "pick_lift" else [116])
+    d435i = task in ("pick_lift", "approach_pick")  # the real camera (128 x 96)
+    crop = args.crop or ([88, 116] if d435i else [116])
     cfg = PolicyConfig(crop=crop[0] if len(crop) == 1 else tuple(crop),
-                       color_jitter=args.jitter if args.jitter is not None else task == "pick_lift",
-                       min_depth_mm=round(wcam.D435I.min_depth * 1000) if task == "pick_lift" else 0, task=task)
+                       color_jitter=args.jitter if args.jitter is not None else d435i,
+                       min_depth_mm=round(wcam.D435I.min_depth * 1000) if d435i else 0, task=task,
+                       image_mode="masks" if task == "approach_pick" else "rgbd")
 
     t0 = time.perf_counter()
-    train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm)
-    val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm)
+    train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode)
+    val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode)
     print(f"data: {len(train_paths)} train episodes ({len(train)} steps), {len(val_paths)} val ({len(val)} steps); "
           f"loaded to {data_dev} in {time.perf_counter() - t0:.0f} s", flush=True)
 
@@ -248,10 +250,14 @@ def main() -> int:
                   f"{t['base_twist_mae']:.3f}, arm {t['arm_mae_deg']:.2f} deg, grip {t['grip_acc']:.3f}", flush=True)
         if step % args.save_every == 0 or step == args.steps:
             save(step, metrics)  # the metrics of the last validation
-        if step % args.val_every == 0:  # everything to continue after a crash (--resume)
-            torch.save({"policy": policy.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
-                        "sched": sched.state_dict(), "step": step}, run / "resume.tmp")
+        if step % args.val_every == 0 or step % args.save_every == 0:  # everything to continue after a crash
+            state = {"policy": policy.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
+                     "sched": sched.state_dict(), "step": step}
+            torch.save(state, run / "resume.tmp")
             (run / "resume.tmp").replace(run / "resume.pt")
+            if step % args.save_every == 0:  # and a copy kept with every checkpoint (resume.pt is overwritten)
+                torch.save(state, run / f"state_{step:06d}.tmp")
+                (run / f"state_{step:06d}.tmp").replace(run / f"state_{step:06d}.pt")
 
     wall = time.perf_counter() - start
     print(f"done: {args.steps} steps in {wall / 60:.1f} min; checkpoints in {run}", flush=True)
