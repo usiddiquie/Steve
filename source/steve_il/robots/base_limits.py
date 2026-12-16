@@ -29,3 +29,9 @@ PLAN_JERK = (10.0, 10.0, 15.0)  # [m/s^3, m/s^3, rad/s^3]: smooths the accelerat
 # The virtual x / y joints get position limits of +-WORKSPACE (anchor = environment origin). It only bounds the
 # planner's search space; episodes start well inside it.
 WORKSPACE_HALF_EXTENT = 4.0  # [m]
+
+
+def plan_velocity_scale(max_speed) -> tuple[float, float, float]:
+    """cuRobo ``velocity_scale`` of the three base joints that makes the planner plan at ``PLAN_FRACTION`` of
+    ``max_speed`` (body frame, x / y / yaw) instead of ``SIM_MAX_SPEED`` (whatever the heading, as ``PLAN_SPEED``)."""
+    return tuple(min(1.0, m / s) for m, s in zip(max_speed, SIM_MAX_SPEED))

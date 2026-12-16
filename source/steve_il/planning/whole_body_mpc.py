@@ -103,6 +103,7 @@ class WholeBodyMpc:
         collision_margin: float = 0.005,
         max_cuboids: int = 8,
         robot_path=CUROBO_WHOLE_BODY_PATH,
+        base_velocity_scale: tuple[float, float, float] | None = None,
     ):
         from curobo.model_predictive_control import ModelPredictiveControl, ModelPredictiveControlCfg
 
@@ -111,8 +112,12 @@ class WholeBodyMpc:
         self.knot_dt = steps_per_solve * control_dt
         self.collision_margin = collision_margin
         self.max_cuboids = max_cuboids
+        robot = load_robot_config(robot_path)
+        if base_velocity_scale is not None:  # slower base: scale the three base joints' velocity limits
+            cspace = robot["robot_cfg"]["kinematics"]["cspace"]
+            cspace["velocity_scale"] = [*base_velocity_scale, *cspace["velocity_scale"][3:]]
         cfg = ModelPredictiveControlCfg.create(
-            robot=load_robot_config(robot_path),
+            robot=robot,
             # a placeholder obstacle far away: the collision checker is built with the scene, set_world replaces it
             scene_model={"cuboid": {"_none": {"dims": [0.01, 0.01, 0.01], "pose": [50.0, 50.0, -5.0, 1, 0, 0, 0]}}},
             collision_cache={"cuboid": max_cuboids},
