@@ -21,7 +21,8 @@ again, and run after the dataset has been extended.
 
 ``--check`` renders every row a second time and compares: the depth must be the same (an image that showed an
 earlier state, a lag, would differ); the RGB difference is the renderer's accumulation, reported.
-``--video K``: MP4s of the first K episodes rendered (wrist RGB | depth 0-2 m, 10 fps) in logs/videos/.
+``--video K``: MP4s of the first K episodes rendered (wrist RGB | depth 0-2 m [| approach_pick: table
+mask blue, cube mask green], 10 fps) in logs/videos/.
 
 ``--gt-mask``: instead, the cube's true mask in episodes that have images: the renderer's instance segmentation at
 the kept rows only (no settling: segmentation and depth do not accumulate over frames) -> ``render/wrist_mask_gt``
@@ -78,6 +79,8 @@ if TASK in ("pick_lift", "approach_pick"):
 else:
     CAM_MODEL, EnvCfg, H, W = None, PickPlaceEnvCfg, wcam.HEIGHT, wcam.WIDTH
 
+MASK_COLORS = np.zeros((256, 3), np.uint8)  # --video mask panel: label -> RGB
+MASK_COLORS[ds.MASK_TABLE], MASK_COLORS[ds.MASK_CUBE] = (90, 90, 200), (60, 220, 60)
 SETTLE_RENDERS = 15  # frames of the first state before an episode's row 0 (0.5 s at 30 Hz)
 SEG = "instance_id_segmentation_fast"
 CAMERA = ({"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG, "mount_link": wcam.MOUNT_LINK,
@@ -122,7 +125,10 @@ def write_video(job: Job, phases: list[str]) -> Path:
         for k in range(len(job.rows)):
             depth = ds.depth_from_mm(job.depth[k], no_hit=wcam.DEPTH_MAX).clip(0, wcam.DEPTH_MAX)
             depth = cv2.applyColorMap((depth / wcam.DEPTH_MAX * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
-            img = np.concatenate([job.rgb[k], depth], axis=1)
+            panels = [job.rgb[k], depth]
+            if MASKS:  # the policy's view: table and cube masks
+                panels.append(MASK_COLORS[job.mask[k]])
+            img = np.concatenate(panels, axis=1)
             img = np.ascontiguousarray(cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST))
             text = f"seed {job.seed}  t={job.t[k]:5.2f}s  {phases[job.phase[k]]}"
             for color, thick in (((0, 0, 0), 3), ((255, 255, 255), 1)):
