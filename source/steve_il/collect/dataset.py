@@ -35,6 +35,8 @@ INDEX = "index.jsonl"
 META = "meta.json"
 RENDER = "render.json"
 RENDER_PERIOD = 3  # render every 3rd recorded row: 30 Hz -> 10 Hz, the policy's rate
+MASK = "wrist_mask"  # render/ array of the scene masks (approach_pick): uint8 labels per pixel
+MASK_TABLE, MASK_CUBE = 1, 2
 OUTCOME_KEYS = ("success", "place_err", "yaw_err", "height_err", "tilt", "phase", "time", "stall_resets", "lifted")
 # (pick-lift episodes have no place_* / *_err: NaN)
 
