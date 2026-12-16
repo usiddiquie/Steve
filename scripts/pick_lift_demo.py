@@ -1,14 +1,17 @@
 """Pick and lift in Isaac Sim: the expert (cuRobo MPC, base held still) picks the cube and lifts it 30 cm, in N sub-envs
 at once (``collect.parallel`` with the ``pick_lift`` task). Nothing is recorded to a dataset; this is for looking.
+``--task approach_pick``: the base first drives up to the table from about a metre away.
 
     OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_lift_demo.py --headless --envs 8 --episodes 16
+    OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_lift_demo.py --headless --task approach_pick   # -> logs/approach_pick/
 
 Writes to ``logs/pick_lift/``:
 * ``episode_seed<k>.mp4`` for the episodes of sub-env 0 (``--videos`` of them): side view | wrist RGB | wrist depth
   as the D435i would give it (black: no depth, closer than its ``min_depth`` or farther than ``max_depth``), the wrist
   images scaled up without smoothing;
 * ``starts.png``: the first wrist image of every episode (is the cube in view?).
-Prints each episode's outcome, how far the cube was lifted and how far the base moved (it should not).
+Prints each episode's outcome, how far the cube was lifted and how far the base moved (pick_lift: it should not;
+approach_pick: how far from the stop pose it ended, its gap to the table, and its fastest planned twist).
 """
 
 import argparse
@@ -28,7 +31,8 @@ parser.add_argument("--episodes", type=int, default=16)
 parser.add_argument("--servers", type=int, default=2)
 parser.add_argument("--seed", type=int, default=0, help="first seed")
 parser.add_argument("--videos", type=int, default=3, help="episodes of sub-env 0 to film")
-parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "logs" / "pick_lift")
+parser.add_argument("--task", default="pick_lift", choices=["pick_lift", "approach_pick"])
+parser.add_argument("--out", type=Path, default=None, help="default logs/<task>")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -40,7 +44,9 @@ from isaaclab.envs import ManagerBasedRLEnv  # noqa: E402
 
 from steve_il.collect import tasks  # noqa: E402
 from steve_il.collect.parallel import EXPERT, SETTLE, ParallelExpertRunner  # noqa: E402
-from steve_il.envs.pick_lift_env_cfg import place_video_cameras, with_video_cameras  # noqa: E402
+import importlib  # noqa: E402
+
+from steve_il.envs import pick_lift_scene as pls  # noqa: E402
 from steve_il.envs.pick_place_env_cfg import WRIST_CAM, with_wrist_camera  # noqa: E402
 from steve_il.planning.client import ExpertPool  # noqa: E402
 from steve_il.robots import steve_names as n  # noqa: E402
@@ -77,12 +83,14 @@ def panel(env, i: int, caption: str) -> np.ndarray:
 def main() -> int:
     import imageio
 
+    args.out = args.out or Path(__file__).resolve().parents[1] / "logs" / args.task
     args.out.mkdir(parents=True, exist_ok=True)
-    task = tasks.get("pick_lift")
-    cfg = with_wrist_camera(with_video_cameras(task.env_cfg()), camera=CAM)
+    task = tasks.get(args.task)
+    env_module = importlib.import_module(task.env_cfg_name.split(":")[0])
+    cfg = with_wrist_camera(env_module.with_video_cameras(task.env_cfg()), camera=CAM)
     cfg.scene.num_envs = args.envs
     env = ManagerBasedRLEnv(cfg)
-    place_video_cameras(env)
+    env_module.place_video_cameras(env)
     seeds = itertools.count(args.seed)
     left = [args.episodes]
 
@@ -111,17 +119,26 @@ def main() -> int:
                     writer.close()
                     writer = None
                 sc = r["scenario"]
-                moved = float(np.hypot(*(r["final"]["state/joint_pos"][base_ids[:2]] - np.array(sc.base_start[:2]))))
+                base = r["final"]["state/joint_pos"][base_ids]
+                if args.task == "approach_pick":
+                    # how far from the stop pose, and the footprint's gap to the table edge
+                    moved = float(np.hypot(*(base[:2] - np.array(sc.stop[:2]))))
+                    gap = -float(base[0]) - pls.base_front_reach(float(base[2]))
+                    extra = f"base {1000 * moved:4.1f} mm from the stop, gap to the table {100 * gap:4.1f} cm"
+                else:
+                    moved = float(np.hypot(*(base[:2] - np.array(sc.base_start[:2]))))
+                    extra = f"base moved {1000 * moved:4.1f} mm"
                 results.append(dict(r, base_moved=moved))
                 print(f"seed {r['seed']:3d} {r['status']:8s} ended in {r['phase']:8s} after {r['time']:4.1f} s, cube "
-                      f"lifted {100 * r.get('lifted', 0):5.1f} cm, base moved {1000 * moved:4.1f} mm, table top "
-                      f"{sc.table_top_z:.3f} m", flush=True)
+                      f"lifted {100 * (r.get('lifted') or 0):5.1f} cm, {extra}, table top {sc.table_top_z:.3f} m",
+                      flush=True)
     if writer is not None:
         writer.close()
 
     ok = [r for r in results if r["status"] == "success"]
     print(f"\n{len(ok)}/{len(results)} successful; episode length {np.median([r['time'] for r in results]):.1f} s "
-          f"(median); base moved at most {1000 * max(r['base_moved'] for r in results):.1f} mm", flush=True)
+          f"(median); base {'off the stop' if args.task == 'approach_pick' else 'moved'} at most "
+          f"{1000 * max(r['base_moved'] for r in results):.1f} mm", flush=True)
     starts.sort(key=lambda x: x[0])
     tiles = []
     for seed, img in starts:

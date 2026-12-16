@@ -43,7 +43,7 @@ from steve_il.robots.gripper import GRIP_OPEN
 BASE_SCALE = np.array(lim.SIM_MAX_SPEED)  # normalised base action 1.0 = this twist (steve_env_cfg.ActionsCfg)
 SETTLE, EXPERT, FINAL = "settle", "expert", "final"
 # expert phases in order; frames store the index
-PHASES = (wbc.APPROACH, wbc.CLOSING, wbc.LIFT, wbc.CARRY, wbc.PLACE, wbc.OPENING, wbc.RETREAT, wbc.DONE)
+PHASES = (wbc.APPROACH, wbc.CLOSING, wbc.LIFT, wbc.CARRY, wbc.PLACE, wbc.OPENING, wbc.RETREAT, wbc.DONE, wbc.DRIVE)
 
 
 @dataclass
@@ -146,7 +146,8 @@ class ParallelExpertRunner:
                 prim = self.task.cube_prim(cube[i])
                 s.schedule = epi.GripperSchedule(prim)
                 requests[i] = self.task.expert_reset_args(s.scenario, prim, base[i], arm[i], s.schedule.close_time)
-                s.stage, s.phase_start = EXPERT, {wbc.APPROACH: 0.0}
+                s.stage, s.phase = EXPERT, wbc.DRIVE if self.task.name == "approach_pick" else wbc.APPROACH
+                s.phase_start = {s.phase: 0.0}
             t0 = time.perf_counter()
             self.pool.reset(requests)
             aborted += self.pool.failed
@@ -174,6 +175,9 @@ class ParallelExpertRunner:
                 s.stage, s.steps_left, s.twist = FINAL, round(epi.FINAL_SETTLE_TIME / self.dt), np.zeros(3)
             else:
                 s.twist = np.zeros(3) if self.task.fixed_base else np.asarray(cmd.base_twist, dtype=float)
+                if self.task.max_base_speed is not None:  # scaled down as a whole: the direction is kept
+                    over = np.abs(s.twist) / np.asarray(self.task.max_base_speed)
+                    s.twist = s.twist / max(1.0, float(over.max()))
                 s.arm_target = np.asarray(cmd.arm_target, dtype=float)
                 s.grip = s.schedule.command(cmd.phase, self.dt)
                 acting.append(i)

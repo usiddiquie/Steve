@@ -4,6 +4,8 @@
   the ``whole_body_pick_place`` expert).
 * ``pick_lift``: stand at a table, pick the cube, lift it 30 cm; the base does not move (``envs.pick_lift_*``, the
   ``pick_lift`` expert).
+* ``approach_pick``: start about a metre from that table, drive up to it, stop short of it, then pick and lift as in
+  ``pick_lift`` (``envs.approach_pick_*``, the ``approach_pick`` expert).
 
 numpy only, apart from ``Task.env_cfg`` and ``Task.place_scene`` (Isaac Lab, imported when called).
 """
@@ -33,6 +35,7 @@ class Task:
     success_info: dict  # what success means, for meta.json
     place_scene: Callable | None = None  # (env, env_ids tensor, scenarios) -> None: scene state besides robot and cube
     fixed_base: bool = False  # the env always gets a zero base twist (the expert's plan may still move the base a little)
+    max_base_speed: tuple[float, float, float] | None = None  # the env's body-frame twist is scaled down to this
     detector_prompt: str = "a red cube."  # the object detector's text prompt (perception.tracker)
 
     def client_cls(self):
@@ -100,7 +103,28 @@ def _pick_lift() -> Task:
     )
 
 
-TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift}
+def _approach_pick() -> Task:
+    from steve_il.envs import approach_pick_scene as aps
+    from steve_il.envs import pick_lift_scene as pls
+
+    return Task(
+        name="approach_pick",
+        sample=aps.sample_scenario,
+        cube_prim=pls.cube_prim_at,
+        expert_reset_args=lambda sc, cube, base, arm, close_time: ([sc.table_prim(), cube], cube, base, arm,
+                                                                   sc.table_top_z, sc.stop, close_time),
+        outcome=pick_lift_outcome,
+        client="ApproachPickClient",
+        env_cfg_name="steve_il.envs.approach_pick_env_cfg:ApproachPickEnvCfg",
+        success_info={"lift_success": pls.LIFT_SUCCESS, "lift_height": pls.LIFT_HEIGHT, "stop_gap": aps.STOP_GAP,
+                      "approach_speed": list(aps.APPROACH_SPEED)},
+        place_scene=_pick_lift_place_scene,
+        max_base_speed=aps.APPROACH_SPEED,
+        detector_prompt=pls.DETECTOR_PROMPT,
+    )
+
+
+TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift, "approach_pick": _approach_pick}
 
 
 def get(name: str) -> Task:
