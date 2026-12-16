@@ -29,6 +29,7 @@ class PolicyConfig:
     color_jitter: bool = False  # training: random brightness / contrast / white balance (data.color_jitter)
     min_depth_mm: int = 0  # nearer depth is "no hit" (the real camera's range; 155 for the D435i)
     task: str = "pick_place"
+    image_mode: str = "rgbd"  # data.IMAGE_MODES: rgbd (4 channels) or masks (3)
     num_keypoints: int = 32  # spatial softmax
     image_features: int = 64
     down_dims: tuple[int, ...] = (128, 256, 512)
@@ -179,14 +180,14 @@ class FlowMatchingPolicy(nn.Module):
         super().__init__()
         self.cfg = cfg or PolicyConfig()
         c = self.cfg
-        self.encoder = ImageEncoder(4, c.num_keypoints, c.image_features)
+        self.encoder = ImageEncoder(pdata.IMAGE_MODES[c.image_mode], c.num_keypoints, c.image_features)
         self.lowdim_norm = pdata.Normalizer(pdata.LOWDIM_DIM)
         self.action_norm = pdata.Normalizer(pdata.ACTION_DIM)
         cond_dim = c.obs_horizon * (c.image_features + pdata.LOWDIM_DIM)
         self.unet = ConditionalUnet1D(pdata.ACTION_DIM, cond_dim, c)
 
     def condition(self, images: torch.Tensor, lowdim: torch.Tensor) -> torch.Tensor:
-        """images [B, To, 4, h, w] (``data.image_tensor``), lowdim [B, To, LOWDIM_DIM] (raw) -> [B, cond]."""
+        """images [B, To, C, h, w] (``data.image_tensor`` / ``mask_image_tensor``), lowdim [B, To, LOWDIM_DIM] (raw) -> [B, cond]."""
         B, To = images.shape[:2]
         f = self.encoder(images.flatten(0, 1)).reshape(B, To, -1)
         return torch.cat([f, self.lowdim_norm(lowdim)], dim=-1).flatten(1)
