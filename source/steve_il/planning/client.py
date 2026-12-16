@@ -207,6 +207,24 @@ class PickLiftClient(WholeBodyPickClient):
     KIND = "pick_lift"
 
 
+def _approach_pick_reset_args(prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, stop,
+                              close_time: float | None = None) -> tuple:
+    return (prims, cube, tuple(float(v) for v in base_xy_yaw), np.asarray(arm_q, dtype=float), float(support_z),
+            tuple(float(v) for v in stop), close_time)
+
+
+class ApproachPickClient(WholeBodyPickClient):
+    """The approach-and-pick expert (``server._approach_pick``): drive up to the table, then pick and lift."""
+
+    KIND = "approach_pick"
+    reset_args = staticmethod(_approach_pick_reset_args)
+
+    def reset(self, prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, stop,
+              close_time: float | None = None) -> np.ndarray:
+        return self._call("reset", *_approach_pick_reset_args(prims, cube, base_xy_yaw, arm_q, support_z, stop,
+                                                              close_time))
+
+
 class WholeBodyPickPlaceClient(_ServerClient):
     """``WholeBodyPickPlaceController`` (pick, carry, place) in the server process."""
 

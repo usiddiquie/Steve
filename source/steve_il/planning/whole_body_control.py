@@ -151,6 +151,7 @@ class WeightSchedule:
 FIXED_BASE_SCHEDULE = WeightSchedule(comfort_far=0.0, comfort_near=0.0, base_hold_far=1000.0, base_hold_near=1000.0)
 
 APPROACH, CLOSING, LIFT, DONE = "approach", "closing", "lift", "done"
+DRIVE = "drive"  # the approach-and-pick task: the base drives up to the table before the pick (planning.approach_pick)
 
 
 @dataclass
