@@ -62,7 +62,7 @@ class Slot:
     phase: str = wbc.APPROACH
     phase_start: dict = field(default_factory=dict)
     stall_resets: int = 0
-    lifted: float | None = None  # [m] the cube's height above its resting height when the carry starts
+    lifted: float | None = None  # [m] the cube's height above its resting height when the carry / place starts
     frames: list[dict] = field(default_factory=list)
     wall_start: float = field(default_factory=time.perf_counter)
 
@@ -89,18 +89,22 @@ class ParallelExpertRunner:
         return any(s is not None for s in self.slots)
 
     # -- state ---------------------------------------------------------------------------------
-    def _measured(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Base pose [n, 3] (yaw wrapped to the planner's +-pi), arm joints [n, 6], cube pose [n, 7]; env frames."""
+    def _measured(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Base pose [n, 3] (yaw wrapped to the planner's +-pi), arm joints [n, 6], cube pose [n, 7], target pose
+        [n, 7] (None without a target); env frames."""
         base = self.obs["privileged"]["base_pose"].cpu().numpy().astype(float)
         base[:, 2] = (base[:, 2] + np.pi) % (2 * np.pi) - np.pi
         arm = self.obs["policy"]["arm_joint_pos"].cpu().numpy().astype(float)
         cube = self.obs["privileged"]["cube_pose"].cpu().numpy().astype(float)
-        return base, arm, cube
+        target = (self.obs["privileged"]["target_pose"].cpu().numpy().astype(float) if self.task.has_target else None)
+        return base, arm, cube, target
 
     def _snapshot(self) -> dict[str, np.ndarray]:
         """Everything recorded per frame, for all sub-envs [n, ...] (float32)."""
         snap = {"state/joint_pos": self.robot.data.joint_pos, "state/joint_vel": self.robot.data.joint_vel,
                 "state/cube_pose": self.obs["privileged"]["cube_pose"]}
+        if self.task.has_target:
+            snap["state/target_pose"] = self.obs["privileged"]["target_pose"]
         for group, terms in self.obs.items():
             for name, value in terms.items():
                 snap[f"obs/{group}/{name}"] = value
@@ -136,7 +140,7 @@ class ParallelExpertRunner:
 
     # -- one control step ----------------------------------------------------------------------
     def step(self) -> list[dict]:
-        base, arm, cube = self._measured()
+        base, arm, cube, target = self._measured()
         aborted: list[int] = []
         starting = [i for i, s in enumerate(self.slots) if s is not None and s.stage == SETTLE and s.steps_left <= 0]
         if starting:
@@ -146,7 +150,7 @@ class ParallelExpertRunner:
                 prim = self.task.cube_prim(cube[i])
                 s.schedule = epi.GripperSchedule(prim)
                 requests[i] = self.task.expert_reset_args(s.scenario, prim, base[i], arm[i], s.schedule.close_time)
-                s.stage, s.phase = EXPERT, wbc.DRIVE if self.task.name == "approach_pick" else wbc.APPROACH
+                s.stage, s.phase = EXPERT, wbc.DRIVE if self.task.drives else wbc.APPROACH
                 s.phase_start = {s.phase: 0.0}
             t0 = time.perf_counter()
             self.pool.reset(requests)
@@ -156,7 +160,8 @@ class ParallelExpertRunner:
         cmds = {}
         if running:
             t0 = time.perf_counter()
-            cmds = self.pool.act({i: (base[i], arm[i], cube[i]) for i in running})
+            cmds = self.pool.act({i: (base[i], arm[i], cube[i]) + ((target[i],) if target is not None else ())
+                                  for i in running})
             self.timing["expert_act"] += time.perf_counter() - t0
             aborted += [i for i in self.pool.failed if i in running]
         aborted = sorted(i for i in set(aborted) if self.slots[i] is not None and self.slots[i].stage == EXPERT)
@@ -167,7 +172,7 @@ class ParallelExpertRunner:
             s = self.slots[i]
             if cmd.phase != s.phase:
                 s.phase_start[cmd.phase] = s.t
-                if cmd.phase == wbc.CARRY:
+                if cmd.phase in (wbc.CARRY, wbc.PLACE) and s.lifted is None:
                     s.lifted = float(cube[i, 2] - s.scenario.cube_prim().pose[2])
             s.phase = cmd.phase
             s.stall_resets += bool(cmd.stall_reset)
@@ -240,7 +245,12 @@ class ParallelExpertRunner:
                  lifted=s.lifted, wall=time.perf_counter() - s.wall_start, scenario=s.scenario,
                  final={"state/joint_pos": self.robot.data.joint_pos[i].cpu().numpy().astype(np.float32),
                         "state/cube_pose": cube.astype(np.float32)})
-        r.update(self.task.outcome(s.scenario, cube, s.phase))
+        if self.task.has_target:
+            target = self.obs["privileged"]["target_pose"][i].cpu().numpy().astype(float)
+            r["final"]["state/target_pose"] = target.astype(np.float32)
+            r.update(self.task.outcome(s.scenario, cube, s.phase, target))
+        else:
+            r.update(self.task.outcome(s.scenario, cube, s.phase))
         r["status"] = "success" if r["success"] else "fail"
         if self.record:
             r["frames"] = {k: np.stack([f[k] for f in s.frames]) for k in s.frames[0]} if s.frames else {}

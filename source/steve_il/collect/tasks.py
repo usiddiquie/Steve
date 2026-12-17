@@ -6,6 +6,8 @@
   ``pick_lift`` expert).
 * ``approach_pick``: start about a metre from that table, drive up to it, stop short of it, then pick and lift as in
   ``pick_lift`` (``envs.approach_pick_*``, the ``approach_pick`` expert).
+* ``approach_stack``: as approach_pick, with a second (red-top) cube on the table, the target: pick the green cube
+  and put it on the red one (``envs.approach_stack_*``, the ``approach_stack`` expert).
 
 numpy only, apart from ``Task.env_cfg`` and ``Task.place_scene`` (Isaac Lab, imported when called).
 """
@@ -29,7 +31,7 @@ class Task:
     sample: Callable[[np.random.Generator], object]  # rng -> scenario (base_start, arm_start, cube_prim(), ...)
     cube_prim: Callable[[np.ndarray], Prim]  # measured cube pose [7] -> the cube as the expert sees it
     expert_reset_args: Callable[..., tuple]  # (scenario, cube prim, base_xy_yaw, arm_q, close_time) -> pool.reset args
-    outcome: Callable[..., dict]  # (scenario, final cube pose [7], expert phase) -> dict with "success"
+    outcome: Callable[..., dict]  # (scenario, final cube pose [7], expert phase[, target pose]) -> dict with "success"
     client: str  # planning.client class name
     env_cfg_name: str  # "module:class" of the env config
     success_info: dict  # what success means, for meta.json
@@ -37,6 +39,8 @@ class Task:
     fixed_base: bool = False  # the env always gets a zero base twist (the expert's plan may still move the base a little)
     max_base_speed: tuple[float, float, float] | None = None  # the env's body-frame twist is scaled down to this
     detector_prompt: str = "a red cube."  # the object detector's text prompt (perception.tracker)
+    has_target: bool = False  # a second object, the scene entity "target": its pose goes to the expert and the outcome
+    drives: bool = False  # the expert starts by driving up to the table (phase "drive")
 
     def client_cls(self):
         from steve_il.planning import client
@@ -121,10 +125,57 @@ def _approach_pick() -> Task:
         place_scene=_pick_lift_place_scene,
         max_base_speed=aps.APPROACH_SPEED,
         detector_prompt=pls.DETECTOR_PROMPT,
+        drives=True,
     )
 
 
-TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift, "approach_pick": _approach_pick}
+def approach_stack_outcome(scenario, cube_pose, phase: str, target_pose=None) -> dict:
+    """``success``: the expert finished (let go, retreated) and the green cube rests squarely on the red one
+    (``approach_stack_scene.stacked``)."""
+    from steve_il.envs import approach_stack_scene as ass
+
+    t = scenario.target_prim().pose if target_pose is None else target_pose
+    r = ass.stack_errors(cube_pose, t)
+    r["target_moved"] = float(np.hypot(*(np.asarray(t[:2]) - np.asarray(scenario.target_xy_yaw[:2]))))
+    r["success"] = bool(phase == wbc.DONE and ass.stacked(r))
+    return r
+
+
+def _approach_stack_place_scene(env, env_ids, scenarios) -> None:
+    from steve_il.envs.approach_stack_env_cfg import place_target
+
+    _pick_lift_place_scene(env, env_ids, scenarios)
+    place_target(env, env_ids, np.array([sc.target_prim().pose for sc in scenarios]))
+
+
+def _approach_stack() -> Task:
+    from steve_il.envs import approach_pick_scene as aps
+    from steve_il.envs import approach_stack_scene as ass
+    from steve_il.envs import pick_lift_scene as pls
+
+    return Task(
+        name="approach_stack",
+        sample=ass.sample_scenario,
+        cube_prim=pls.cube_prim_at,
+        expert_reset_args=lambda sc, cube, base, arm, close_time: (
+            [sc.table_prim(), cube, sc.target_prim()], cube, base, arm, sc.table_top_z, sc.stop, sc.target_prim(),
+            close_time),
+        outcome=approach_stack_outcome,
+        client="ApproachStackClient",
+        env_cfg_name="steve_il.envs.approach_stack_env_cfg:ApproachStackEnvCfg",
+        success_info={"stack_tol": ass.STACK_TOL, "stack_yaw_tol": float(ass.STACK_YAW_TOL),
+                      "stack_rest_tol": ass.STACK_REST_TOL, "cube_gap": list(ass.CUBE_GAP), "stop_gap": aps.STOP_GAP,
+                      "approach_speed": list(aps.APPROACH_SPEED)},
+        place_scene=_approach_stack_place_scene,
+        max_base_speed=aps.APPROACH_SPEED,
+        detector_prompt=pls.DETECTOR_PROMPT,
+        has_target=True,
+        drives=True,
+    )
+
+
+TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift, "approach_pick": _approach_pick,
+         "approach_stack": _approach_stack}
 
 
 def get(name: str) -> Task:

@@ -1,6 +1,7 @@
 """Pick and lift in Isaac Sim: the expert (cuRobo MPC, base held still) picks the cube and lifts it 30 cm, in N sub-envs
 at once (``collect.parallel`` with the ``pick_lift`` task). Nothing is recorded to a dataset; this is for looking.
-``--task approach_pick``: the base first drives up to the table from about a metre away.
+``--task approach_pick``: the base first drives up to the table from about a metre away. ``--task approach_stack``:
+then it puts the green cube on a red one.
 
     OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_lift_demo.py --headless --envs 8 --episodes 16
     OMNI_KIT_ACCEPT_EULA=YES python scripts/pick_lift_demo.py --headless --task approach_pick   # -> logs/approach_pick/
@@ -31,7 +32,7 @@ parser.add_argument("--episodes", type=int, default=16)
 parser.add_argument("--servers", type=int, default=2)
 parser.add_argument("--seed", type=int, default=0, help="first seed")
 parser.add_argument("--videos", type=int, default=3, help="episodes of sub-env 0 to film")
-parser.add_argument("--task", default="pick_lift", choices=["pick_lift", "approach_pick"])
+parser.add_argument("--task", default="pick_lift", choices=["pick_lift", "approach_pick", "approach_stack"])
 parser.add_argument("--out", type=Path, default=None, help="default logs/<task>")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
@@ -120,11 +121,15 @@ def main() -> int:
                     writer = None
                 sc = r["scenario"]
                 base = r["final"]["state/joint_pos"][base_ids]
-                if args.task == "approach_pick":
+                if args.task in ("approach_pick", "approach_stack"):
                     # how far from the stop pose, and the footprint's gap to the table edge
                     moved = float(np.hypot(*(base[:2] - np.array(sc.stop[:2]))))
                     gap = -float(base[0]) - pls.base_front_reach(float(base[2]))
                     extra = f"base {1000 * moved:4.1f} mm from the stop, gap to the table {100 * gap:4.1f} cm"
+                    if args.task == "approach_stack":
+                        extra += (f", on the red cube {1000 * r['stack_err']:4.1f} mm / "
+                                  f"{np.degrees(r['stack_yaw_err']):4.1f} deg off, height {1000 * r['stack_height_err']:+5.1f} mm, "
+                                  f"red cube moved {1000 * r['target_moved']:4.1f} mm")
                 else:
                     moved = float(np.hypot(*(base[:2] - np.array(sc.base_start[:2]))))
                     extra = f"base moved {1000 * moved:4.1f} mm"
@@ -137,7 +142,7 @@ def main() -> int:
 
     ok = [r for r in results if r["status"] == "success"]
     print(f"\n{len(ok)}/{len(results)} successful; episode length {np.median([r['time'] for r in results]):.1f} s "
-          f"(median); base {'off the stop' if args.task == 'approach_pick' else 'moved'} at most "
+          f"(median); base {'moved' if args.task == 'pick_lift' else 'off the stop'} at most "
           f"{1000 * max(r['base_moved'] for r in results):.1f} mm", flush=True)
     starts.sort(key=lambda x: x[0])
     tiles = []

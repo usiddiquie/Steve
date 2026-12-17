@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
 from isaaclab.app import AppLauncher  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-parser.add_argument("--task", default="pick_place", choices=["pick_place", "pick_lift", "approach_pick"])
+parser.add_argument("--task", default="pick_place", choices=["pick_place", "pick_lift", "approach_pick", "approach_stack"])
 parser.add_argument("--out", type=Path, default=None, help="default: data/pick_place_v1, data/pick_lift_v1")
 parser.add_argument("--episodes", type=int, default=100, help="successful episodes wanted in --out")
 parser.add_argument("--envs", type=int, default=64, help="sub-envs (one expert each)")
