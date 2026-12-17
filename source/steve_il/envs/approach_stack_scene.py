@@ -8,9 +8,10 @@ The episode (the expert, ``planning.approach_stack``):
 * start and drive as in approach_pick; the arm's look pose keeps the point between the two cubes in view;
 * the stop pose: facing the table, the footprint ``STOP_GAP`` from the edge, the cubes' midpoint ``STOP_PAIR_Y`` to
   the side of base_link;
-* pick the green cube (a top-down grasp whose closing line is at least 45 deg off the line to the red cube, so no
-  finger comes down next to it), lift it ``STACK_LIFT``, put it on the red cube, edges lined up (any of the four
-  headings), open, retreat ``RETREAT_HEIGHT`` up.
+* pick the green cube (approach_pick's grasp: it does not depend on the red cube, which the wrist camera mostly does
+  not see then), lift it ``STACK_LIFT``, go back to a look pose that is fixed relative to the base (``carry_look``: the
+  red cube is in view next to the held one wherever it is), line the cube up over the red one, a little back so that
+  it stays in view (``ALIGN_*``; any of the four headings), put it down, open, retreat ``RETREAT_HEIGHT`` up.
 
 Both cubes ``CUBE_X`` in from the table edge (approach_pick's), ``CUBE_GAP`` apart (centre to centre, any direction),
 independent headings. Success (``outcome``): the green cube rests on the red one, centres within ``STACK_TOL``
@@ -26,15 +27,23 @@ import numpy as np
 from steve_il.envs import approach_pick_scene as aps
 from steve_il.envs import pick_lift_scene as pls
 from steve_il.planning import geometry as geo
+from steve_il.planning import grasps
 from steve_il.planning.world import Prim
 
 # --- chosen ------------------------------------------------------------------------------------------------------
 TARGET_NAME = "target"
 TARGET_TOP_COLOR = (0.30, 0.025, 0.02)  # red top, about as dark as the green one (CUBE_TOP_COLOR); real: not seen yet
 DETECTOR_PROMPT_TARGET = "a red cube."
-CUBE_GAP = (0.10, 0.20)  # [m] centre to centre (the user: at least 10 cm, so the gripper fits between them)
+CUBE_GAP = (0.12, 0.20)  # [m] centre to centre: an open finger fits between them whichever way the gripper closes
 STOP_PAIR_Y = aps.STOP_CUBE_Y  # [m] the cubes' midpoint's y in the stop pose's base frame
 STACK_LIFT = 0.10  # [m] the TCP goes this far up from the grasp before it moves over the red cube
+# the look pose with the cube in hand: base frame, top-down, fingers closing as at the start of the pick. Computed for
+# 400 scenes with what the hand and the held cube hide: at least half of the red top in view in 99 %, never none
+# (straight up 20 cm from the grasp instead: none of it in 27 %)
+CARRY_LOOK_XY = (0.75, 0.0)  # [m]
+CARRY_LOOK_HOVER = 0.38  # [m] TCP over the table
+ALIGN_UP = 0.10  # [m] lining up: the TCP this far above the place pose ...
+ALIGN_BACK = 0.05  # [m] ... and this far along tool +y (away from what the camera looks at): all of the red top in view
 PLACE_FUNNEL_HEIGHT = 0.10  # [m] the held cube comes down over the red one from this high (5 cm clear of its top)
 RETREAT_HEIGHT = 0.10  # [m] straight up after letting go
 STACK_TOL = 0.015  # [m] success: centres this close sideways ...
@@ -82,6 +91,21 @@ def target_prim_at(pose) -> Prim:
 def look_point(cube_xy, target_xy) -> np.ndarray:
     """[2] where the arm's look pose aims (world): between the cubes."""
     return (np.asarray(cube_xy[:2], dtype=float) + np.asarray(target_xy[:2], dtype=float)) / 2
+
+
+def carry_look(base_xy_yaw, table_top_z: float) -> np.ndarray:
+    """TCP pose [7] (world) from which the red cube is looked for, the green one in hand; ``base_xy_yaw``: where the
+    base stands."""
+    pose = np.array([*CARRY_LOOK_XY, table_top_z + CARRY_LOOK_HOVER, *grasps.topdown_quat(pls.START_CLOSING_YAW)])
+    return geo.base_to_world(pose, base_xy_yaw)
+
+
+def align_pose(place) -> np.ndarray:
+    """TCP pose [7] where the held cube is lined up with the red one before it comes down to the TCP pose ``place``."""
+    p = np.array(place, dtype=float)
+    p[:3] += ALIGN_BACK * geo.quat_rotate(p[3:], np.array([0.0, 1.0, 0.0]))
+    p[2] += ALIGN_UP
+    return p
 
 
 def sample_scenario(rng: np.random.Generator) -> ApproachStackScenario:

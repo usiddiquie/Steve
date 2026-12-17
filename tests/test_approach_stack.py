@@ -1,5 +1,5 @@
-"""The approach-and-stack scene and the expert's numpy parts (``envs.approach_stack_scene``, the grasp choice of
-``planning.approach_stack``, the task's outcome): no Isaac, no cuRobo.
+"""The approach-and-stack scene and the expert's numpy parts (``envs.approach_stack_scene``: scenes, carry poses;
+the task's outcome): no Isaac, no cuRobo.
 
     python -m unittest tests.test_approach_stack -v
 """
@@ -20,6 +20,8 @@ from steve_il.envs import pick_lift_scene as pls  # noqa: E402
 from steve_il.planning import geometry as geo  # noqa: E402
 from steve_il.planning import grasps  # noqa: E402
 from steve_il.planning import whole_body_control as wbc  # noqa: E402
+from steve_il.robots import steve_names as n  # noqa: E402
+from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
 
 class TestScene(unittest.TestCase):
@@ -61,19 +63,30 @@ class TestScene(unittest.TestCase):
         self.assertFalse(tasks.get("approach_pick").has_target)
 
 
-class TestGraspChoice(unittest.TestCase):
-    def test_closing_line_off_the_target(self):
-        from steve_il.planning.approach_stack import MIN_CLOSING_ANGLE, grasp_clear_of
+class TestCarryPoses(unittest.TestCase):
+    """The red cube is in view where the policy has to find it (D435i, centre of its top)."""
 
-        for yaw, ang in ((0.0, 0.0), (0.3, 0.3), (0.2, 1.4), (-0.6, 2.5)):
-            cube = pls.cube_prim(0.2, 0.0, yaw)
-            cands = grasps.topdown_grasps(cube, pls.TABLE_TOP_Z)
-            target = cube.pose[:2] + 0.12 * np.array([np.cos(ang), np.sin(ang)])
-            ok = grasp_clear_of(cands, cube.pose, target)
-            self.assertEqual(len(ok), 2)  # one closing line of the two: both wrist directions
-            for i in ok:
-                off = abs(np.sin(grasps.closing_yaw_of(cands[i][3:]) - ang))
-                self.assertGreaterEqual(off, np.sin(MIN_CLOSING_ANGLE) - 1e-9)
+    def pixel(self, tcp, target):
+        top = target.pose[:3] + np.array([0, 0, pls.CUBE_SIZE / 2])
+        tool = geo.quat_rotate(geo.quat_conj(tcp[3:]), top - tcp[:3]) + np.array([*n.TCP_OFFSET[:2], n.TCP_OFFSET_Z])
+        return wcam.D435I.project(tool)
+
+    def test_red_cube_in_view(self):
+        for seed in range(300):
+            sc = ass.sample_scenario(np.random.default_rng(seed))
+            t = sc.target_prim()
+            u, v, _ = self.pixel(ass.carry_look(sc.stop, sc.table_top_z), t)
+            self.assertTrue(0 < u < wcam.D435I.width and 0 < v < wcam.D435I.height, (seed, u, v))
+            place = np.array([*t.pose[:2], t.pose[2] + pls.CUBE_SIZE, *grasps.topdown_quat(t.yaw)])
+            u, v, _ = self.pixel(ass.align_pose(place), t)
+            self.assertTrue(10 < u < wcam.D435I.width - 10 and 5 < v < wcam.D435I.height / 2, (seed, u, v))
+
+    def test_align_pose(self):
+        place = np.array([0.2, 0.1, 0.8, *grasps.topdown_quat(0.4)])
+        a = ass.align_pose(place)
+        self.assertAlmostEqual(a[2] - place[2], ass.ALIGN_UP)
+        self.assertAlmostEqual(float(np.hypot(*(a - place)[:2])), ass.ALIGN_BACK)
+        self.assertTrue(np.allclose(a[3:], place[3:]))
 
 
 if __name__ == "__main__":
