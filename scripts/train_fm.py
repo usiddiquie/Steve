@@ -132,12 +132,12 @@ def main() -> int:
     run = args.out / (args.name or datetime.now().strftime("%Y%m%d_%H%M%S"))
     run.mkdir(parents=True, exist_ok=args.resume)
     task = json.loads((args.data / "meta.json").read_text()).get("task", "pick_place")
-    d435i = task in ("pick_lift", "approach_pick")  # the real camera (128 x 96)
+    d435i = task in ("pick_lift", "approach_pick", "approach_stack")  # the real camera (128 x 96)
     crop = args.crop or ([88, 116] if d435i else [116])
     cfg = PolicyConfig(crop=crop[0] if len(crop) == 1 else tuple(crop),
                        color_jitter=args.jitter if args.jitter is not None else d435i,
                        min_depth_mm=round(wcam.D435I.min_depth * 1000) if d435i else 0, task=task,
-                       image_mode="masks" if task == "approach_pick" else "rgbd")
+                       image_mode={"approach_pick": "masks", "approach_stack": "masks_target"}.get(task, "rgbd"))
 
     t0 = time.perf_counter()
     train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode)
