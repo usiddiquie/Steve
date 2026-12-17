@@ -352,7 +352,7 @@ def main() -> int:
         if APPROACH:
             gaps = [r["min_gap"] for r in results]
             summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps))}
-        (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}.json").write_text(
+        (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}.json").write_text(
             json.dumps({"summary": summary, "episodes": results}, indent=1))
         summaries.append(summary)
         print(f"EVAL {path.name}: success {len(ok)}/{len(results)}, picked {summary['picked']}/{len(results)}, "
