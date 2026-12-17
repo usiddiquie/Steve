@@ -8,7 +8,8 @@ The task comes from the dataset's meta.json: pick_place with the D405-like 128 x
 approach_pick with the real robot's D435i (``wrist_camera.D435I``, 128 x 96) and each episode's table where it was
 (its recorded pose). approach_pick also gets the true masks of the table and the cube at every kept row
 (``render/wrist_mask``, uint8: 0 nothing, ``MASK_TABLE``, ``MASK_CUBE``; the renderer's instance segmentation, in the
-same renders), the policy's input in place of the RGB.
+same renders), the policy's input in place of the RGB. approach_stack: the same with the red cube (``MASK_TARGET``),
+replayed from ``state/target_pose``.
 
 No physics: N sub-envs each take an episode. Each iteration puts every sub-env into the recorded state of its next
 row: all robot joints and the cube. Then it renders once and reads the wrist camera. Every row of the 30 Hz
@@ -22,7 +23,7 @@ again, and run after the dataset has been extended.
 ``--check`` renders every row a second time and compares: the depth must be the same (an image that showed an
 earlier state, a lag, would differ); the RGB difference is the renderer's accumulation, reported.
 ``--video K``: MP4s of the first K episodes rendered (wrist RGB | depth 0-2 m [| approach_pick: table
-mask blue, cube mask green], 10 fps) in logs/videos/.
+mask blue, cube mask green, approach_stack: red cube mask red], 10 fps) in logs/videos/.
 
 ``--gt-mask``: instead, the cube's true mask in episodes that have images: the renderer's instance segmentation at
 the kept rows only (no settling: segmentation and depth do not accumulate over frames) -> ``render/wrist_mask_gt``
@@ -67,12 +68,15 @@ from steve_il.envs.pick_place_env_cfg import WRIST_CAM, PickPlaceEnvCfg, with_wr
 from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
 TASK = json.loads((args.data / ds.META).read_text()).get("task", "pick_place")
-MASKS = TASK == "approach_pick"  # table and cube masks in the main pass
-if TASK in ("pick_lift", "approach_pick"):
+MASKS = TASK in ("approach_pick", "approach_stack")  # table and cube (and target) masks in the main pass
+TARGET = TASK == "approach_stack"  # the red cube, replayed from state/target_pose
+if TASK in ("pick_lift", "approach_pick", "approach_stack"):
     if TASK == "pick_lift":
         from steve_il.envs.pick_lift_env_cfg import PickLiftEnvCfg as EnvCfg  # noqa: E402
-    else:
+    elif TASK == "approach_pick":
         from steve_il.envs.approach_pick_env_cfg import ApproachPickEnvCfg as EnvCfg  # noqa: E402
+    else:
+        from steve_il.envs.approach_stack_env_cfg import ApproachStackEnvCfg as EnvCfg  # noqa: E402
 
     CAM_MODEL = wcam.D435I
     H, W = CAM_MODEL.height, CAM_MODEL.width
@@ -81,6 +85,7 @@ else:
 
 MASK_COLORS = np.zeros((256, 3), np.uint8)  # --video mask panel: label -> RGB
 MASK_COLORS[ds.MASK_TABLE], MASK_COLORS[ds.MASK_CUBE] = (90, 90, 200), (60, 220, 60)
+MASK_COLORS[ds.MASK_TARGET] = (230, 50, 40)
 SETTLE_RENDERS = 15  # frames of the first state before an episode's row 0 (0.5 s at 30 Hz)
 SEG = "instance_id_segmentation_fast"
 CAMERA = ({"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG, "mount_link": wcam.MOUNT_LINK,
@@ -102,6 +107,7 @@ class Job:
             self.rows = ds.render_rows(self.n_rows)
             self.joint_pos = f["state/joint_pos"][()]
             self.cube_pose = f["state/cube_pose"][()]
+            self.target_pose = f["state/target_pose"][()] if TARGET else None
             self.table_pose = f["obs/privileged/table_pose"][0] if "obs/privileged/table_pose" in f else None
             self.t = f["t"][()][self.rows]
             self.phase = f["expert/phase"][()][self.rows]
@@ -184,14 +190,15 @@ def main() -> int:
         labels = cam.data.info[SEG]["idToLabels"]
         seg = cam.data.output[SEG][ids, ..., 0]
         out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
-        for name, value in (("/table", ds.MASK_TABLE), ("/cube", ds.MASK_CUBE)):
+        for name, value in (("/table", ds.MASK_TABLE), ("/cube", ds.MASK_CUBE), ("/target", ds.MASK_TARGET)):
             inst = [int(i) for i, path in labels.items() if name in str(path).lower()]
             out[torch.isin(seg, torch.tensor(inst, dtype=seg.dtype, device=seg.device))] = value
         return out.cpu().numpy()
 
-    table = env.scene["table"] if TASK in ("pick_lift", "approach_pick") else None
+    table = env.scene["table"] if TASK in ("pick_lift", "approach_pick", "approach_stack") else None
+    target = env.scene["target"] if TARGET else None
 
-    def render(ids: list[int], q: np.ndarray, pose: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def render(ids: list[int], q: np.ndarray, pose: np.ndarray, target_pose=None) -> tuple[np.ndarray, np.ndarray]:
         env_ids = torch.tensor(ids, dtype=torch.long, device=dev)
         if table is not None:  # kinematic, per episode: where it stood
             tp = torch.as_tensor(np.stack([slots[i].table_pose for i in ids]), dtype=torch.float32, device=dev)
@@ -203,6 +210,11 @@ def main() -> int:
         pose[:, :3] += origins[env_ids]
         cube.write_root_pose_to_sim(pose, env_ids=env_ids)
         cube.write_root_velocity_to_sim(torch.zeros(len(ids), 6, device=dev), env_ids=env_ids)
+        if target is not None:
+            tp = torch.as_tensor(target_pose, dtype=torch.float32, device=dev).clone()
+            tp[:, :3] += origins[env_ids]
+            target.write_root_pose_to_sim(tp, env_ids=env_ids)
+            target.write_root_velocity_to_sim(torch.zeros(len(ids), 6, device=dev), env_ids=env_ids)
         env.sim.render()
         cam.update(0.0, force_recompute=True)
         out = cam.data.output
@@ -227,11 +239,12 @@ def main() -> int:
             break
         q = np.stack([slots[i].joint_pos[max(slots[i].k, 0)] for i in ids])
         pose = np.stack([slots[i].cube_pose[max(slots[i].k, 0)] for i in ids])
+        tpose = np.stack([slots[i].target_pose[max(slots[i].k, 0)] for i in ids]) if TARGET else None
         t0 = time.perf_counter()
-        rgb, depth = render(ids, q, pose)
+        rgb, depth = render(ids, q, pose, tpose)
         mask = cube_mask(ids) if args.gt_mask else scene_labels(ids) if MASKS else None
         if args.check:
-            rgb2, depth2 = render(ids, q, pose)
+            rgb2, depth2 = render(ids, q, pose, tpose)
             diffs["rgb"].append(np.abs(rgb.astype(int) - rgb2).max(axis=(1, 2, 3)))
             both = np.isfinite(depth) & np.isfinite(depth2)
             diffs["depth"].append(np.where(both, np.abs(depth - depth2), 0).max(axis=(1, 2)))
@@ -259,7 +272,8 @@ def main() -> int:
                     ds.write_render(job.path, job.rows, job.rgb, job.depth)
                     if MASKS:
                         ds.add_render_arrays(job.path, {ds.MASK: job.mask}, attrs={
-                            "source": f"renderer {SEG}: {ds.MASK_TABLE} prims under */table, {ds.MASK_CUBE} */cube"})
+                            "source": f"renderer {SEG}: {ds.MASK_TABLE} prims under */table, {ds.MASK_CUBE} */cube"
+                                      + (f", {ds.MASK_TARGET} */target" if TARGET else "")})
                 if len(videos) < args.video and not job.gt_mask:
                     videos.append(write_video(job, meta["phases"]))
                 t_write += time.perf_counter() - t0

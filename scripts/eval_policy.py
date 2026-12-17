@@ -5,7 +5,9 @@ Pick and lift: the real robot's camera (``wrist_camera.D435I``), the table where
 when the cube has been 25 cm up for 2 s, falls, or at ``--max-time`` (default 30 s); success: still up at the end.
 Approach and pick: the same, from about a metre away (default 45 s); the policy sees the true masks of the table and
 the cube (the renderer's segmentation; ``--mask-noise``: with the training's noise, as the real detector's), and
-each episode also reports how close the base's footprint came to the table edge.
+each episode also reports how close the base's footprint came to the table edge. Approach and stack: the same with
+the red cube's mask too (default 60 s); over when the green cube rests on the red one and the gripper has been open
+for 1 s (``rollout.StackJudge``); success: still on it at the end.
 
     OMNI_KIT_ACCEPT_EULA=YES python scripts/eval_policy.py --headless --run outputs/fm/v1_100ep --ckpt 10000 100000
     OMNI_KIT_ACCEPT_EULA=YES python scripts/eval_policy.py --headless --run outputs/fm/v1_100ep --ckpt 100000 \\
@@ -82,7 +84,7 @@ if TASK == "pick_lift":
     from steve_il.envs.pick_lift_env_cfg import VIDEO_SIZE, VIDEO_VIEWS, place_video_cameras, with_video_cameras  # noqa: E402
 
     CAM_MODEL = wcam.D435I
-elif TASK == "approach_pick":
+elif TASK in ("approach_pick", "approach_stack"):
     from steve_il.envs import pick_lift_scene as pls  # noqa: E402
     from steve_il.envs.approach_pick_env_cfg import (  # noqa: E402
         VIDEO_SIZE,
@@ -103,6 +105,8 @@ else:
     CAM_MODEL = None
 TASK_DEF = tasks.get(TASK)
 MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0}.get(TASK, 60.0)
+APPROACH = TASK in ("approach_pick", "approach_stack")  # the base drives up: report its closest approach
+STACK = TASK == "approach_stack"
 
 
 def checkpoints(run: Path, which: list[str]) -> list[Path]:
@@ -131,7 +135,7 @@ class Evaluator:
         labels = self.cam.data.info[SEG]["idToLabels"]
         seg = self.cam.data.output[SEG][..., 0]
         out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
-        for name, value in (("/table", ds.MASK_TABLE), ("/cube", ds.MASK_CUBE)):
+        for name, value in (("/table", ds.MASK_TABLE), ("/cube", ds.MASK_CUBE), ("/target", ds.MASK_TARGET)):
             inst = [int(i) for i, path in labels.items() if name in str(path).lower()]
             out[torch.isin(seg, torch.tensor(inst, dtype=seg.dtype, device=seg.device))] = value
         return out
@@ -142,11 +146,11 @@ class Evaluator:
         depth = pdata.depth_mm_tensor(pdata.center_crop(out["distance_to_image_plane"][..., 0], self.crop, h_axis=-2))
         if self.min_depth_mm:
             depth = torch.where(depth < self.min_depth_mm, torch.zeros_like(depth), depth)
-        if self.image_mode == "masks":
+        if self.image_mode in pdata.MASK_MODES:
             mask = pdata.center_crop(self.scene_labels(), self.crop, h_axis=-2)
             if args.mask_noise:
-                mask, depth = pdata.mask_noise(mask, depth)
-            image = pdata.mask_image_tensor(mask, depth)
+                mask, depth = pdata.mask_noise(mask, depth, target=self.image_mode == "masks_target")
+            image = pdata.masks_tensor(self.image_mode, mask, depth)
         else:
             image = pdata.image_tensor(pdata.center_crop(out["rgb"][..., :3], self.crop, h_axis=-3), depth)
         p = {k: v.cpu().numpy() for k, v in obs["policy"].items()}
@@ -177,7 +181,7 @@ class Evaluator:
         stage = ["settle"] * len(seeds) + ["idle"] * (N - len(seeds))
         left = [SETTLE_STEPS] * N
         queue = [rollout.ActionQueue(policy.cfg.n_action_steps) for _ in range(N)]
-        driver = [rollout.GripperDriver(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0) if LIFT_TASK else None)
+        driver = [rollout.GripperDriver(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0) if LIFT_TASK or STACK else None)
                   for _ in range(N)]
         judge: list[rollout.Judge | None] = [None] * N
         hist = [deque(maxlen=To) for _ in range(N)]
@@ -239,7 +243,9 @@ class Evaluator:
                         w.append_data(self.frame(i, seeds[i], stage[i], judge[i], closed[i], chunks[i]))
 
             cube = obs["privileged"]["cube_pose"].cpu().numpy().astype(float)
-            if TASK == "approach_pick":
+            target = obs["privileged"]["target_pose"].cpu().numpy().astype(float) if STACK else None
+            tgt = (lambda i: (target[i],)) if STACK else (lambda i: ())
+            if APPROACH:
                 base = obs["privileged"]["base_pose"].cpu().numpy().astype(float)
                 for i in range(N):
                     if stage[i] in ("run", "final"):
@@ -251,16 +257,18 @@ class Evaluator:
                         stage[i] = "run"
                         queue[i].reset(obs["policy"]["arm_joint_pos"][i].cpu().numpy())
                         judge[i] = (rollout.LiftJudge(cube[i, 2], pls.LIFT_SUCCESS, MAX_TIME) if LIFT_TASK
+                                    else rollout.StackJudge(cube[i, 2], MAX_TIME) if STACK
                                     else rollout.Judge(cube[i, 2], MAX_TIME))
                 elif stage[i] == "run":
-                    if judge[i].update(cube[i], closed[i]):
+                    if judge[i].update(cube[i], closed[i], *tgt(i)):
                         stage[i], left[i] = "final", FINAL_STEPS
                 elif stage[i] == "final":
                     left[i] -= 1
                     if left[i] == 0:
                         stage[i] = "done"
-                        results[i] = dict(seed=seeds[i], chunks=chunks[i], **judge[i].result(cube[i], closed[i]))
-                        if TASK == "approach_pick":
+                        results[i] = dict(seed=seeds[i], chunks=chunks[i],
+                                          **judge[i].result(cube[i], closed[i], *tgt(i)))
+                        if APPROACH:
                             results[i]["min_gap"] = float(min_gap[i])
         return [results[i] for i in range(len(seeds))]
 
@@ -288,7 +296,7 @@ class Evaluator:
 def main() -> int:
     ckpts = checkpoints(args.run, args.ckpt)
     run_cfg = json.loads((args.run / "run.json").read_text())["config"]
-    data_types = (*wcam.DATA_TYPES, SEG) if run_cfg.get("image_mode") == "masks" else wcam.DATA_TYPES
+    data_types = (*wcam.DATA_TYPES, SEG) if run_cfg.get("image_mode") in pdata.MASK_MODES else wcam.DATA_TYPES
     cfg = with_wrist_camera(TASK_DEF.env_cfg(), camera=CAM_MODEL, data_types=data_types)
     if args.video:
         cfg = with_video_cameras(cfg)
@@ -341,7 +349,7 @@ def main() -> int:
             "sampling_ms_per_chunk": 1000 * t["inference"] / max(1, t["chunks"]),
             "wall_s": wall, "flow_steps": args.flow_steps or policy.cfg.flow_steps,
         }
-        if TASK == "approach_pick":
+        if APPROACH:
             gaps = [r["min_gap"] for r in results]
             summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps))}
         (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}.json").write_text(

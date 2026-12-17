@@ -147,3 +147,46 @@ class LiftJudge:
         return dict(success=bool(lift >= self.lift_success), lifted=lift, reason=self.over, time=self.t,
                     picked=self.t_picked is not None, t_picked=self.t_picked, max_lift=self.max_lift,
                     place_err=float("nan"), yaw_err=float("nan"))
+
+
+class StackJudge:
+    """Approach and stack: over when the green cube rests squarely on the red one (``approach_stack_scene.stacked``)
+    and the gripper has been open for ``RELEASE_TIME`` (``stacked``), when it has fallen ``cube_start_z`` - 10 cm or
+    lower (off the table: ``dropped``), or at ``max_time``; success: stacked at the end (after the final settle) with
+    the gripper open. ``update`` and ``result`` also take the red cube's pose."""
+
+    def __init__(self, cube_start_z: float, max_time: float = 60.0):
+        self.cube_start_z, self.max_time = cube_start_z, max_time
+        self.t, self.open_for, self.max_lift = 0.0, 0.0, 0.0
+        self.t_picked: float | None = None
+        self.t_placed: float | None = None
+        self.over: str | None = None
+
+    def update(self, cube_pose, gripper_closed: bool, target_pose=None, dt: float = pdata.POLICY_DT) -> str | None:
+        from steve_il.envs import approach_stack_scene as ass
+
+        self.t += dt
+        lift = float(cube_pose[2] - self.cube_start_z)
+        self.max_lift = max(self.max_lift, lift)
+        if self.t_picked is None and lift >= LIFTED:
+            self.t_picked = self.t
+        on = ass.stacked(ass.stack_errors(cube_pose, target_pose))
+        self.open_for = self.open_for + dt if (on and not gripper_closed) else 0.0
+        if on and self.t_placed is None and not gripper_closed:
+            self.t_placed = self.t
+        if on and self.open_for >= RELEASE_TIME - 1e-9:
+            self.over = "stacked"
+        elif lift < -0.1:
+            self.over = "dropped"
+        elif self.t >= self.max_time - 1e-9:
+            self.over = "timeout"
+        return self.over
+
+    def result(self, cube_pose, gripper_closed: bool, target_pose=None) -> dict:
+        from steve_il.envs import approach_stack_scene as ass
+
+        r = ass.stack_errors(cube_pose, target_pose)
+        r.update(success=bool(ass.stacked(r) and not gripper_closed), reason=self.over, time=self.t,
+                 picked=self.t_picked is not None, t_picked=self.t_picked, t_placed=self.t_placed,
+                 max_lift=self.max_lift, place_err=r["stack_err"], yaw_err=r["stack_yaw_err"])
+        return r
