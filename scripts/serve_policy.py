@@ -1,9 +1,18 @@
-"""Serve a trained pick-lift policy to the real robot (``real/policy_bridge.py`` runs there and connects).
+"""Serve a trained pick-lift or approach-pick policy to the real robot (``real/policy_bridge.py`` runs there and
+connects).
 
     $PY scripts/serve_policy.py --run outputs/fm/pick_lift_v1 --ckpt 100000        # listens on 127.0.0.1:5555
+    $PY scripts/serve_policy.py --run outputs/fm/approach_pick_v1 --ckpt 100000    # + Grounding DINO, SAM 2
     ssh -R 5555:127.0.0.1:5555 steve ...                                            # the robot reaches it
 
-No Isaac Sim. Per request (``real/wire.py``) the bridge sends the last ``obs_horizon`` observations at 10 Hz: the
+No Isaac Sim.
+
+approach_pick (``policy.serve``): messages with a ``kind``: ``reset`` (a new run; answered ``ready``), ``frame``
+(every 10 Hz frame: ``index``, ``jpeg`` 640 x 480, ``depth_mm`` 128 x 96, ``arm_q``, ``gripper_reading``, ``odom``;
+not answered), ``act`` (answered with the chunk: ``arm``, ``closed``, ``twist`` [m/s, m/s, rad/s], the frames and
+masks it saw). Messages that wait are read together; the newest waiting frame is masked after each batch.
+
+pick_lift: per request (``real/wire.py``) the bridge sends the last ``obs_horizon`` observations at 10 Hz: the
 wrist camera's colour (uint8 RGB) and aligned depth (uint16 mm, 0 = none) already resized to the policy's camera
 (``wrist_camera.D435I``, 128 x 96), the arm joints [rad] and the real gripper's reading [rad]. The server turns them
 into what the policy was trained on, as in simulation: the gripper reading into the simulated finger angle
@@ -13,6 +22,7 @@ targets [n, 6] and gripper closed [n] (bool).
 """
 
 import argparse
+import select
 import socket
 import sys
 import time
@@ -54,19 +64,57 @@ def prepare(policy: FlowMatchingPolicy, msg: dict, dev) -> tuple[torch.Tensor, t
     return images, torch.as_tensor(low, device=dev)[None], arm_q[-1]
 
 
+def serve_approach(conn: socket.socket, session) -> None:
+    """approach_pick: until the bridge disconnects."""
+    while True:
+        batch = [wire.recv(conn)]
+        while select.select([conn], [], [], 0)[0]:  # everything that waits (frames while the policy thought)
+            batch.append(wire.recv(conn))
+        for msg in batch:
+            kind = str(msg["kind"])
+            if kind == "reset":
+                session.reset()
+                wire.send(conn, kind="ready")
+                print("reset", flush=True)
+            elif kind == "frame":
+                session.add_frame(msg)
+            elif kind == "act":
+                try:
+                    ans = session.act()
+                except Exception as e:  # the bridge stops the robot on an error answer
+                    wire.send(conn, kind="error", message=f"{type(e).__name__}: {e}")
+                    print(f"act failed: {e}", flush=True)
+                    continue
+                wire.send(conn, kind="chunk", **ans)
+                print(f"chunk from frames {ans['frames'].tolist()}: {float(ans['ms']):.0f} ms (mask "
+                      f"{float(ans['mask_ms']):.0f} ms), cube {int(ans['cube_state'])} table {int(ans['table_state'])}, "
+                      f"twist {np.round(ans['twist'][0], 3).tolist()}, closed {ans['closed'].astype(int).tolist()}, "
+                      f"{int(ans['skipped'])} frames skipped so far", flush=True)
+            else:
+                raise ValueError(f"unknown message kind {kind!r}")
+        session.mask_newest()
+
+
 def main() -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(args.run / f"ckpt_{args.ckpt:06d}.pt", map_location=dev, weights_only=True)
     policy = FlowMatchingPolicy.from_checkpoint(ckpt).to(dev).eval()
     cfg = policy.cfg
-    if cfg.task != "pick_lift":
+    if cfg.task not in ("pick_lift", "approach_pick"):
         raise SystemExit(f"{args.run}: a {cfg.task} policy")
     gen = torch.Generator(device=dev).manual_seed(args.seed)
-    print(f"policy {args.run.name} step {args.ckpt}: crop {cfg.crop}, obs {cfg.obs_horizon}, executes "
-          f"{cfg.n_action_steps} of {cfg.horizon}", flush=True)
+    print(f"policy {args.run.name} step {args.ckpt}: {cfg.task}, {cfg.image_mode}, crop {cfg.crop}, obs "
+          f"{cfg.obs_horizon}, executes {cfg.n_action_steps} of {cfg.horizon}", flush=True)
     h, w = pdata.crop_hw(cfg.crop)  # warm-up (the first call takes ~1 s)
-    policy.sample(torch.zeros(1, cfg.obs_horizon, 4, h, w, device=dev),
+    policy.sample(torch.zeros(1, cfg.obs_horizon, pdata.IMAGE_MODES[cfg.image_mode], h, w, device=dev),
                   torch.zeros(1, cfg.obs_horizon, pdata.LOWDIM_DIM, device=dev), generator=gen)
+    session = None
+    if cfg.task == "approach_pick":
+        from steve_il.perception.scene_masks import SceneMasker
+        from steve_il.policy.serve import ApproachSession
+
+        session = ApproachSession(policy, SceneMasker.load(str(dev)), dev, generator=gen, flow_steps=args.flow_steps)
+        print("Grounding DINO + SAM 2 loaded", flush=True)
     srv = socket.create_server(("127.0.0.1", args.port))
     while True:
         print(f"waiting on 127.0.0.1:{args.port}", flush=True)
@@ -74,6 +122,8 @@ def main() -> None:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         print("bridge connected", flush=True)
         try:
+            if session is not None:
+                serve_approach(conn, session)
             while True:
                 msg = wire.recv(conn)
                 t0 = time.perf_counter()

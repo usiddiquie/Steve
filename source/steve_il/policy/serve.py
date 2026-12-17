@@ -1,0 +1,132 @@
+"""The approach_pick policy on the real robot, server side (``scripts/serve_policy.py``): wrist frames in, chunks out.
+No sockets here (and no Isaac): the script feeds it the bridge's messages (``real/wire.py``).
+
+The bridge streams every 10 Hz frame, also while the arm and the base move: the colour image as JPEG (640 x 480;
+the masks are made at full resolution), the depth aligned to it already shrunk to the policy's 128 x 96, and the
+robot's state at that moment (arm joints, gripper reading, the wheel odometry's body twist). Each frame goes
+through ``SceneMasker`` (Grounding DINO + SAM 2 track the cube and the table frame by frame). When frames come
+faster than they are masked (the detector searching, ~0.3 s a frame) only the newest waiting frame is masked and the
+older ones are skipped (SAM 2 copes with gaps), so the lag never grows.
+
+``act``: the policy's chunk from the two newest masked frames (``obs_horizon``; the first repeated at the start), as
+in simulation (``scripts/eval_policy.py``): masks + depth -> ``data.mask_image_tensor`` (centre crop, depth nearer than
+the camera's range dropped), low-dim = arm joints, the gripper reading as the simulated finger angle, base pose zero,
+odometry twist. Answer: absolute arm joint targets, gripper closed, base twist [m/s, m/s, rad/s] (the policy's
+normalised twist x ``SIM_MAX_SPEED``, scaled down as a whole to ``APPROACH_SPEED``: the collection's speed limit).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from steve_il.envs import approach_pick_scene as aps
+from steve_il.robots import base_limits as lim
+from steve_il.robots import gripper as grip
+
+from . import data as pdata
+
+
+def base_twist(action_base: np.ndarray, max_speed=aps.APPROACH_SPEED) -> np.ndarray:
+    """The policy's normalised base actions [..., 3] -> body twist [m/s, m/s, rad/s]: clipped to +-1, times
+    ``SIM_MAX_SPEED``, then scaled down as a whole (the direction kept) to within ``max_speed``."""
+    t = np.clip(np.asarray(action_base, dtype=np.float64), -1, 1) * np.asarray(lim.SIM_MAX_SPEED)
+    over = np.abs(t) / np.asarray(max_speed, dtype=np.float64)
+    return t / np.maximum(1.0, over.max(axis=-1, keepdims=True))
+
+
+def decode_jpeg(data: np.ndarray) -> np.ndarray:
+    import cv2
+
+    bgr = cv2.imdecode(np.asarray(data, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError("not a JPEG image")
+    return bgr[..., ::-1].copy()
+
+
+@dataclass
+class Frame:
+    index: int
+    depth_mm: np.ndarray  # [96, 128] uint16
+    arm_q: np.ndarray  # [6]
+    gripper_reading: float  # [rad] the real gripper's joint
+    odom: np.ndarray  # [3] body twist (vx, vy, wz) from the wheel odometry
+    jpeg: np.ndarray | None = None  # dropped once masked
+    labels: np.ndarray | None = None  # [96, 128] uint8, once masked
+    states: dict | None = None  # the trackers' states (tracker.SEARCHING / DETECTED / TRACKED)
+
+
+class ApproachSession:
+    """One robot run: ``reset``, then ``add_frame`` per frame and ``act`` when the bridge wants a chunk."""
+
+    def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
+                 flow_steps: int | None = None, decode=decode_jpeg):
+        self.policy, self.masker, self.dev = policy, masker, device
+        self.gen, self.flow_steps, self.decode = generator, flow_steps, decode
+        self.reset()
+
+    def reset(self) -> None:
+        self.masker.reset()
+        self.waiting: list[Frame] = []  # received, not masked yet (oldest first)
+        self.masked: list[Frame] = []  # the newest obs_horizon masked frames
+        self.skipped = 0  # frames never masked (the masker behind)
+        self.mask_ms = 0.0
+
+    def add_frame(self, msg: dict) -> None:
+        f = Frame(int(msg["index"]), np.asarray(msg["depth_mm"]), np.asarray(msg["arm_q"], np.float64),
+                  float(msg["gripper_reading"]), np.asarray(msg["odom"], np.float64), jpeg=msg["jpeg"])
+        if self.masked and f.index <= self.masked[-1].index or self.waiting and f.index <= self.waiting[-1].index:
+            raise ValueError(f"frame {f.index} after a newer one")
+        self.waiting.append(f)
+
+    def mask_newest(self) -> bool:
+        """Masks the newest waiting frame (the older waiting ones are skipped); False if none waits."""
+        if not self.waiting:
+            return False
+        f, self.skipped = self.waiting[-1], self.skipped + len(self.waiting) - 1
+        self.waiting = []
+        t0 = time.perf_counter()
+        _, f.labels, f.states = self.masker.step(self.decode(f.jpeg))
+        self.mask_ms = (time.perf_counter() - t0) * 1000
+        f.jpeg = None
+        self.masked = (self.masked + [f])[-self.policy.cfg.obs_horizon:]
+        return True
+
+    def observation(self) -> tuple[torch.Tensor, torch.Tensor, list[Frame]]:
+        """Images [1, To, 3, h, w] and low-dim [1, To, LOWDIM_DIM] of the newest masked frames (the first repeated
+        while there are fewer), and those frames."""
+        cfg = self.policy.cfg
+        if not self.masked:
+            raise RuntimeError("no frame masked yet")
+        frames = [self.masked[0]] * (cfg.obs_horizon - len(self.masked)) + self.masked
+        mask = torch.as_tensor(np.stack([f.labels for f in frames]), device=self.dev)
+        depth = torch.as_tensor(np.stack([f.depth_mm for f in frames]).astype(np.int32), device=self.dev)
+        if cfg.min_depth_mm:
+            depth = torch.where(depth < cfg.min_depth_mm, torch.zeros_like(depth), depth)
+        mask, depth = pdata.center_crop(mask, cfg.crop, h_axis=-2), pdata.center_crop(depth, cfg.crop, h_axis=-2)
+        images = pdata.mask_image_tensor(mask, depth)[None]
+        arm_q = np.stack([f.arm_q for f in frames]).astype(np.float32)
+        finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)
+        low = pdata.lowdim_obs(arm_q, finger, np.zeros((len(frames), 3), np.float32),
+                               np.stack([f.odom for f in frames]).astype(np.float32))
+        return images, torch.as_tensor(low, device=self.dev)[None], frames
+
+    def act(self) -> dict:
+        """The chunk's ``n_action_steps`` steps from the newest masked frames (masks the newest waiting one first)."""
+        self.mask_newest()
+        t0 = time.perf_counter()
+        images, low, frames = self.observation()
+        cfg = self.policy.cfg
+        with torch.no_grad():
+            chunk = self.policy.sample(images, low, steps=self.flow_steps, generator=self.gen)[0].float().cpu().numpy()
+        chunk = pdata.absolute(chunk, frames[-1].arm_q.astype(np.float32))[: cfg.n_action_steps]
+        last = frames[-1]
+        return {"arm": chunk[:, pdata.ARM].astype(np.float64), "closed": chunk[:, pdata.GRIPPER] > 0.5,
+                "twist": base_twist(chunk[:, pdata.BASE]), "frames": np.array([f.index for f in frames]),
+                "labels": np.stack([f.labels for f in frames]),
+                "cube_state": np.int64(last.states["cube"]), "table_state": np.int64(last.states["table"]),
+                "skipped": np.int64(self.skipped), "mask_ms": np.float64(self.mask_ms),
+                "ms": np.float64((time.perf_counter() - t0) * 1000)}
