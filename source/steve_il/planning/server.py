@@ -3,7 +3,8 @@
 ``whole_body_pick_place`` -> ``WholeBodyPickPlaceController`` (clients ``WholeBodyPickPlaceClient``, ``ExpertPool``),
 ``pick_lift`` -> ``WholeBodyPickController`` with the base held still and the lift of ``envs.pick_lift_scene``
 (``PickLiftClient``, ``ExpertPool(client_cls=PickLiftClient)``), ``approach_pick`` -> ``ApproachPickController``
-(drive up to the table, then the pick-and-lift expert; ``ApproachPickClient``).
+(drive up to the table, then the pick-and-lift expert; ``ApproachPickClient``), ``approach_stack`` ->
+``ApproachStackController`` (drive up, pick the green cube, put it on the red one; ``ApproachStackClient``).
 
 Started by the client (never by hand); one client per server. The server builds ``n`` independent controllers of
 its kind (one per simulated env it serves). Protocol over a ``multiprocessing.connection`` Unix socket; the client
@@ -69,6 +70,17 @@ def _approach_pick():
     return ctrl
 
 
+def _approach_stack():
+    from steve_il.envs import approach_pick_scene as aps
+    from steve_il.planning.approach_stack import ApproachStackController
+    from steve_il.planning.whole_body_mpc import WholeBodyMpc
+    from steve_il.robots import base_limits as lim
+
+    ctrl = ApproachStackController(WholeBodyMpc(base_velocity_scale=lim.plan_velocity_scale(aps.APPROACH_SPEED)))
+    ctrl.tcp_pose = ctrl.mpc.tcp_pose
+    return ctrl
+
+
 class _Echo:
     """For tests (no cuRobo): ``reset`` remembers its arguments, ``act`` returns them with its own; an ``act`` whose
     first argument starts with a negative number kills the process, as a crashed CUDA context would."""
@@ -92,6 +104,7 @@ KINDS = {
     "whole_body_pick_place": (_whole_body_pick_place, frozenset({"reset", "act", "tcp_pose"})),
     "pick_lift": (_pick_lift, frozenset({"reset", "act", "tcp_pose"})),
     "approach_pick": (_approach_pick, frozenset({"reset", "act", "tcp_pose"})),
+    "approach_stack": (_approach_stack, frozenset({"reset", "act", "tcp_pose"})),
     "echo": (_Echo, frozenset({"reset", "act"})),
 }
 

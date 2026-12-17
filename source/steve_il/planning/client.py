@@ -225,6 +225,34 @@ class ApproachPickClient(WholeBodyPickClient):
                                                               close_time))
 
 
+def _approach_stack_reset_args(prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, stop, target: Prim,
+                               close_time: float | None = None) -> tuple:
+    return (prims, cube, tuple(float(v) for v in base_xy_yaw), np.asarray(arm_q, dtype=float), float(support_z),
+            tuple(float(v) for v in stop), target, close_time)
+
+
+def _approach_stack_act_args(base_xy_yaw, arm_q, cube_pose, target_pose) -> tuple:
+    return (np.asarray(base_xy_yaw, dtype=float), np.asarray(arm_q, dtype=float), np.asarray(cube_pose, dtype=float),
+            np.asarray(target_pose, dtype=float))
+
+
+class ApproachStackClient(WholeBodyPickClient):
+    """The approach-and-stack expert (``server._approach_stack``): drive up, pick the green cube, put it on the red
+    one. ``act`` needs the measured cube and target poses."""
+
+    KIND = "approach_stack"
+    reset_args = staticmethod(_approach_stack_reset_args)
+    act_args = staticmethod(_approach_stack_act_args)
+
+    def reset(self, prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, stop, target: Prim,
+              close_time: float | None = None) -> np.ndarray:
+        return self._call("reset", *_approach_stack_reset_args(prims, cube, base_xy_yaw, arm_q, support_z, stop, target,
+                                                               close_time))
+
+    def act(self, base_xy_yaw, arm_q, cube_pose, target_pose):
+        return self._call("act", *_approach_stack_act_args(base_xy_yaw, arm_q, cube_pose, target_pose))
+
+
 class WholeBodyPickPlaceClient(_ServerClient):
     """``WholeBodyPickPlaceController`` (pick, carry, place) in the server process."""
 
