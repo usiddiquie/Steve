@@ -5,6 +5,7 @@ through ``ssh -R 5555:127.0.0.1:5555 steve``) masks the wrist images and runs th
 
     python3 approach_bridge.py --dry                  # stream frames, ask the policy, print; nothing moves
     python3 approach_bridge.py --log RUN_DIR          # the real thing: arm in the look pose (ARM_LOOK)
+    python3 approach_bridge.py --stack --log RUN_DIR  # approach_stack: put the green cube on the red one
 
 Runs on the robot (ROS 2 Humble, rclpy, numpy, cv2; no torch), next to ``wire.py`` and ``kinematics.py``. The ROS
 callbacks run in a background thread, so three things go on at once:
@@ -19,7 +20,9 @@ callbacks run in a background thread, so three things go on at once:
   trajectory and the base twists at once -> act ... The arm stops briefly between chunks (as in pick_lift).
 
 The base stops for good once the gripper is told to close (the expert picks standing still). Gripper, table floor and
-lift stop: as ``policy_bridge.py`` (pick_lift).
+lift stop: as ``policy_bridge.py`` (pick_lift). ``--stack``: no lift stop (the expert lifts only 10 cm before it
+places); the run ends once the gripper, having held the cube (its reading in ``HOLDING``), opens again and the TCP is
+``RELEASE_UP`` above where it opened (the expert retreats 10 cm); the joint range is the stacking demos'.
 
 Safety (stops at once: the arm's trajectory cancelled, the base at zero):
 * the arm must start within ``START_TOL`` of ``ARM_LOOK`` on every joint, the gripper open;
@@ -65,6 +68,11 @@ START_TOL = 0.02
 # (1.7 M rows) plus 0.1 (638 rows fall outside; one demo's lift straightens the elbow through 0 and is left out)
 MIN_FROM_LOOK = np.array([-0.56, -0.41, -1.74, -1.16, -1.34, -1.06])
 MAX_FROM_LOOK = np.array([1.21, 1.54, 1.05, 1.62, 0.36, 1.61])
+# --stack: from the 2999 demos of data/approach_stack_v1: the 0.5 / 99.5 percentiles of each demo's extremes + 0.15
+# (98.4% of the demos stay inside; a few flip a wrist, up to +3.4). The last joint turns up to 2.5 for the place
+STACK_MIN_FROM_LOOK = np.array([-0.61, -0.29, -0.6, -0.74, -1.21, -2.32])
+STACK_MAX_FROM_LOOK = np.array([1.15, 1.38, 0.85, 0.81, 0.39, 2.67])
+RELEASE_UP = 0.08  # [m] --stack: done once the TCP is this far above where the gripper let go
 MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
 APPROACH_SPEED = np.array([0.25, 0.25, 0.5])  # [m/s, m/s, rad/s] Steve_il approach_pick_scene.APPROACH_SPEED
 HOLD = 0.3  # [s] the last twist held after a chunk while the next one is on its way
@@ -87,7 +95,8 @@ p.add_argument('--server-timeout', type=float, default=3.0, help='[s]')
 p.add_argument('--port', type=int, default=5555)
 p.add_argument('--table-z', type=float, default=0.717, help='[m] table top in base_link (twin check 2026-12-15)')
 p.add_argument('--clearance', type=float, default=0.020, help='[m] lowest TCP height above the table top')
-p.add_argument('--lift', type=float, default=0.10, help='[m] stop once the held cube is this far up')
+p.add_argument('--lift', type=float, default=0.10, help='[m] stop once the held cube is this far up (not --stack)')
+p.add_argument('--stack', action='store_true', help='an approach_stack policy (see above)')
 args = p.parse_args()
 
 rclpy.init()
@@ -271,9 +280,10 @@ def lifted(z_close):
 
 def check(targets, twists, q_now):
     prev = q_now
+    lo, hi = (STACK_MIN_FROM_LOOK, STACK_MAX_FROM_LOOK) if args.stack else (MIN_FROM_LOOK, MAX_FROM_LOOK)
     for k, q in enumerate(targets):
         d = q - np.array(ARM_LOOK)
-        out = (d < MIN_FROM_LOOK) | (d > MAX_FROM_LOOK)
+        out = (d < lo) | (d > hi)
         if out.any():
             j = int(np.argmax(out))
             return f'step {k}: joint {j} target {d[j]:+.2f} rad from the look pose, outside the demos\' range'
@@ -367,6 +377,7 @@ def main():
     with lock:
         S['streaming'] = True
     t0, step, closed, z_close, chunks, why = time.monotonic(), 0, False, None, 0, None
+    grip_state = {'held': False, 'z_open': None}  # --stack: the cube was held; where the gripper let go
     while S['frame'] < 1 and time.monotonic() - t0 < 2:
         time.sleep(0.01)
     try:
@@ -409,6 +420,8 @@ def main():
                         S['base_locked'] = True
                 gripper_goal(closed)
                 z_close = tcp_z(q_now) if closed else None
+                if not closed and grip_state['held']:
+                    grip_state['z_open'] = tcp_z(q_now)  # let go of the cube (on the red one, if all went well)
                 print('  gripper', 'close (base stopped)' if closed else 'open', flush=True)
 
             def stop_when():
@@ -416,8 +429,13 @@ def main():
                     return S['error']
                 if driven() > args.max_drive:
                     return f'drove {driven():.2f} m (--max-drive {args.max_drive})'
-                if lifted(z_close):
-                    return 'lifted'
+                if not args.stack:
+                    return 'lifted' if lifted(z_close) else None
+                q, g = joints()
+                if closed and HOLDING[0] < g < HOLDING[1]:
+                    grip_state['held'] = True
+                if grip_state['z_open'] is not None and tcp_z(q) - grip_state['z_open'] >= RELEASE_UP:
+                    return 'placed'
                 return None
             why = execute(targets, twists, q_now, stop_when) or stop_when()
             if why:
@@ -441,6 +459,8 @@ def main():
                 time.sleep(0.02)
         if why == 'lifted':
             print(f'lifted: the cube {args.lift:.2f} m up, gripper reading {joints()[1]:.3f}; done', flush=True)
+        elif why == 'placed':
+            print(f'placed: the gripper let go and the arm is {RELEASE_UP:.2f} m up; done', flush=True)
         else:
             print('STOP:', why, flush=True)
         sock.close()
