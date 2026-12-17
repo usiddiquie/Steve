@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Run the approach-and-pick policy on the real robot: the robot ~1 m from the table drives up, stops, picks the
+cube and lifts it. The policy server (``scripts/serve_policy.py`` with an approach_pick run, on the workstation, reached
+through ``ssh -R 5555:127.0.0.1:5555 steve``) masks the wrist images and runs the policy.
+
+    python3 approach_bridge.py --dry                  # stream frames, ask the policy, print; nothing moves
+    python3 approach_bridge.py --log RUN_DIR          # the real thing: arm in the look pose (ARM_LOOK)
+
+Runs on the robot (ROS 2 Humble, rclpy, numpy, cv2; no torch), next to ``wire.py`` and ``kinematics.py``. The ROS
+callbacks run in a background thread, so three things go on at once:
+
+* frames: every 0.1 s the newest colour image (640 x 480, JPEG) and the depth aligned to it (shrunk to 128 x 96,
+  nearest), with the arm joints, the gripper reading and the /odom twist (base_link frame) of that moment, go to the
+  server; it masks every frame (SAM 2 tracks the cube and the table from frame to frame), also while the robot moves;
+* /cmd_vel at 20 Hz: the running chunk's twist of the current 0.1 s step; after the chunk's last step that twist is
+  held for ``HOLD`` s (in simulation time stands still while the policy thinks; the next chunk usually comes in
+  0.1-0.4 s), then zero. The base driver stops by itself 0.2 s after the last /cmd_vel (``cmd_timeout``);
+* the main loop: act -> chunk (``n_action_steps`` steps of 0.1 s: arm targets, gripper, base twist) -> one arm
+  trajectory and the base twists at once -> act ... The arm stops briefly between chunks (as in pick_lift).
+
+The base stops for good once the gripper is told to close (the expert picks standing still). Gripper, table floor and
+lift stop: as ``policy_bridge.py`` (pick_lift).
+
+Safety (stops at once: the arm's trajectory cancelled, the base at zero):
+* the arm must start within ``START_TOL`` of ``ARM_LOOK`` on every joint, the gripper open;
+* every arm target within the demos' range around ``ARM_LOOK`` (``MIN_FROM_LOOK`` .. ``MAX_FROM_LOOK``) and within
+  ``MAX_STEP`` of the one before; every twist within ``APPROACH_SPEED`` (+5%);
+* the base at most ``--max-drive`` from where it started (odometry); /odom and the camera must keep coming;
+* a server error or no answer within ``--server-timeout``; at most ``--max-time`` seconds; Ctrl-C.
+The real base's laser scanners also safety-stop it close to the table (the policy was trained to stop 22 cm short).
+Run it with someone at the E-stop and the teach pendant's speed slider low for the first runs.
+"""
+import argparse
+import json
+import os
+import socket
+import sys
+import threading
+import time
+
+import cv2
+import numpy as np
+import rclpy
+from builtin_interfaces.msg import Duration
+from control_msgs.action import FollowJointTrajectory, GripperCommand
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+from rclpy.action import ActionClient
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import Image, JointState
+from std_msgs.msg import String
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wire  # noqa: E402
+from kinematics import Chain  # noqa: E402
+
+NAMES = ['ur5eshoulder_pan_joint', 'ur5eshoulder_lift_joint', 'ur5eelbow_joint',
+         'ur5ewrist_1_joint', 'ur5ewrist_2_joint', 'ur5ewrist_3_joint']
+GRIPPER_JOINT = 'robotiq_85_left_knuckle_joint'
+ARM_LOOK = [-2.215, -2.174, 1.830, -2.177, -1.019, -0.351]  # Steve_il approach_pick_scene.ARM_LOOK
+START_TOL = 0.02
+# [rad] per joint, target - ARM_LOOK: the 0.01 / 99.99 percentiles of the 3000 demos of data/approach_pick_v1
+# (1.7 M rows) plus 0.1 (638 rows fall outside; one demo's lift straightens the elbow through 0 and is left out)
+MIN_FROM_LOOK = np.array([-0.56, -0.41, -1.74, -1.16, -1.34, -1.06])
+MAX_FROM_LOOK = np.array([1.21, 1.54, 1.05, 1.62, 0.36, 1.61])
+MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
+APPROACH_SPEED = np.array([0.25, 0.25, 0.5])  # [m/s, m/s, rad/s] Steve_il approach_pick_scene.APPROACH_SPEED
+HOLD = 0.3  # [s] the last twist held after a chunk while the next one is on its way
+DT = 0.1
+IMAGE = (640, 480)  # sent to the server (masks at full resolution)
+SIZE = (128, 96)  # the policy's depth, Steve_il wrist_camera.D435I
+JPEG_QUALITY = 90
+CLOSED, FORCE = 0.7929, 20.0
+HOLDING = (0.15, 0.65)  # [rad] gripper reading when closed on something (empty: 0.712; the 5 cm cube: 0.32)
+OPEN_MAX = 0.1  # [rad] gripper reading at the start: open
+STALE = 0.5  # [s] camera images / odometry older than this: stop
+CAM = '/gripper_camera/camera'
+
+p = argparse.ArgumentParser()
+p.add_argument('--dry', action='store_true', help='stream and ask, move nothing (no /cmd_vel either)')
+p.add_argument('--log', default=None, help='save every frame (JPEG + state) and every chunk here')
+p.add_argument('--max-time', type=float, default=60.0)
+p.add_argument('--max-drive', type=float, default=1.3, help='[m] farthest the base may get from where it started')
+p.add_argument('--server-timeout', type=float, default=3.0, help='[s]')
+p.add_argument('--port', type=int, default=5555)
+p.add_argument('--table-z', type=float, default=0.717, help='[m] table top in base_link (twin check 2026-12-15)')
+p.add_argument('--clearance', type=float, default=0.020, help='[m] lowest TCP height above the table top')
+p.add_argument('--lift', type=float, default=0.10, help='[m] stop once the held cube is this far up')
+args = p.parse_args()
+
+rclpy.init()
+node = rclpy.create_node('approach_pick_policy_bridge')
+lock, send_lock = threading.Lock(), threading.Lock()
+latest = {}  # joints, images (with their arrival time), odom
+# shared with the ROS thread: the chunk the base follows, the base stopped for good, frames, an error to stop on
+S = {'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
+     'last_rgb': None, 'sock': None, 'goal': None}
+sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
+
+
+def on_joints(m):
+    with lock:
+        for n, q in zip(m.name, m.position):
+            if n in NAMES or n == GRIPPER_JOINT:
+                latest[n] = q
+
+
+def on_odom(m):
+    t, pos = m.twist.twist, m.pose.pose.position
+    with lock:
+        latest['odom'] = (np.array([t.linear.x, t.linear.y, t.angular.z]), np.array([pos.x, pos.y]), time.monotonic())
+
+
+def keep(key):
+    def cb(m):
+        with lock:
+            latest[key] = (m, time.monotonic())
+    return cb
+
+
+def img_to_np(msg):
+    if msg.encoding in ('16UC1', 'mono16'):
+        a = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.step // 2)
+        return a[:, :msg.width].copy()
+    a = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step)[:, :msg.width * 3]
+    a = a.reshape(msg.height, msg.width, 3)
+    return a.copy() if msg.encoding == 'rgb8' else a[:, :, ::-1].copy()  # -> RGB
+
+
+node.create_subscription(JointState, '/joint_states', on_joints, 10)
+node.create_subscription(Odometry, '/odom', on_odom, 10)
+node.create_subscription(Image, f'{CAM}/color/image_raw', keep('rgb'), sensor)
+node.create_subscription(Image, f'{CAM}/aligned_depth_to_color/image_raw', keep('depth'), sensor)
+desc = []
+node.create_subscription(String, '/robot_description', lambda m: desc.append(m.data),
+                         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                    reliability=ReliabilityPolicy.RELIABLE))
+cmd_pub = node.create_publisher(Twist, '/cmd_vel', 10)
+arm = ActionClient(node, FollowJointTrajectory, '/scaled_joint_trajectory_controller/follow_joint_trajectory')
+grip = ActionClient(node, GripperCommand, '/gripper_controller/gripper_cmd')
+
+
+def fail(msg):
+    """From the ROS thread: the main loop stops on it."""
+    with lock:
+        if S['error'] is None:
+            S['error'] = msg
+        S['base_locked'] = True
+
+
+def current_twist(now):
+    """The twist the base should have now: the chunk's step, then the last one held for HOLD, else zero."""
+    with lock:
+        chunk, locked = S['chunk'], S['base_locked']
+    if chunk is None or locked:
+        return np.zeros(3)
+    t0, twists = chunk
+    k = int((now - t0) // DT)
+    if 0 <= k < len(twists):
+        return twists[k]
+    if k >= len(twists) and now - t0 < len(twists) * DT + HOLD:
+        return twists[-1]
+    return np.zeros(3)
+
+
+def publish_twist(v):
+    m = Twist()
+    m.linear.x, m.linear.y, m.angular.z = float(v[0]), float(v[1]), float(v[2])
+    cmd_pub.publish(m)
+
+
+def cmd_tick():
+    if not args.dry:
+        publish_twist(current_twist(time.monotonic()))
+
+
+def frame_tick():
+    """One frame to the server (every 0.1 s while streaming)."""
+    with lock:
+        if not S['streaming'] or S['error']:
+            return
+        rgb, depth, odom = latest.get('rgb'), latest.get('depth'), latest.get('odom')
+        q = [latest.get(n) for n in NAMES]
+        g = latest.get(GRIPPER_JOINT)
+    now = time.monotonic()
+    if rgb is None or depth is None or now - rgb[1] > STALE or now - depth[1] > STALE:
+        return fail('camera images stopped')
+    if rgb[0] is S['last_rgb']:
+        return  # no new image since the last frame (the camera runs at 30 Hz: should not happen)
+    if any(v is None for v in q) or g is None:
+        return fail('no joint states')
+    if odom is None or now - odom[2] > STALE:
+        if not args.dry:
+            return fail('/odom stopped (is the base running?)')
+        odom = (np.zeros(3), np.zeros(2), now)
+    S['last_rgb'] = rgb[0]
+    image = img_to_np(rgb[0])
+    if image.shape[1::-1] != IMAGE:
+        image = cv2.resize(image, IMAGE, interpolation=cv2.INTER_AREA)
+    ok, jpeg = cv2.imencode('.jpg', image[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+    d = cv2.resize(img_to_np(depth[0]), SIZE, interpolation=cv2.INTER_NEAREST)
+    i = S['frame']
+    msg = {'kind': 'frame', 'index': np.int64(i), 'jpeg': jpeg.reshape(-1), 'depth_mm': d,
+           'arm_q': np.array(q, dtype=float), 'gripper_reading': np.float64(g), 'odom': odom[0]}
+    try:
+        with send_lock:
+            wire.send(S['sock'], **msg)
+    except OSError as e:
+        return fail(f'server connection: {e}')
+    S['frame'] = i + 1
+    if args.log:
+        jpeg.tofile(os.path.join(args.log, f'frame_{i:05d}.jpg'))
+        np.savez(os.path.join(args.log, f'frame_{i:05d}.npz'), depth_mm=d, arm_q=msg['arm_q'], gripper_reading=g,
+                 odom=odom[0], odom_xy=odom[1], t=now)
+
+
+node.create_timer(0.05, cmd_tick)
+node.create_timer(DT, frame_tick)
+executor = SingleThreadedExecutor()
+executor.add_node(node)
+
+
+def wait(fut, timeout):
+    end = time.monotonic() + timeout
+    while not fut.done() and time.monotonic() < end:
+        time.sleep(0.005)
+    return fut.done()
+
+
+def joints():
+    with lock:
+        return np.array([latest[n] for n in NAMES]), float(latest[GRIPPER_JOINT])
+
+
+def gripper_goal(closed):
+    goal = GripperCommand.Goal()
+    goal.command.position, goal.command.max_effort = (CLOSED if closed else 0.0), FORCE
+    return grip.send_goal_async(goal)
+
+
+def tcp_z(q):
+    return CHAIN.fk(dict(zip(NAMES, q)))[2, 3]
+
+
+def floor(targets):
+    """Targets with the TCP at least FLOOR high (raised straight up where below); how many were raised."""
+    out, n = [], 0
+    for q in targets:
+        q = np.array(q, dtype=float)
+        for it in range(8):
+            T = CHAIN.fk(dict(zip(NAMES, q)))
+            dz = FLOOR - T[2, 3]
+            if dz <= 1e-4:
+                break
+            J = CHAIN.jacobian(dict(zip(NAMES, q)), NAMES)
+            q = q + np.linalg.pinv(J) @ np.array([0, 0, dz + 5e-4, 0, 0, 0])
+            n += 1 if it == 0 else 0
+        out.append(q)
+    return np.array(out), n
+
+
+def lifted(z_close):
+    """While the gripper holds something: the TCP at least --lift above where it closed."""
+    if z_close is None:
+        return False
+    q, g = joints()
+    return HOLDING[0] < g < HOLDING[1] and tcp_z(q) - z_close >= args.lift
+
+
+def check(targets, twists, q_now):
+    prev = q_now
+    for k, q in enumerate(targets):
+        d = q - np.array(ARM_LOOK)
+        out = (d < MIN_FROM_LOOK) | (d > MAX_FROM_LOOK)
+        if out.any():
+            j = int(np.argmax(out))
+            return f'step {k}: joint {j} target {d[j]:+.2f} rad from the look pose, outside the demos\' range'
+        jump = np.max(np.abs(q - prev))
+        if jump > MAX_STEP:
+            return f'step {k}: target jumps {jump:.3f} rad in 0.1 s'
+        prev = q
+    if (np.abs(twists) > APPROACH_SPEED * 1.05).any():
+        return f'base twist {np.abs(twists).max(axis=0).round(3).tolist()} over the approach speed'
+    return None
+
+
+def driven():
+    """[m] the base's distance from where it started (odometry)."""
+    with lock:
+        odom, start = latest.get('odom'), S['odom_start']
+    return 0.0 if odom is None or start is None else float(np.linalg.norm(odom[1] - start))
+
+
+def execute(targets, twists, q_now, stop_when):
+    """One arm trajectory through the targets (a point every DT) and the base twists alongside."""
+    goal = FollowJointTrajectory.Goal()
+    goal.trajectory.joint_names = NAMES
+    pts = np.vstack([q_now, targets])
+    for k in range(1, len(pts)):
+        t = DT * k
+        v = (pts[k + 1] - pts[k - 1]) / (2 * DT) if k + 1 < len(pts) else np.zeros(6)
+        pt = JointTrajectoryPoint(positions=[float(x) for x in pts[k]], velocities=[float(x) for x in v])
+        pt.time_from_start = Duration(sec=int(t), nanosec=int(round((t % 1) * 1e9)))
+        goal.trajectory.points.append(pt)
+    f = arm.send_goal_async(goal)
+    if not wait(f, 2) or not f.result().accepted:
+        raise RuntimeError('trajectory not accepted')
+    start = time.monotonic()
+    with lock:
+        S['chunk'] = (start, np.array(twists))
+    handle = f.result()
+    S['goal'] = handle  # cancelled on the way out, whatever stops the run
+    r = handle.get_result_async()
+    end = start + DT * len(targets) + 3
+    while not r.done() and time.monotonic() < end:
+        why = stop_when()
+        if why:
+            handle.cancel_goal_async()
+            time.sleep(0.3)
+            return why
+        time.sleep(0.005)
+    if not r.done():
+        handle.cancel_goal_async()
+        raise RuntimeError('trajectory did not finish')
+    if r.result().result.error_code != 0:
+        raise RuntimeError(f'trajectory error {r.result().result.error_code} {r.result().result.error_string}')
+    S['goal'] = None
+    return None
+
+
+def ask(sock, **msg):
+    with send_lock:
+        wire.send(sock, **msg)
+    return wire.recv(sock)
+
+
+def main():
+    global CHAIN, FLOOR
+    threading.Thread(target=executor.spin, daemon=True).start()
+    if not args.dry and (not arm.wait_for_server(timeout_sec=5) or not grip.wait_for_server(timeout_sec=5)):
+        sys.exit('arm or gripper action server missing')
+    end = time.monotonic() + 5
+    while (not desc or not all(n in latest for n in (*NAMES, GRIPPER_JOINT))) and time.monotonic() < end:
+        time.sleep(0.05)
+    if not desc:
+        sys.exit('no /robot_description: no table floor, not running')
+    CHAIN, FLOOR = Chain(desc[0], 'base_link', 'gripper_tcp'), args.table_z + args.clearance
+    q0, g0 = joints()
+    off = np.max(np.abs(q0 - np.array(ARM_LOOK)))
+    print(f'arm {off:.3f} rad from the look pose, gripper reading {g0:.3f}', flush=True)
+    if not args.dry and (off > START_TOL or g0 > OPEN_MAX):
+        sys.exit('not in the look pose with the gripper open: not running')
+    with lock:
+        odom = latest.get('odom')
+    if odom is None and not args.dry:
+        sys.exit('no /odom: start the base (real_steve_bringup base.launch.py)')
+    S['odom_start'] = None if odom is None else odom[1].copy()
+    if args.log:
+        os.makedirs(args.log, exist_ok=True)
+    sock = socket.create_connection(('127.0.0.1', args.port), timeout=args.server_timeout)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    S['sock'] = sock
+    if str(ask(sock, kind='reset')['kind']) != 'ready':
+        sys.exit('server not ready')
+    with lock:
+        S['streaming'] = True
+    t0, step, closed, z_close, chunks, why = time.monotonic(), 0, False, None, 0, None
+    while S['frame'] < 1 and time.monotonic() - t0 < 2:
+        time.sleep(0.01)
+    try:
+        while time.monotonic() - t0 < args.max_time:
+            if S['error']:
+                why = S['error']
+                break
+            ans = ask(sock, kind='act')
+            if str(ans['kind']) != 'chunk':
+                why = f'server: {ans.get("message", ans["kind"])}'
+                break
+            q_now, _ = joints()
+            targets, raised = floor(ans['arm'])
+            want, twists = ans['closed'], np.array(ans['twist'])
+            if closed or want[0]:
+                twists = np.zeros_like(twists)  # the base stands still for the pick
+            err = check(targets, twists, q_now)
+            print(f'[{time.monotonic() - t0:5.1f} s] chunk {chunks} (frames {ans["frames"].tolist()}): '
+                  f'{float(ans["ms"]):.0f} ms, cube {int(ans["cube_state"])} table {int(ans["table_state"])}, '
+                  f'twist {np.round(twists[0], 3).tolist()}, driven {driven():.2f} m, move '
+                  f'{np.max(np.abs(targets[-1] - q_now)):.3f} rad, TCP {tcp_z(q_now) - args.table_z:.3f} m up'
+                  f'{f" ({raised} raised to the floor)" if raised else ""}, closed {want.astype(int).tolist()}',
+                  flush=True)
+            if args.log:
+                np.savez(os.path.join(args.log, f'chunk_{chunks:04d}.npz'), targets=targets, twists=twists,
+                         closed=want, frames=ans['frames'], labels=ans['labels'], q_now=q_now,
+                         ms=ans['ms'], skipped=ans['skipped'])
+            chunks += 1
+            if err:
+                why = err
+                break
+            if args.dry:
+                time.sleep(len(targets) * DT)
+                step += len(targets)
+                continue
+            if bool(want[0]) != closed:  # the gripper follows the chunk's first step
+                closed = bool(want[0])
+                if closed:
+                    with lock:
+                        S['base_locked'] = True
+                gripper_goal(closed)
+                z_close = tcp_z(q_now) if closed else None
+                print('  gripper', 'close (base stopped)' if closed else 'open', flush=True)
+
+            def stop_when():
+                if S['error']:
+                    return S['error']
+                if driven() > args.max_drive:
+                    return f'drove {driven():.2f} m (--max-drive {args.max_drive})'
+                if lifted(z_close):
+                    return 'lifted'
+                return None
+            why = execute(targets, twists, q_now, stop_when) or stop_when()
+            if why:
+                break
+            step += len(targets)
+        else:
+            why = f'time limit {args.max_time:.0f} s'
+    except KeyboardInterrupt:
+        why = 'Ctrl-C'
+    except Exception as e:  # stop the base and the arm on anything
+        why = f'{type(e).__name__}: {e}'
+    finally:
+        with lock:
+            S['base_locked'], S['streaming'] = True, False
+        if S['goal'] is not None:  # an arm trajectory still running: stop it
+            S['goal'].cancel_goal_async()
+            time.sleep(0.2)
+        if not args.dry:
+            for _ in range(3):
+                publish_twist(np.zeros(3))
+                time.sleep(0.02)
+        if why == 'lifted':
+            print(f'lifted: the cube {args.lift:.2f} m up, gripper reading {joints()[1]:.3f}; done', flush=True)
+        else:
+            print('STOP:', why, flush=True)
+        sock.close()
+        if args.log:
+            json.dump({'chunks': chunks, 'steps': step, 'frames': S['frame'], 'time': time.monotonic() - t0,
+                       'end': why, 'driven': driven()}, open(os.path.join(args.log, 'run.json'), 'w'))
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
