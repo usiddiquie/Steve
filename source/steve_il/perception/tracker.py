@@ -64,12 +64,16 @@ class Detector:
         self.processor = AutoProcessor.from_pretrained(cfg.detector)
         self.model = GroundingDinoForObjectDetection.from_pretrained(cfg.detector).to(device).eval()
 
-    def __call__(self, images: list[np.ndarray], batch: int = 2) -> list[tuple[float, list[float]]]:
-        """Best box (x0, y0, x1, y1 in pixels) and its score per image."""
+    def __call__(self, images: list[np.ndarray], batch: int = 2,
+                 prompts: list[str] | None = None) -> list[tuple[float, list[float]]]:
+        """Best box (x0, y0, x1, y1 in pixels) and its score per image; ``prompts``: one per image (default: the
+        config's prompt for all)."""
+        prompts = prompts or [self.cfg.prompt] * len(images)
         out = []
         for i in range(0, len(images), batch):
             imgs = [np.asarray(im) for im in images[i: i + batch]]
-            inp = self.processor(images=imgs, text=[self.cfg.prompt] * len(imgs), return_tensors="pt").to(self.device)
+            inp = self.processor(images=imgs, text=list(prompts[i: i + batch]), padding=True,  # prompts of other lengths
+                                 return_tensors="pt").to(self.device)
             with self._torch.no_grad():
                 pred = self.model(**inp)
             # the best of the 900 queries, as post_process_grounded_object_detection scores them (sigmoid, max over
@@ -209,9 +213,20 @@ class ObjectTracker:
         return empty, state
 
 
+class PromptedDetector:
+    """A shared ``Detector`` with a prompt of its own (several trackers, one Grounding DINO)."""
+
+    def __init__(self, detector, prompt: str):
+        self.detector, self.prompt = detector, prompt
+
+    def __call__(self, images: list[np.ndarray], batch: int = 2) -> list[tuple[float, list[float]]]:
+        return self.detector(images, batch, prompts=[self.prompt] * len(images))
+
+
 def step_trackers(trackers: list[ObjectTracker], images: list[np.ndarray]) -> tuple[list[np.ndarray], list[int]]:
-    """One frame for every tracker (they share one detector and segmenter): the searching ones are detected in one
-    batch, then the frames that SAM 2 will see are encoded in batches, then each tracker steps."""
+    """One frame for every tracker (they share one detector and segmenter, and one prompt: the first searching
+    tracker's detector runs for all): the searching ones are detected in one batch, then the frames that SAM 2 will
+    see are encoded in batches, then each tracker steps."""
     searching = [i for i, t in enumerate(trackers) if t.searching]
     detections: dict[int, tuple] = {}
     if searching:
