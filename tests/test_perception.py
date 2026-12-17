@@ -12,6 +12,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "source"))
 
+from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE  # noqa: E402
+from steve_il.perception import scene_masks as sm  # noqa: E402
 from steve_il.perception import tracker as tr  # noqa: E402
 
 # a fake "video": each frame's image holds the object's size in pixel [0, 0, 0] (0: not in view) and the
@@ -132,6 +134,105 @@ class TestTracker(unittest.TestCase):
         cfg = tr.TrackerConfig()
         self.assertEqual(tr.TrackerConfig(**cfg.to_dict()), cfg)
         self.assertEqual(cfg.prompt, tr.PROMPT)
+
+
+# SceneMasker: a 10 x 10 image; pixel [0, 0] holds the detector's scores (in hundredths) for the cube (channel 1)
+# and the table (channel 2). The table's track covers rows 5-9, the cube's the 2 x 2 block at rows 4-5, cols 4-5.
+CUBE_BOX, TABLE_BOX = [4.0, 4.0, 6.0, 6.0], [0.0, 5.0, 10.0, 10.0]
+
+
+def scene(cube_score: float, table_score: float) -> np.ndarray:
+    img = np.zeros((10, 10, 3), np.uint8)
+    img[0, 0] = (0, int(round(cube_score * 100)), int(round(table_score * 100)))
+    return img
+
+
+class FakePromptDetector:
+    def __init__(self):
+        self.calls: list[list[str]] = []  # prompts per call
+
+    def __call__(self, images, batch=2, prompts=None):
+        self.calls.append(list(prompts))
+        return [((im[0, 0, 1] if p == "cube" else im[0, 0, 2]) / 100, CUBE_BOX if p == "cube" else TABLE_BOX)
+                for im, p in zip(images, prompts)]
+
+
+class FakeRegionStream:
+    def __init__(self, box):
+        self.box = box
+
+    def step(self, image, encoded=None):
+        assert encoded == "enc"
+        m = np.zeros(image.shape[:2], bool)
+        if self.box == TABLE_BOX:
+            m[5:] = True
+        else:
+            m[4:6, 4:6] = True
+        return m
+
+
+class FakeSceneSegmenter:
+    def __init__(self):
+        self.encoded: list[int] = []
+
+    def start(self, box):
+        return FakeRegionStream(box)
+
+    def encode(self, images):
+        self.encoded.append(len(images))
+        return ["enc"] * len(images)
+
+
+class TestSceneMasker(unittest.TestCase):
+    def make(self):
+        det, seg = FakePromptDetector(), FakeSceneSegmenter()
+        cube = tr.TrackerConfig(prompt="cube", min_area=2, max_area_frac=0.3)
+        table = tr.TrackerConfig(prompt="table", box_threshold=0.35, max_area_frac=1.01, min_area=10)
+        return sm.SceneMasker(det, seg, cube=cube, table=table, size=(5, 5)), det, seg
+
+    def test_two_trackers_one_detector_one_encoding(self):
+        m, det, seg = self.make()
+        full, small, states = m.step(scene(0.2, 0.5))
+        self.assertEqual(states, {"table": tr.DETECTED, "cube": tr.SEARCHING})
+        self.assertEqual(det.calls, [["table", "cube"]])  # one batch, a prompt each
+        self.assertEqual(seg.encoded, [1])
+        self.assertTrue((full[5:] == MASK_TABLE).all() and (full[:5] == 0).all())
+        full, small, states = m.step(scene(0.9, 0.0))
+        self.assertEqual(states, {"table": tr.TRACKED, "cube": tr.DETECTED})
+        self.assertEqual(det.calls[1], ["cube"])
+        self.assertEqual(seg.encoded, [1, 1])  # once for both trackers
+        self.assertTrue((full[4:6, 4:6] == MASK_CUBE).all())  # the cube in front of the table
+        self.assertEqual(int((full == MASK_TABLE).sum()), 50 - 2)
+        self.assertEqual(small[2, 2], MASK_CUBE)
+        self.assertTrue((small[3:] == MASK_TABLE).all())
+        m.step(scene(0.0, 0.0))
+        self.assertEqual(len(det.calls), 2)  # both tracking: no detection
+        m.reset()
+        self.assertTrue(m.cube.searching and m.table.searching)
+
+    def test_nothing_found_no_sam(self):
+        m, det, seg = self.make()
+        full, small, states = m.step(scene(0.1, 0.1))
+        self.assertEqual(states, {"table": tr.SEARCHING, "cube": tr.SEARCHING})
+        self.assertEqual(seg.encoded, [])
+        self.assertFalse(full.any() or small.any())
+
+    def test_downscale_labels(self):
+        lab = np.zeros((4, 6), np.uint8)
+        lab[0, 0:2] = MASK_TABLE  # block (0, 0): half table -> table
+        lab[0, 2] = MASK_TABLE  # block (0, 1): a quarter -> nothing
+        lab[2:4, 4] = MASK_CUBE  # block (1, 2): half cube, half table -> cube first
+        lab[2:4, 5] = MASK_TABLE
+        out = sm.downscale_labels(lab, (3, 2))
+        self.assertEqual(out.tolist(), [[MASK_TABLE, 0, 0], [0, 0, MASK_CUBE]])
+        with self.assertRaises(ValueError):
+            sm.downscale_labels(lab, (4, 2))
+
+    def test_policy_size_is_the_cameras(self):
+        from steve_il.robots import wrist_camera as wcam
+        self.assertEqual(sm.POLICY_SIZE, (wcam.D435I.width, wcam.D435I.height))
+        self.assertEqual((wcam.D435I_SENSOR.width % sm.POLICY_SIZE[0], wcam.D435I_SENSOR.height % sm.POLICY_SIZE[1]),
+                         (0, 0))
 
 
 if __name__ == "__main__":
