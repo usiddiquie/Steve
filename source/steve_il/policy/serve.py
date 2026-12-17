@@ -1,4 +1,4 @@
-"""The approach_pick policy on the real robot, server side (``scripts/serve_policy.py``): wrist frames in, chunks out.
+"""The approach_pick and approach_stack policies on the real robot, server side (``scripts/serve_policy.py``): wrist frames in, chunks out.
 No sockets here (and no Isaac): the script feeds it the bridge's messages (``real/wire.py``).
 
 The bridge streams every 10 Hz frame, also while the arm and the base move: the colour image as JPEG (640 x 480;
@@ -9,7 +9,8 @@ faster than they are masked (the detector searching, ~0.3 s a frame) only the ne
 older ones are skipped (SAM 2 copes with gaps), so the lag never grows.
 
 ``act``: the policy's chunk from the two newest masked frames (``obs_horizon``; the first repeated at the start), as
-in simulation (``scripts/eval_policy.py``): masks + depth -> ``data.mask_image_tensor`` (centre crop, depth nearer than
+in simulation (``scripts/eval_policy.py``): masks + depth -> ``data.masks_tensor`` (the policy's image mode:
+approach_stack also has the red cube's mask; centre crop, depth nearer than
 the camera's range dropped), low-dim = arm joints, the gripper reading as the simulated finger angle, base pose zero,
 odometry twist. Answer: absolute arm joint targets, gripper closed, base twist [m/s, m/s, rad/s] (the policy's
 normalised twist x ``SIM_MAX_SPEED``, scaled down as a whole to ``APPROACH_SPEED``: the collection's speed limit).
@@ -107,7 +108,7 @@ class ApproachSession:
         if cfg.min_depth_mm:
             depth = torch.where(depth < cfg.min_depth_mm, torch.zeros_like(depth), depth)
         mask, depth = pdata.center_crop(mask, cfg.crop, h_axis=-2), pdata.center_crop(depth, cfg.crop, h_axis=-2)
-        images = pdata.mask_image_tensor(mask, depth)[None]
+        images = pdata.masks_tensor(cfg.image_mode, mask, depth)[None]
         arm_q = np.stack([f.arm_q for f in frames]).astype(np.float32)
         finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)
         low = pdata.lowdim_obs(arm_q, finger, np.zeros((len(frames), 3), np.float32),
@@ -128,5 +129,6 @@ class ApproachSession:
                 "twist": base_twist(chunk[:, pdata.BASE]), "frames": np.array([f.index for f in frames]),
                 "labels": np.stack([f.labels for f in frames]),
                 "cube_state": np.int64(last.states["cube"]), "table_state": np.int64(last.states["table"]),
+                "target_state": np.int64(last.states.get("target", -1)),
                 "skipped": np.int64(self.skipped), "mask_ms": np.float64(self.mask_ms),
                 "ms": np.float64((time.perf_counter() - t0) * 1000)}

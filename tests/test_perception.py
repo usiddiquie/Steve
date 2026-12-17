@@ -12,7 +12,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "source"))
 
-from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE  # noqa: E402
+from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET  # noqa: E402
 from steve_il.perception import scene_masks as sm  # noqa: E402
 from steve_il.perception import tracker as tr  # noqa: E402
 
@@ -138,12 +138,15 @@ class TestTracker(unittest.TestCase):
 
 # SceneMasker: a 10 x 10 image; pixel [0, 0] holds the detector's scores (in hundredths) for the cube (channel 1)
 # and the table (channel 2). The table's track covers rows 5-9, the cube's the 2 x 2 block at rows 4-5, cols 4-5.
-CUBE_BOX, TABLE_BOX = [4.0, 4.0, 6.0, 6.0], [0.0, 5.0, 10.0, 10.0]
+# The red cube (target): score in channel 0, its track covers rows 1-2, cols 1-2 (or the green cube's block when the
+# image's pixel [1, 0, 0] is set: the detector mixed the two up).
+CUBE_BOX, TABLE_BOX, TARGET_BOX = [4.0, 4.0, 6.0, 6.0], [0.0, 5.0, 10.0, 10.0], [1.0, 1.0, 3.0, 3.0]
 
 
-def scene(cube_score: float, table_score: float) -> np.ndarray:
+def scene(cube_score: float, table_score: float, target_score: float = 0.0, mixed: bool = False) -> np.ndarray:
     img = np.zeros((10, 10, 3), np.uint8)
-    img[0, 0] = (0, int(round(cube_score * 100)), int(round(table_score * 100)))
+    img[0, 0] = (int(round(target_score * 100)), int(round(cube_score * 100)), int(round(table_score * 100)))
+    img[1, 0, 0] = int(mixed)
     return img
 
 
@@ -153,7 +156,9 @@ class FakePromptDetector:
 
     def __call__(self, images, batch=2, prompts=None):
         self.calls.append(list(prompts))
-        return [((im[0, 0, 1] if p == "cube" else im[0, 0, 2]) / 100, CUBE_BOX if p == "cube" else TABLE_BOX)
+        ch = {"cube": 1, "table": 2, "target": 0}
+        box = {"cube": CUBE_BOX, "table": TABLE_BOX}
+        return [(im[0, 0, ch[p]] / 100, box.get(p, CUBE_BOX if im[1, 0, 0] else TARGET_BOX))
                 for im, p in zip(images, prompts)]
 
 
@@ -166,6 +171,8 @@ class FakeRegionStream:
         m = np.zeros(image.shape[:2], bool)
         if self.box == TABLE_BOX:
             m[5:] = True
+        elif self.box == TARGET_BOX:
+            m[1:3, 1:3] = True
         else:
             m[4:6, 4:6] = True
         return m
@@ -184,11 +191,34 @@ class FakeSceneSegmenter:
 
 
 class TestSceneMasker(unittest.TestCase):
-    def make(self):
+    def make(self, target=False):
         det, seg = FakePromptDetector(), FakeSceneSegmenter()
         cube = tr.TrackerConfig(prompt="cube", min_area=2, max_area_frac=0.3)
         table = tr.TrackerConfig(prompt="table", box_threshold=0.35, max_area_frac=1.01, min_area=10)
-        return sm.SceneMasker(det, seg, cube=cube, table=table, size=(5, 5)), det, seg
+        tgt = tr.TrackerConfig(prompt="target", min_area=2, max_area_frac=0.3) if target else None
+        return sm.SceneMasker(det, seg, cube=cube, table=table, size=(5, 5), target=tgt), det, seg
+
+    def test_target(self):
+        m, det, seg = self.make(target=True)
+        full, small, states = m.step(scene(0.9, 0.5, 0.8))
+        self.assertEqual(states, {"table": tr.DETECTED, "target": tr.DETECTED, "cube": tr.DETECTED})
+        self.assertEqual(det.calls, [["table", "target", "cube"]])
+        self.assertEqual(seg.encoded, [1])  # one encoding for three trackers
+        self.assertTrue((full[1:3, 1:3] == MASK_TARGET).all())
+        self.assertTrue((full[4:6, 4:6] == MASK_CUBE).all())
+        self.assertEqual(small[0, 0], 0)  # a quarter of the 2 x 2 block (row 1, col 1): not half
+        m.reset()
+        self.assertTrue(m.target.searching)
+
+    def test_target_on_the_green_cube_is_dropped(self):
+        m, det, seg = self.make(target=True)
+        full, _, states = m.step(scene(0.9, 0.5, 0.8, mixed=True))  # "red cube" boxed the green one
+        self.assertEqual(states["target"], tr.SEARCHING)
+        self.assertTrue(m.target.searching)
+        self.assertFalse((full == MASK_TARGET).any())
+        self.assertTrue((full[4:6, 4:6] == MASK_CUBE).all())
+        m.step(scene(0.0, 0.0, 0.8))  # found where it is
+        self.assertFalse(m.target.searching)
 
     def test_two_trackers_one_detector_one_encoding(self):
         m, det, seg = self.make()
@@ -223,8 +253,9 @@ class TestSceneMasker(unittest.TestCase):
         lab[0, 2] = MASK_TABLE  # block (0, 1): a quarter -> nothing
         lab[2:4, 4] = MASK_CUBE  # block (1, 2): half cube, half table -> cube first
         lab[2:4, 5] = MASK_TABLE
+        lab[0:2, 3] = MASK_TARGET  # block (0, 1): half red cube, a quarter table -> red cube
         out = sm.downscale_labels(lab, (3, 2))
-        self.assertEqual(out.tolist(), [[MASK_TABLE, 0, 0], [0, 0, MASK_CUBE]])
+        self.assertEqual(out.tolist(), [[MASK_TABLE, MASK_TARGET, 0], [0, 0, MASK_CUBE]])
         with self.assertRaises(ValueError):
             sm.downscale_labels(lab, (4, 2))
 

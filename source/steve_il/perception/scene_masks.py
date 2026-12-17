@@ -5,15 +5,16 @@ SAM 2. Per frame the searching trackers are detected in one batch (each with its
 through SAM 2's encoder once for both. The labels are made at the camera's full resolution (640 x 480: a cube 1 m
 away is ~3 px wide at the policy's 128 x 96) and then shrunk with ``downscale_labels``, as the simulator's masks
 (``collect.dataset.MASK``, ``render/wrist_mask``): 0 nothing, ``MASK_TABLE``, ``MASK_CUBE`` (the cube in front of
-the table).
+the table). ``target=TARGET`` (approach_stack): a third tracker for the red cube, ``MASK_TARGET`` (in front of the
+table, behind the green cube).
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from ..collect.dataset import MASK_CUBE, MASK_TABLE
-from .tracker import Detector, ObjectTracker, PromptedDetector, Segmenter, TrackerConfig
+from ..collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET
+from .tracker import SEARCHING, Detector, ObjectTracker, PromptedDetector, Segmenter, TrackerConfig
 
 POLICY_SIZE = (128, 96)  # (width, height): the policy's image, wrist_camera.D435I
 # the cube: up to ~19% of the image at the grasp (approach_pick_v1's true masks), so max_area_frac 0.3 (the table,
@@ -23,6 +24,9 @@ CUBE = TrackerConfig(prompt="a green cube.", max_area_frac=0.3, min_area=10)
 # 2026-12-15 wrist images (lab table, near the pick pose) 0.38-0.68 on the table, 0.34 on a view without one; "a
 # table." scores 0.30-0.50 and boxes the robot's own base plate at the bottom of the image in 2 of 12 views
 TABLE = TrackerConfig(prompt="a white table.", box_threshold=0.35, max_area_frac=1.01, min_area=400)
+# the red cube (approach_stack): as the green one. Not tried on real images yet (no red cube on 2026-12-15)
+TARGET = TrackerConfig(prompt="a red cube.", max_area_frac=0.3, min_area=10)
+SAME_OBJECT = 0.5  # the red cube's mask overlapping the green one's by more than this fraction of it: the same cube
 
 
 def downscale_labels(labels: np.ndarray, size: tuple[int, int] = POLICY_SIZE) -> np.ndarray:
@@ -35,6 +39,7 @@ def downscale_labels(labels: np.ndarray, size: tuple[int, int] = POLICY_SIZE) ->
     blocks = labels.reshape(h, H // h, w, W // w)
     out = np.zeros((h, w), np.uint8)
     out[(blocks == MASK_TABLE).mean(axis=(1, 3)) >= 0.5] = MASK_TABLE
+    out[(blocks == MASK_TARGET).mean(axis=(1, 3)) >= 0.5] = MASK_TARGET
     out[(blocks == MASK_CUBE).mean(axis=(1, 3)) >= 0.5] = MASK_CUBE
     return out
 
@@ -43,10 +48,16 @@ class SceneMasker:
     """``reset`` at the start of an episode, then ``step(rgb)`` on every frame (10 Hz), in order."""
 
     def __init__(self, detector, segmenter, cube: TrackerConfig = CUBE, table: TrackerConfig = TABLE,
-                 size: tuple[int, int] = POLICY_SIZE):
+                 size: tuple[int, int] = POLICY_SIZE, target: TrackerConfig | None = None):
         self.detector, self.segmenter, self.size = detector, segmenter, size
         self.cube = ObjectTracker(PromptedDetector(detector, cube.prompt), segmenter, cube)
         self.table = ObjectTracker(PromptedDetector(detector, table.prompt), segmenter, table)
+        self.target = ObjectTracker(PromptedDetector(detector, target.prompt), segmenter, target) if target else None
+        # drawn in this order: later ones in front
+        self.trackers = {"table": (self.table, MASK_TABLE)}
+        if self.target is not None:
+            self.trackers["target"] = (self.target, MASK_TARGET)
+        self.trackers["cube"] = (self.cube, MASK_CUBE)
 
     @classmethod
     def load(cls, device: str = "cuda", **kw) -> SceneMasker:
@@ -54,12 +65,12 @@ class SceneMasker:
         return cls(Detector(device=device), Segmenter(device=device), **kw)
 
     def reset(self) -> None:
-        self.cube.reset()
-        self.table.reset()
+        for t, _ in self.trackers.values():
+            t.reset()
 
     def step(self, rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
         """uint8 RGB [H, W, 3] -> (labels at full resolution, labels at ``size``, tracker states)."""
-        trackers = {"table": self.table, "cube": self.cube}
+        trackers = {k: t for k, (t, _) in self.trackers.items()}
         searching = [k for k, t in trackers.items() if t.searching]
         detections = {}
         if searching:
@@ -67,10 +78,17 @@ class SceneMasker:
             detections = dict(zip(searching, found))
         encoded = None
         if any(t.will_segment(detections.get(k), rgb.shape) for k, t in trackers.items()):
-            encoded = self.segmenter.encode([rgb])[0]  # once for both trackers
+            encoded = self.segmenter.encode([rgb])[0]  # once for all trackers
+        masks, states = {}, {}
+        for k, (t, _) in self.trackers.items():
+            masks[k], states[k] = t.step_with(rgb, detections.get(k), encoded)
+        if self.target is not None and masks["target"].any():
+            # the red cube's tracker on the green cube (the detector mixing up the prompts): drop it, search again
+            if (masks["target"] & masks["cube"]).sum() > SAME_OBJECT * masks["target"].sum():
+                self.target.reset()
+                masks["target"] = np.zeros_like(masks["target"])
+                states["target"] = SEARCHING
         labels = np.zeros(rgb.shape[:2], np.uint8)
-        states = {}
-        for k, value in (("table", MASK_TABLE), ("cube", MASK_CUBE)):  # the cube in front of the table
-            mask, states[k] = trackers[k].step_with(rgb, detections.get(k), encoded)
-            labels[mask] = value
+        for k, (_, value) in self.trackers.items():  # the cube in front of the table (and of the red cube)
+            labels[masks[k]] = value
         return labels, downscale_labels(labels, self.size), states

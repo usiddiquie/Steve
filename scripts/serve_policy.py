@@ -3,11 +3,12 @@ connects).
 
     $PY scripts/serve_policy.py --run outputs/fm/pick_lift_v1 --ckpt 100000        # listens on 127.0.0.1:5555
     $PY scripts/serve_policy.py --run outputs/fm/approach_pick_v1 --ckpt 100000    # + Grounding DINO, SAM 2
+    $PY scripts/serve_policy.py --run outputs/fm/approach_stack_v1 --ckpt 100000   # + the red cube's tracker
     ssh -R 5555:127.0.0.1:5555 steve ...                                            # the robot reaches it
 
 No Isaac Sim.
 
-approach_pick (``policy.serve``): messages with a ``kind``: ``reset`` (a new run; answered ``ready``), ``frame``
+approach_pick and approach_stack (``policy.serve``): messages with a ``kind``: ``reset`` (a new run; answered ``ready``), ``frame``
 (every 10 Hz frame: ``index``, ``jpeg`` 640 x 480, ``depth_mm`` 128 x 96, ``arm_q``, ``gripper_reading``, ``odom``;
 not answered), ``act`` (answered with the chunk: ``arm``, ``closed``, ``twist`` [m/s, m/s, rad/s], the frames and
 masks it saw). Messages that wait are read together; the newest waiting frame is masked after each batch.
@@ -87,7 +88,8 @@ def serve_approach(conn: socket.socket, session) -> None:
                     continue
                 wire.send(conn, kind="chunk", **ans)
                 print(f"chunk from frames {ans['frames'].tolist()}: {float(ans['ms']):.0f} ms (mask "
-                      f"{float(ans['mask_ms']):.0f} ms), cube {int(ans['cube_state'])} table {int(ans['table_state'])}, "
+                      f"{float(ans['mask_ms']):.0f} ms), cube {int(ans['cube_state'])} table {int(ans['table_state'])} "
+                      f"red {int(ans['target_state'])}, "
                       f"twist {np.round(ans['twist'][0], 3).tolist()}, closed {ans['closed'].astype(int).tolist()}, "
                       f"{int(ans['skipped'])} frames skipped so far", flush=True)
             else:
@@ -100,7 +102,7 @@ def main() -> None:
     ckpt = torch.load(args.run / f"ckpt_{args.ckpt:06d}.pt", map_location=dev, weights_only=True)
     policy = FlowMatchingPolicy.from_checkpoint(ckpt).to(dev).eval()
     cfg = policy.cfg
-    if cfg.task not in ("pick_lift", "approach_pick"):
+    if cfg.task not in ("pick_lift", "approach_pick", "approach_stack"):
         raise SystemExit(f"{args.run}: a {cfg.task} policy")
     gen = torch.Generator(device=dev).manual_seed(args.seed)
     print(f"policy {args.run.name} step {args.ckpt}: {cfg.task}, {cfg.image_mode}, crop {cfg.crop}, obs "
@@ -109,11 +111,12 @@ def main() -> None:
     policy.sample(torch.zeros(1, cfg.obs_horizon, pdata.IMAGE_MODES[cfg.image_mode], h, w, device=dev),
                   torch.zeros(1, cfg.obs_horizon, pdata.LOWDIM_DIM, device=dev), generator=gen)
     session = None
-    if cfg.task == "approach_pick":
-        from steve_il.perception.scene_masks import SceneMasker
+    if cfg.task in ("approach_pick", "approach_stack"):
+        from steve_il.perception.scene_masks import TARGET, SceneMasker
         from steve_il.policy.serve import ApproachSession
 
-        session = ApproachSession(policy, SceneMasker.load(str(dev)), dev, generator=gen, flow_steps=args.flow_steps)
+        masker = SceneMasker.load(str(dev), target=TARGET if cfg.image_mode == "masks_target" else None)
+        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps)
         print("Grounding DINO + SAM 2 loaded", flush=True)
     srv = socket.create_server(("127.0.0.1", args.port))
     while True:

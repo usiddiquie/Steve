@@ -14,7 +14,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "source"))
 
-from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE  # noqa: E402
+from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET  # noqa: E402
 from steve_il.envs import approach_pick_scene as aps  # noqa: E402
 from steve_il.policy import data as pdata  # noqa: E402
 from steve_il.policy import serve  # noqa: E402
@@ -30,6 +30,7 @@ class Cfg:
     n_action_steps: int = 3
     crop: tuple = (88, 120)
     min_depth_mm: int = 155
+    image_mode: str = "masks"
 
 
 class FakePolicy:
@@ -121,6 +122,23 @@ class TestSession(unittest.TestCase):
         self.assertGreater(float(depth[10, 100]), 0.0)
         # one frame so far: it fills both observation steps
         self.assertTrue(torch.equal(images[0, 0], images[0, 1]))
+
+    def test_stack_policy_sees_the_red_cube(self):
+        s, policy, masker = session()
+        policy.cfg.image_mode = "masks_target"
+        real_step = masker.step
+
+        def step(image):
+            _, labels, states = real_step(image)
+            labels[40:44, 60:64] = MASK_TARGET
+            return None, labels, {**states, "target": 2}
+        masker.step = step
+        s.add_frame(frame(3))
+        ans = s.act()
+        images, _ = policy.seen[-1]
+        self.assertEqual(tuple(images.shape), (1, 2, 4, 88, 120))  # cube, target, table, depth
+        self.assertEqual(float(images[0, -1, 1].sum()), 16.0)
+        self.assertEqual(int(ans["target_state"]), 2)
 
     def test_behind_only_the_newest_is_masked(self):
         s, policy, masker = session()
