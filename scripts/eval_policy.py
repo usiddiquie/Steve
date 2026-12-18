@@ -53,6 +53,13 @@ parser.add_argument("--base-stop", type=float, default=None,
                     help="approach: [m] the base stops for good once the footprint's gap to the table, less --lead s "
                          "at the current speed, is this (real/approach_bridge.py --stop-gap)")
 parser.add_argument("--lead", type=float, default=0.4, help="[s] see --base-stop")
+parser.add_argument("--real-holes", type=Path, default=None,
+                    help="masks policies: an .npz of real depth-hole masks ('holes' [K, 96, 128] bool, from the real "
+                         "wrist camera); each step one at random is cut into the table's depth (the D435i's stereo "
+                         "shadow along the gripper, which the renderer does not have)")
+parser.add_argument("--fill-holes", action="store_true",
+                    help="masks policies: fill the depth holes inside the masks (pdata.fill_depth_holes), as the "
+                         "policy server does on the robot")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -111,6 +118,7 @@ else:
     CAM_MODEL = None
 TASK_DEF = tasks.get(TASK)
 MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0}.get(TASK, 60.0)
+REAL_HOLES = None if args.real_holes is None else torch.as_tensor(np.load(args.real_holes)["holes"]).bool()
 APPROACH = TASK in ("approach_pick", "approach_stack")  # the base drives up: report its closest approach
 STACK = TASK == "approach_stack"
 
@@ -156,6 +164,12 @@ class Evaluator:
             mask = pdata.center_crop(self.scene_labels(), self.crop, h_axis=-2)
             if args.mask_noise:
                 mask, depth = pdata.mask_noise(mask, depth, target=self.image_mode == "masks_target")
+            if REAL_HOLES is not None:
+                pick = torch.randint(len(REAL_HOLES), (self.n,), device=self.dev)
+                holes = pdata.center_crop(REAL_HOLES.to(self.dev)[pick], self.crop, h_axis=-2)
+                depth = torch.where(holes & (mask == ds.MASK_TABLE), torch.zeros_like(depth), depth)
+            if args.fill_holes:
+                depth = pdata.fill_depth_holes(mask, depth)
             image = pdata.masks_tensor(self.image_mode, mask, depth)
         else:
             image = pdata.image_tensor(pdata.center_crop(out["rgb"][..., :3], self.crop, h_axis=-3), depth)
@@ -373,7 +387,8 @@ def main() -> int:
             summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps))}
         (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}"
             f"{f'_speed{args.speed_scale:g}' if args.speed_scale != 1 else ''}"
-            f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}.json").write_text(
+            f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}"
+            f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}.json").write_text(
             json.dumps({"summary": summary, "episodes": results}, indent=1))
         summaries.append(summary)
         print(f"EVAL {path.name}: success {len(ok)}/{len(results)}, picked {summary['picked']}/{len(results)}, "
