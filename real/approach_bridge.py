@@ -45,6 +45,7 @@ import argparse
 import atexit
 import json
 import os
+import signal
 import socket
 import sys
 import threading
@@ -59,6 +60,7 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image, JointState, LaserScan
 from std_msgs.msg import String
@@ -117,7 +119,10 @@ p.add_argument('--lift', type=float, default=0.10, help='[m] stop once the held 
 p.add_argument('--stack', action='store_true', help='an approach_stack policy (see above)')
 args = p.parse_args()
 
-rclpy.init()
+# rclpy's own SIGINT handler shuts the context down at once, before the finally below can send the base a zero
+# twist and write run.json (2026-12-18); without it Ctrl-C is a KeyboardInterrupt in the main loop, and SIGTERM too
+rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+signal.signal(signal.SIGTERM, signal.default_int_handler)
 node = rclpy.create_node('approach_pick_policy_bridge')
 lock, send_lock = threading.Lock(), threading.Lock()
 latest = {}  # joints, images (with their arrival time), odom
