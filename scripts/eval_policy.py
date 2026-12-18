@@ -47,6 +47,12 @@ parser.add_argument("--max-time", type=float, default=None, help="[s] of policy 
 parser.add_argument("--flow-steps", type=int, default=None, help="Euler steps (default: the checkpoint's)")
 parser.add_argument("--video", type=int, default=0, help="MP4s of the first K episodes (adds video cameras: few envs)")
 parser.add_argument("--mask-noise", action="store_true", help="masks policies: the training's mask / depth noise")
+parser.add_argument("--speed-scale", type=float, default=1.0,
+                    help="approach: base twists times this after the speed cap, as real/approach_bridge.py does")
+parser.add_argument("--base-stop", type=float, default=None,
+                    help="approach: [m] the base stops for good once the footprint's gap to the table, less --lead s "
+                         "at the current speed, is this (real/approach_bridge.py --stop-gap)")
+parser.add_argument("--lead", type=float, default=0.4, help="[s] see --base-stop")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -189,6 +195,7 @@ class Evaluator:
         arm_hold = np.array([sc.arm_start for sc in scen] + [np.zeros(6)] * (N - len(seeds)), dtype=float)
         chunks = [0] * N
         min_gap = [np.inf] * N  # approach_pick: the footprint's closest approach to the table edge [m]
+        base_locked = [None] * N  # --base-stop: the gap [m] at which the base was stopped for good
         results: dict[int, dict] = {}
         gen = torch.Generator(device=self.dev).manual_seed(0)
         while any(s in ("settle", "run", "final") for s in stage):
@@ -229,6 +236,17 @@ class Evaluator:
             if TASK_DEF.max_base_speed is not None:  # the base's speed limit, as in the collection (and on the robot)
                 over = np.abs(twist * BASE_SCALE) / np.asarray(TASK_DEF.max_base_speed)
                 twist = twist / np.maximum(1.0, over.max(axis=1, keepdims=True))
+            if APPROACH:
+                twist = twist * args.speed_scale
+                if args.base_stop is not None:
+                    base = obs["privileged"]["base_pose"].cpu().numpy().astype(float)
+                    speed = np.linalg.norm(obs["policy"]["base_odom_vel"].cpu().numpy()[:, :2], axis=1)
+                    for i in range(N):
+                        gap = -base[i, 0] - pls.base_front_reach(base[i, 2])
+                        if stage[i] == "run" and base_locked[i] is None and gap - speed[i] * args.lead <= args.base_stop:
+                            base_locked[i] = float(gap)
+                        if base_locked[i] is not None:
+                            twist[i] = 0.0
             for k in range(P):
                 act = torch.zeros(N, ACTION_DIM, device=self.dev)
                 act[:, BASE] = torch.as_tensor(twist, dtype=torch.float32, device=self.dev)
@@ -270,6 +288,7 @@ class Evaluator:
                                           **judge[i].result(cube[i], closed[i], *tgt(i)))
                         if APPROACH:
                             results[i]["min_gap"] = float(min_gap[i])
+                            results[i]["base_stopped_at"] = base_locked[i]
         return [results[i] for i in range(len(seeds))]
 
     def frame(self, i: int, seed: int, stage: str, judge, closed: bool, chunks: int) -> np.ndarray:
@@ -352,7 +371,9 @@ def main() -> int:
         if APPROACH:
             gaps = [r["min_gap"] for r in results]
             summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps))}
-        (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}.json").write_text(
+        (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}"
+            f"{f'_speed{args.speed_scale:g}' if args.speed_scale != 1 else ''}"
+            f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}.json").write_text(
             json.dumps({"summary": summary, "episodes": results}, indent=1))
         summaries.append(summary)
         print(f"EVAL {path.name}: success {len(ok)}/{len(results)}, picked {summary['picked']}/{len(results)}, "
