@@ -64,8 +64,9 @@ class ApproachSession:
     """One robot run: ``reset``, then ``add_frame`` per frame and ``act`` when the bridge wants a chunk."""
 
     def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
-                 flow_steps: int | None = None, decode=decode_jpeg):
+                 flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True):
         self.policy, self.masker, self.dev = policy, masker, device
+        self.fill_holes = fill_holes  # depth holes inside the masks filled (pdata.fill_depth_holes)
         self.gen, self.flow_steps, self.decode = generator, flow_steps, decode
         self.reset()
 
@@ -108,6 +109,8 @@ class ApproachSession:
         if cfg.min_depth_mm:
             depth = torch.where(depth < cfg.min_depth_mm, torch.zeros_like(depth), depth)
         mask, depth = pdata.center_crop(mask, cfg.crop, h_axis=-2), pdata.center_crop(depth, cfg.crop, h_axis=-2)
+        if self.fill_holes:  # the D435i's stereo shadow along the gripper (pdata.fill_depth_holes)
+            depth = pdata.fill_depth_holes(mask, depth)
         images = pdata.masks_tensor(cfg.image_mode, mask, depth)[None]
         arm_q = np.stack([f.arm_q for f in frames]).astype(np.float32)
         finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)

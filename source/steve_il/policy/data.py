@@ -137,6 +137,39 @@ def mask_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, target: bool =
     return torch.stack(chans, dim=-3)
 
 
+FILL_ITERS = 32  # [px] fill_depth_holes reaches this far into a hole
+
+
+def fill_depth_holes(mask: torch.Tensor, depth_mm: torch.Tensor, labels=(1, 2, 3), iters: int = FILL_ITERS):
+    """Depth [..., H, W] with the pixels of no depth (0) inside each label's mask filled from that label's valid
+    neighbours (the mean of the 3 x 3 neighbourhood, grown inwards one pixel per iteration); other pixels unchanged.
+
+    The real D435i on the wrist has a band of no depth along the gripper's outline (the stereo shadow of the gripper
+    right in front of the lens: 18 % of the table's pixels in the real run of 2026-12-18), which the renderer does not
+    have; with it the approach_pick policy tilted the camera half as much as with the band filled, and lost the cube."""
+    shape = depth_mm.shape
+    m = mask.reshape(-1, 1, *shape[-2:])
+    d = depth_mm.reshape(-1, 1, *shape[-2:]).float()
+    out = d.clone()
+    for lab in labels:
+        inside = m == lab
+        if not inside.any():
+            continue
+        valid = inside & (d > 0)
+        val, cnt = torch.where(valid, d, torch.zeros_like(d)), valid.float()
+        for _ in range(iters):
+            hole = inside & (cnt == 0)
+            s = F.avg_pool2d(val, 3, 1, 1, count_include_pad=True) * 9  # 3 x 3 sums (zero outside the image)
+            c = F.avg_pool2d(cnt, 3, 1, 1, count_include_pad=True) * 9
+            new = hole & (c > 0.5)
+            if not new.any():
+                break
+            val = torch.where(new, s / c.clamp(min=1e-6), val)
+            cnt = torch.where(new, torch.ones_like(cnt), cnt)
+        out = torch.where(inside & (d == 0) & (cnt > 0), val, out)
+    return out.reshape(shape).to(depth_mm.dtype)
+
+
 def masks_tensor(image_mode: str, mask: torch.Tensor, depth_mm: torch.Tensor) -> torch.Tensor:
     """``mask_image_tensor`` for a mask image mode (``MASK_MODES``)."""
     if image_mode not in MASK_MODES:
