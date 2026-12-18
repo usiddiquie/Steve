@@ -28,12 +28,21 @@ Safety (stops at once: the arm's trajectory cancelled, the base at zero):
 * the arm must start within ``START_TOL`` of ``ARM_LOOK`` on every joint, the gripper open;
 * every arm target within the demos' range around ``ARM_LOOK`` (``MIN_FROM_LOOK`` .. ``MAX_FROM_LOOK``) and within
   ``MAX_STEP`` of the one before; every twist within ``APPROACH_SPEED`` (+5%);
-* the base at most ``--max-drive`` from where it started (odometry); /odom and the camera must keep coming;
+* before anything moves, the gap from the base's footprint to the table edge is measured in the wrist camera's depth
+  (``table_gap.py``) and must be in ``--min-start-gap`` .. ``--max-start-gap`` (the demos started 0.90-1.10 m away),
+  the table turned at most ``--max-start-yaw``. (2026-12-18: started 0.66 m away, the policy drove into the table.)
+* the base stops for good (the arm goes on) once the measured gap minus the distance driven (odometry), less what it
+  covers in ``--lead`` s at its current speed, is ``--stop-gap``; the whole run stops at ``--hard-gap`` or after
+  ``--max-drive``; it also stops for good when a laser scanner sees anything within ``--scan-stop`` ahead of the
+  footprint (the scanners are low: they see the table's legs, not its top);
+* the policy's twists are scaled by ``--speed-scale`` (direction kept) and held at most ``HOLD`` s after a chunk;
+* /odom, the scanners and the camera must keep coming;
 * a server error or no answer within ``--server-timeout``; at most ``--max-time`` seconds; Ctrl-C.
 The real base's laser scanners also safety-stop it close to the table (the policy was trained to stop 22 cm short).
 Run it with someone at the E-stop and the teach pendant's speed slider low for the first runs.
 """
 import argparse
+import atexit
 import json
 import os
 import socket
@@ -51,11 +60,12 @@ from nav_msgs.msg import Odometry
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import Image, JointState
+from sensor_msgs.msg import CameraInfo, Image, JointState, LaserScan
 from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import table_gap  # noqa: E402
 import wire  # noqa: E402
 from kinematics import Chain  # noqa: E402
 
@@ -75,7 +85,7 @@ STACK_MAX_FROM_LOOK = np.array([1.15, 1.38, 0.85, 0.81, 0.39, 2.67])
 RELEASE_UP = 0.08  # [m] --stack: done once the TCP is this far above where the gripper let go
 MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
 APPROACH_SPEED = np.array([0.25, 0.25, 0.5])  # [m/s, m/s, rad/s] Steve_il approach_pick_scene.APPROACH_SPEED
-HOLD = 0.3  # [s] the last twist held after a chunk while the next one is on its way
+HOLD = 0.15  # [s] the last twist held after a chunk while the next one is on its way (0.3 until 2026-12-18)
 DT = 0.1
 IMAGE = (640, 480)  # sent to the server (masks at full resolution)
 SIZE = (128, 96)  # the policy's depth, Steve_il wrist_camera.D435I
@@ -90,7 +100,15 @@ p = argparse.ArgumentParser()
 p.add_argument('--dry', action='store_true', help='stream and ask, move nothing (no /cmd_vel either)')
 p.add_argument('--log', default=None, help='save every frame (JPEG + state) and every chunk here')
 p.add_argument('--max-time', type=float, default=60.0)
-p.add_argument('--max-drive', type=float, default=1.3, help='[m] farthest the base may get from where it started')
+p.add_argument('--max-drive', type=float, default=1.0, help='[m] farthest the base may get from where it started')
+p.add_argument('--min-start-gap', type=float, default=0.88, help='[m] footprint to the table edge at the start')
+p.add_argument('--max-start-gap', type=float, default=1.12, help='[m]')
+p.add_argument('--max-start-yaw', type=float, default=22.0, help='[deg] the table edge turned from square at the start')
+p.add_argument('--stop-gap', type=float, default=0.20, help='[m] the base stops for good this close (predicted)')
+p.add_argument('--lead', type=float, default=0.4, help='[s] the gap is predicted this far ahead at the current speed')
+p.add_argument('--hard-gap', type=float, default=0.12, help='[m] the whole run stops this close (odometry)')
+p.add_argument('--scan-stop', type=float, default=0.15, help='[m] a scanner point this close ahead: the base stops')
+p.add_argument('--speed-scale', type=float, default=0.6, help='policy twists times this (direction kept)')
 p.add_argument('--server-timeout', type=float, default=3.0, help='[s]')
 p.add_argument('--port', type=int, default=5555)
 p.add_argument('--table-z', type=float, default=0.717, help='[m] table top in base_link (twin check 2026-12-15)')
@@ -105,7 +123,8 @@ lock, send_lock = threading.Lock(), threading.Lock()
 latest = {}  # joints, images (with their arrival time), odom
 # shared with the ROS thread: the chunk the base follows, the base stopped for good, frames, an error to stop on
 S = {'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
-     'last_rgb': None, 'sock': None, 'goal': None}
+     'last_rgb': None, 'sock': None, 'goal': None, 'gap': None, 'lock_why': None, 'scan_T': None, 'scan_min': {},
+     'spin': True}
 sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
 
 
@@ -142,6 +161,28 @@ node.create_subscription(JointState, '/joint_states', on_joints, 10)
 node.create_subscription(Odometry, '/odom', on_odom, 10)
 node.create_subscription(Image, f'{CAM}/color/image_raw', keep('rgb'), sensor)
 node.create_subscription(Image, f'{CAM}/aligned_depth_to_color/image_raw', keep('depth'), sensor)
+node.create_subscription(CameraInfo, f'{CAM}/color/camera_info', keep('info'), sensor)
+
+
+def on_scan(name):
+    """Closest scanner point ahead of the footprint (within its width): [m] ahead of the front, with its time."""
+    def cb(m):
+        T = (S['scan_T'] or {}).get(name)
+        if T is None:
+            return
+        r = np.asarray(m.ranges, dtype=float)
+        a = m.angle_min + m.angle_increment * np.arange(r.size)
+        ok = np.isfinite(r) & (r > max(m.range_min, 0.05)) & (r < m.range_max)
+        p = np.stack([r * np.cos(a), r * np.sin(a), np.zeros_like(r)], -1)[ok] @ T[:3, :3].T + T[:3, 3]
+        ahead = p[(p[:, 0] > table_gap.BASE_FRONT_X - 0.02) & (np.abs(p[:, 1]) < table_gap.BASE_HALF_WIDTH + 0.05)]
+        d = float(np.min(ahead[:, 0]) - table_gap.BASE_FRONT_X) if len(ahead) else np.inf
+        with lock:
+            S['scan_min'][name] = (d, time.monotonic())
+    return cb
+
+
+for _name in ('lidar_1', 'lidar_2'):
+    node.create_subscription(LaserScan, f'/{_name}/scan', on_scan(_name), sensor)
 desc = []
 node.create_subscription(String, '/robot_description', lambda m: desc.append(m.data),
                          QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -159,6 +200,39 @@ def fail(msg):
         S['base_locked'] = True
 
 
+def lock_base(why):
+    """The base stops for good (the arm goes on)."""
+    with lock:
+        if not S['base_locked']:
+            S['base_locked'], S['lock_why'] = True, why
+            print(f'  base stopped for good: {why}', flush=True)
+
+
+def gap_left():
+    """[m] the measured start gap less the distance driven (odometry); None before the measurement."""
+    return None if S['gap'] is None else S['gap'] - driven()
+
+
+def base_guard(now):
+    """Every 0.05 s while the base may move: stop it near the table or near anything the scanners see."""
+    with lock:
+        odom, scans = latest.get('odom'), dict(S['scan_min'])
+    if args.dry or S['gap'] is None or not S['streaming']:
+        return
+    left = gap_left()
+    if left <= args.hard_gap:
+        return fail(f'{left:.2f} m from the table (--hard-gap {args.hard_gap})')
+    speed = 0.0 if odom is None else float(np.linalg.norm(odom[0][:2]))
+    if left - speed * args.lead <= args.stop_gap:
+        lock_base(f'{left:.2f} m from the table at {speed:.2f} m/s (--stop-gap {args.stop_gap})')
+    for name in ('lidar_1', 'lidar_2'):
+        d, t = scans.get(name, (None, 0.0))
+        if d is None or now - t > STALE:
+            return fail(f'{name} scan stopped')
+        if d <= args.scan_stop:
+            lock_base(f'{name} sees something {d:.2f} m ahead of the base (--scan-stop {args.scan_stop})')
+
+
 def current_twist(now):
     """The twist the base should have now: the chunk's step, then the last one held for HOLD, else zero."""
     with lock:
@@ -168,9 +242,9 @@ def current_twist(now):
     t0, twists = chunk
     k = int((now - t0) // DT)
     if 0 <= k < len(twists):
-        return twists[k]
+        return twists[k] * args.speed_scale
     if k >= len(twists) and now - t0 < len(twists) * DT + HOLD:
-        return twists[-1]
+        return twists[-1] * args.speed_scale
     return np.zeros(3)
 
 
@@ -181,8 +255,10 @@ def publish_twist(v):
 
 
 def cmd_tick():
+    now = time.monotonic()
+    base_guard(now)
     if not args.dry:
-        publish_twist(current_twist(time.monotonic()))
+        publish_twist(current_twist(now))
 
 
 def frame_tick():
@@ -229,6 +305,11 @@ node.create_timer(0.05, cmd_tick)
 node.create_timer(DT, frame_tick)
 executor = SingleThreadedExecutor()
 executor.add_node(node)
+
+
+def spin():
+    while S['spin']:
+        executor.spin_once(timeout_sec=0.05)
 
 
 def wait(fut, timeout):
@@ -348,7 +429,9 @@ def ask(sock, **msg):
 
 def main():
     global CHAIN, FLOOR
-    threading.Thread(target=executor.spin, daemon=True).start()
+    spinner = threading.Thread(target=spin, daemon=True)
+    spinner.start()
+    atexit.register(lambda: (S.__setitem__('spin', False), spinner.join(timeout=1.0)))  # also on sys.exit
     if not args.dry and (not arm.wait_for_server(timeout_sec=5) or not grip.wait_for_server(timeout_sec=5)):
         sys.exit('arm or gripper action server missing')
     end = time.monotonic() + 5
@@ -357,6 +440,7 @@ def main():
     if not desc:
         sys.exit('no /robot_description: no table floor, not running')
     CHAIN, FLOOR = Chain(desc[0], 'base_link', 'gripper_tcp'), args.table_z + args.clearance
+    S['scan_T'] = {n: Chain(desc[0], 'base_link', f'{n}_link').fk({}) for n in ('lidar_1', 'lidar_2')}
     q0, g0 = joints()
     off = np.max(np.abs(q0 - np.array(ARM_LOOK)))
     print(f'arm {off:.3f} rad from the look pose, gripper reading {g0:.3f}', flush=True)
@@ -367,6 +451,38 @@ def main():
     if odom is None and not args.dry:
         sys.exit('no /odom: start the base (real_steve_bringup base.launch.py)')
     S['odom_start'] = None if odom is None else odom[1].copy()
+    end = time.monotonic() + 3
+    while not all(k in latest for k in ('depth', 'info')) and time.monotonic() < end:
+        time.sleep(0.05)
+    with lock:
+        depth, info = latest.get('depth'), latest.get('info')
+    if depth is None or info is None:
+        sys.exit('no depth image or camera_info: not running')
+    d = img_to_np(depth[0]).astype(float) / 1000.0
+    K = np.array(info[0].k, dtype=float).reshape(3, 3)
+    if d.shape[::-1] != (info[0].width, info[0].height):
+        K = table_gap.scale_K(K, (info[0].width, info[0].height), d.shape[::-1])
+    cam = Chain(desc[0], 'base_link', 'droid_d435i')  # the colour optical frame (calibrated 2026-12-15)
+    meas = table_gap.measure(d, K, cam.fk(dict(zip(NAMES, q0))), args.table_z)
+    if not meas['ok']:
+        print(f'table edge not measured: {meas["why"]}', flush=True)
+        if not args.dry:
+            sys.exit('no start gap: not running')
+    else:
+        print(f'table edge: footprint {meas["gap"]:.2f} m from it (base_link {meas["dist"]:.2f} m), turned '
+              f'{np.degrees(meas["yaw"]):+.1f} deg, {meas["strips"]} strips (fit within {meas["resid"] * 100:.1f} cm); '
+              f'allowed {args.min_start_gap:.2f}-{args.max_start_gap:.2f} m, {args.max_start_yaw:.0f} deg', flush=True)
+        bad = not (args.min_start_gap <= meas['gap'] <= args.max_start_gap) or abs(np.degrees(meas['yaw'])) > args.max_start_yaw
+        if bad and not args.dry:
+            sys.exit('start gap or yaw outside the demos\' range: not running')
+        S['gap'] = meas['gap']
+        drive = min(args.max_drive, meas['gap'] - args.hard_gap)
+        print(f'base: stops for good {args.stop_gap:.2f} m from the table (after ~{meas["gap"] - args.stop_gap:.2f} m), '
+              f'run stops at {args.hard_gap:.2f} m or {drive:.2f} m driven; twists x {args.speed_scale}', flush=True)
+        args.max_drive = drive
+    with lock:
+        scans = dict(S['scan_min'])
+    print('scanners: nearest ahead of the footprint', {k: round(v[0], 2) for k, v in scans.items()}, flush=True)
     if args.log:
         os.makedirs(args.log, exist_ok=True)
     sock = socket.create_connection(('127.0.0.1', args.port), timeout=args.server_timeout)
@@ -466,7 +582,10 @@ def main():
         sock.close()
         if args.log:
             json.dump({'chunks': chunks, 'steps': step, 'frames': S['frame'], 'time': time.monotonic() - t0,
-                       'end': why, 'driven': driven()}, open(os.path.join(args.log, 'run.json'), 'w'))
+                       'end': why, 'driven': driven(), 'start_gap': S['gap'], 'base_stop': S['lock_why']},
+                      open(os.path.join(args.log, 'run.json'), 'w'))
+        S['spin'] = False
+        spinner.join(timeout=1.0)
         executor.shutdown()
         node.destroy_node()
         rclpy.shutdown()
