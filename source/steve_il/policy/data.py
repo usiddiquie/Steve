@@ -138,11 +138,16 @@ def mask_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, target: bool =
 
 
 FILL_ITERS = 32  # [px] fill_depth_holes reaches this far into a hole
+FILL_MIN_MM = 400  # fill_depth_holes leaves a hole empty where the filled depth would be nearer than this
 
 
-def fill_depth_holes(mask: torch.Tensor, depth_mm: torch.Tensor, labels=(1, 2, 3), iters: int = FILL_ITERS):
-    """Depth [..., H, W] with the pixels of no depth (0) inside each label's mask filled from that label's valid
+def fill_depth_holes(mask: torch.Tensor, depth_mm: torch.Tensor, labels=(1,), iters: int = FILL_ITERS,
+                     min_mm: float = FILL_MIN_MM):
+    """Depth [..., H, W] with the pixels of no depth (0) inside the table's mask (``labels``) filled from its valid
     neighbours (the mean of the 3 x 3 neighbourhood, grown inwards one pixel per iteration); other pixels unchanged.
+    Holes whose fill would be nearer than ``min_mm`` stay empty: near the camera no depth means "nearer than the
+    D435i's minimum" (the training zeroes those too, ``min_depth_mm``; filling them, the cube's included, kept the
+    simulated policy from ever closing the gripper: 0/10 against 10/10).
 
     The real D435i on the wrist has a band of no depth along the gripper's outline (the stereo shadow of the gripper
     right in front of the lens: 18 % of the table's pixels in the real run of 2026-12-18), which the renderer does not
@@ -166,7 +171,7 @@ def fill_depth_holes(mask: torch.Tensor, depth_mm: torch.Tensor, labels=(1, 2, 3
                 break
             val = torch.where(new, s / c.clamp(min=1e-6), val)
             cnt = torch.where(new, torch.ones_like(cnt), cnt)
-        out = torch.where(inside & (d == 0) & (cnt > 0), val, out)
+        out = torch.where(inside & (d == 0) & (cnt > 0) & (val >= min_mm), val, out)
     return out.reshape(shape).to(depth_mm.dtype)
 
 
