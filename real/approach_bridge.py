@@ -64,7 +64,7 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image, JointState, LaserScan
 from std_msgs.msg import String
-from trajectory_msgs.msg import JointTrajectoryPoint
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -142,7 +142,7 @@ node = rclpy.create_node('approach_pick_policy_bridge')
 lock, send_lock = threading.Lock(), threading.Lock()
 latest = {}  # joints, images (with their arrival time), odom
 # shared with the ROS thread: the chunk the base follows, the base stopped for good, frames, an error to stop on
-S = {'cmd_log': [], 'lock_t': None, 'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
+S = {'cmd_log': [], 'drive_log': [], 'lock_t': None, 'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
      'last_rgb': None, 'sock': None, 'goal': None, 'gap': None, 'lock_why': None, 'scan_T': None, 'scan_min': {},
      'spin': True}
 sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
@@ -200,6 +200,16 @@ def on_scan(name):
             S['scan_min'][name] = (d, time.monotonic())
     return cb
 
+
+def on_drives(m):
+    """The base driver's wheel commands (100 Hz): when it is told to stop, does it? (2026-12-19: the base went on
+    0.5 s at full speed after the bridge's zero twists.)"""
+    if S['streaming'] and m.points:
+        v = [abs(x) for n, x in zip(m.joint_names, m.points[0].velocities) if 'wheel' in n]
+        S['drive_log'].append((time.monotonic(), max(v) if v else np.nan))
+
+
+node.create_subscription(JointTrajectory, '/drives/joint_trajectory', on_drives, 10)
 
 for _name in ('lidar_1', 'lidar_2'):
     node.create_subscription(LaserScan, f'/{_name}/scan', on_scan(_name), sensor)
@@ -670,6 +680,10 @@ def main():
                 c = np.array(S['cmd_log'], dtype=float)
                 c[:, 0] -= t0
                 np.save(os.path.join(args.log, 'cmd_vel.npy'), c)
+            if S['drive_log']:  # the driver's wheel commands: t (as run.json), the largest wheel speed [rad/s]
+                c = np.array(S['drive_log'], dtype=float)
+                c[:, 0] -= t0
+                np.save(os.path.join(args.log, 'drives.npy'), c)
         S['spin'] = False
         spinner.join(timeout=1.0)
         executor.shutdown()
