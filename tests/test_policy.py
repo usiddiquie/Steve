@@ -219,6 +219,51 @@ class TestRollout(unittest.TestCase):
         self.assertTrue(closed)
         self.assertTrue(q.empty)  # only n_exec of the chunk
 
+    def test_action_queue_smooth(self):
+        q = rollout.ActionQueue(n_exec=8, period=3, smooth=(0.5, 1.5))
+        q.reset(np.zeros(6))
+        chunk = np.zeros((16, 10))
+        chunk[:, 3:9] = np.linspace(0.05, 0.8, 16)[:, None]  # 0.4 rad in the executed 8 steps: must take longer
+        chunk[:, 0] = 0.8
+        chunk[6:, 9] = 1
+        q.push(chunk)
+        steps = [q.pop() for _ in range(len(q.actions))]
+        self.assertGreater(len(steps), 8)  # stretched
+        arm = np.concatenate([s[1] for s in steps])
+        np.testing.assert_allclose(arm[-1], chunk[7, 3:9], atol=1e-9)  # ends on the last executed target
+        self.assertLess(np.abs(arm[1] - arm[0]).max(), np.abs(arm[len(arm) // 2] - arm[len(arm) // 2 - 1]).max())
+        f = len(steps) / 8
+        self.assertAlmostEqual(sum(s[0][0] for s in steps) * 1.0, 0.8 * 8, places=6)  # same ground: twist / f, f x long
+        self.assertAlmostEqual(steps[0][0][0], 0.8 / f)
+        self.assertTrue(steps[-1][2] and not steps[0][2])
+        np.testing.assert_allclose(q.tail, chunk[8:, 3:9])
+
+    def test_smooth_chunk_limits(self):
+        from steve_il.policy import smooth_chunk as smc
+        rng = np.random.default_rng(0)
+        for _ in range(20):
+            q0 = rng.uniform(-1, 1, 6)
+            T = q0 + np.cumsum(rng.normal(0.03, 0.02, (8, 6)), 0)
+            sc = smc.SmoothChunk(q0, T, 0.1, 0.5, 1.5)
+            t = np.linspace(0, sc.duration, 2001)
+            q, v, a = sc.at(t)
+            np.testing.assert_allclose(q[0], q0, atol=1e-12)
+            np.testing.assert_allclose(q[-1], T[-1], atol=1e-12)
+            self.assertLessEqual(np.abs(v).max(), 0.5 + 1e-6)
+            self.assertLessEqual(np.abs(a).max(), 1.5 + 1e-3)
+            self.assertLess(np.abs(v[[0, -1]]).max(), 1e-9)  # at rest at both ends
+            self.assertLess(np.abs(a[[0, -1]]).max(), 1e-9)
+            np.testing.assert_allclose(np.gradient(q, t, axis=0)[5:-5], v[5:-5], atol=2e-3)
+            self.assertGreaterEqual(sc.duration, 0.8 - 1e-9)
+
+    def test_pick_sample(self):
+        arm = np.zeros((3, 16, 6))
+        arm[0] += 0.3
+        arm[2] -= 0.05
+        self.assertEqual(rollout.pick_sample(arm, None, 8), 1)  # the medoid
+        self.assertEqual(rollout.pick_sample(arm, np.full((8, 6), 0.25), 8), 0)  # carries on the last chunk
+        self.assertEqual(rollout.pick_sample(arm[:1], np.ones((8, 6)), 8), 0)
+
     def test_gripper_driver_follows_the_expert(self):
         from steve_il.collect import episode as epi
         from steve_il.envs import pick_place_scene as pps

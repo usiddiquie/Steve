@@ -21,6 +21,7 @@ from steve_il.collect import episode as epi
 from steve_il.envs import pick_place_scene as pps
 from steve_il.planning import whole_body_control as wbc
 from steve_il.policy import data as pdata
+from steve_il.policy import smooth_chunk
 from steve_il.robots.gripper import GRIP_OPEN
 
 CONTROL_DT = pdata.POLICY_DT / ds.RENDER_PERIOD
@@ -29,14 +30,34 @@ LIFTED = 0.05  # [m] the cube this far above its start: picked
 DROPPED_Z = pps.TABLE_TOP_Z - 0.1  # [m] cube centre below this: on the floor
 
 
+def pick_sample(arm: np.ndarray, prev_tail: np.ndarray | None, n_exec: int = pdata.N_ACTION_STEPS) -> int:
+    """Which of several sampled chunks to run: ``arm`` [S, H, 6] their absolute arm targets. With ``prev_tail`` (the
+    run chunk's arm targets after its executed steps, [H - n_exec, 6]: where it meant to go next) the sample that
+    starts closest to it (mean distance over the overlap), so that one chunk carries on the last; without, the
+    medoid of the executed steps (the least unusual sample)."""
+    if len(arm) == 1:
+        return 0
+    if prev_tail is not None and len(prev_tail):
+        k = min(len(prev_tail), n_exec)
+        return int(np.argmin(np.linalg.norm(arm[:, :k] - prev_tail[None, :k], axis=-1).mean(-1)))
+    a = arm[:, :n_exec].reshape(len(arm), -1)
+    return int(np.argmin(np.linalg.norm(a[:, None] - a[None], axis=-1).sum(1)))
+
+
 class ActionQueue:
-    def __init__(self, n_exec: int = pdata.N_ACTION_STEPS, period: int = ds.RENDER_PERIOD):
-        self.n_exec, self.period = n_exec, period
-        self.actions: list[np.ndarray] = []
+    """``smooth``: (v_max, a_max) to run each chunk's arm as ``smooth_chunk.SmoothChunk`` (as the real bridge's
+    ``--smooth``; the chunk then takes as many 10 Hz steps as its duration, its twists and gripper flags stretched
+    with it), None for the targets as they are."""
+
+    def __init__(self, n_exec: int = pdata.N_ACTION_STEPS, period: int = ds.RENDER_PERIOD,
+                 smooth: tuple[float, float] | None = None):
+        self.n_exec, self.period, self.smooth = n_exec, period, smooth
+        self.actions: list[tuple[np.ndarray, np.ndarray, bool]] = []
         self.arm_prev: np.ndarray | None = None
+        self.tail: np.ndarray | None = None  # the last chunk's arm targets after its executed steps (pick_sample)
 
     def reset(self, arm_q) -> None:
-        self.actions = []
+        self.actions, self.tail = [], None
         self.arm_prev = np.asarray(arm_q, dtype=float).copy()
 
     @property
@@ -45,17 +66,32 @@ class ActionQueue:
 
     def push(self, chunk: np.ndarray) -> None:
         """A chunk [H, ACTION_DIM] with absolute arm targets."""
-        self.actions = [np.asarray(a, dtype=float) for a in chunk[: self.n_exec]]
+        chunk = np.asarray(chunk, dtype=float)
+        exe, self.tail = chunk[: self.n_exec], chunk[self.n_exec:, pdata.ARM].copy()
+        P, self.actions = self.period, []
+        if self.smooth is None:
+            # within a step the arm target moves linearly from the last step's target to this one's
+            w = (np.arange(1, P + 1) / P)[:, None]
+            prev = self.arm_prev
+            for a in exe:
+                target = a[pdata.ARM]
+                self.actions.append((a[pdata.BASE].copy(), prev + w * (target - prev), bool(a[pdata.GRIPPER] > 0.5)))
+                prev = target
+            self.arm_prev = prev.copy()
+            return
+        sc = smooth_chunk.SmoothChunk(self.arm_prev, exe[:, pdata.ARM], dt=pdata.POLICY_DT,
+                                      v_max=self.smooth[0], a_max=self.smooth[1])
+        steps, f = round(sc.duration / pdata.POLICY_DT), sc.stretch
+        for j in range(steps):
+            a = exe[min(int(j / f + 1e-9), len(exe) - 1)]
+            arm = sc.at((j * P + np.arange(1, P + 1)) * pdata.POLICY_DT / P)[0]
+            self.actions.append((a[pdata.BASE] / f, arm, bool(a[pdata.GRIPPER] > 0.5)))
+        self.arm_prev = sc.q1.copy()
 
     def pop(self) -> tuple[np.ndarray, np.ndarray, bool]:
         """The next 10 Hz step: base twist (normalised) [3], arm targets for its control steps [period, 6], gripper
         closed."""
-        a = self.actions.pop(0)
-        target = a[pdata.ARM]
-        w = (np.arange(1, self.period + 1) / self.period)[:, None]
-        arm = self.arm_prev + w * (target - self.arm_prev)
-        self.arm_prev = target.copy()
-        return a[pdata.BASE].copy(), arm, bool(a[pdata.GRIPPER] > 0.5)
+        return self.actions.pop(0)
 
 
 class GripperDriver:

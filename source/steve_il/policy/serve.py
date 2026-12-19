@@ -29,6 +29,7 @@ from steve_il.robots import base_limits as lim
 from steve_il.robots import gripper as grip
 
 from . import data as pdata
+from . import rollout
 
 
 def base_twist(action_base: np.ndarray, max_speed=aps.APPROACH_SPEED) -> np.ndarray:
@@ -64,10 +65,11 @@ class ApproachSession:
     """One robot run: ``reset``, then ``add_frame`` per frame and ``act`` when the bridge wants a chunk."""
 
     def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
-                 flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True):
+                 flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True, samples: int = 1):
         self.policy, self.masker, self.dev = policy, masker, device
         self.fill_holes = fill_holes  # depth holes inside the masks filled (pdata.fill_depth_holes)
         self.gen, self.flow_steps, self.decode = generator, flow_steps, decode
+        self.samples = samples  # chunks sampled per act; the one that carries on the last runs (rollout.pick_sample)
         self.reset()
 
     def reset(self) -> None:
@@ -76,6 +78,7 @@ class ApproachSession:
         self.masked: list[Frame] = []  # the newest obs_horizon masked frames
         self.skipped = 0  # frames never masked (the masker behind)
         self.mask_ms = 0.0
+        self.tail: np.ndarray | None = None  # the last chunk's arm targets after its executed steps
 
     def add_frame(self, msg: dict) -> None:
         f = Frame(int(msg["index"]), np.asarray(msg["depth_mm"]), np.asarray(msg["arm_q"], np.float64),
@@ -124,9 +127,14 @@ class ApproachSession:
         t0 = time.perf_counter()
         images, low, frames = self.observation()
         cfg = self.policy.cfg
+        S = self.samples
         with torch.no_grad():
-            chunk = self.policy.sample(images, low, steps=self.flow_steps, generator=self.gen)[0].float().cpu().numpy()
-        chunk = pdata.absolute(chunk, frames[-1].arm_q.astype(np.float32))[: cfg.n_action_steps]
+            chunks = self.policy.sample(images.repeat_interleave(S, 0), low.repeat_interleave(S, 0),
+                                        steps=self.flow_steps, generator=self.gen).float().cpu().numpy()
+        chunks = pdata.absolute(chunks, np.repeat(frames[-1].arm_q.astype(np.float32)[None], S, axis=0))
+        k = rollout.pick_sample(chunks[:, :, pdata.ARM], self.tail, cfg.n_action_steps)
+        self.tail = chunks[k, cfg.n_action_steps:, pdata.ARM].astype(np.float64)
+        chunk = chunks[k, : cfg.n_action_steps]
         last = frames[-1]
         return {"arm": chunk[:, pdata.ARM].astype(np.float64), "closed": chunk[:, pdata.GRIPPER] > 0.5,
                 "twist": base_twist(chunk[:, pdata.BASE]), "frames": np.array([f.index for f in frames]),

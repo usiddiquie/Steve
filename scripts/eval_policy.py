@@ -36,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
 
 from isaaclab.app import AppLauncher  # noqa: E402
+from steve_il.policy import smooth_chunk  # noqa: E402  (numpy only)
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument("--run", type=Path, required=True, help="training run directory (outputs/fm/<name>)")
@@ -57,6 +58,12 @@ parser.add_argument("--real-holes", type=Path, default=None,
                     help="masks policies: an .npz of real depth-hole masks ('holes' [K, 96, 128] bool, from the real "
                          "wrist camera); each step one at random is cut into the table's depth (the D435i's stereo "
                          "shadow along the gripper, which the renderer does not have)")
+parser.add_argument("--samples", type=int, default=1,
+                    help="chunks sampled per step; run the one that carries on the last (rollout.pick_sample)")
+parser.add_argument("--smooth", action="store_true",
+                    help="each chunk's arm as one smooth rest-to-rest motion (smooth_chunk; the real bridge's --smooth)")
+parser.add_argument("--v-max", type=float, default=smooth_chunk.V_MAX, help="[rad/s] --smooth: per joint")
+parser.add_argument("--a-max", type=float, default=smooth_chunk.A_MAX, help="[rad/s^2] --smooth: per joint")
 parser.add_argument("--fill-holes", action="store_true",
                     help="masks policies: fill the depth holes inside the masks (pdata.fill_depth_holes), as the "
                          "policy server does on the robot")
@@ -200,7 +207,10 @@ class Evaluator:
         obs = self.reset(scen)
         stage = ["settle"] * len(seeds) + ["idle"] * (N - len(seeds))
         left = [SETTLE_STEPS] * N
-        queue = [rollout.ActionQueue(policy.cfg.n_action_steps) for _ in range(N)]
+        smooth = (args.v_max, args.a_max) if args.smooth else None
+        queue = [rollout.ActionQueue(policy.cfg.n_action_steps, smooth=smooth) for _ in range(N)]
+        acc = [[] for _ in range(N)]  # the arm's joint acceleration [rad/s^2] (norm) every control step while running
+        vel_prev = None
         driver = [rollout.GripperDriver(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0) if LIFT_TASK or STACK else None)
                   for _ in range(N)]
         judge: list[rollout.Judge | None] = [None] * N
@@ -227,11 +237,16 @@ class Evaluator:
                 t0 = time.perf_counter()
                 images = torch.stack([torch.stack([h[0] for h in hist[i]]) for i in need])
                 lowdim = torch.stack([torch.stack([h[1] for h in hist[i]]) for i in need])
+                S = args.samples
+                if S > 1:
+                    images, lowdim = images.repeat_interleave(S, 0), lowdim.repeat_interleave(S, 0)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=images.is_cuda):
                     chunk = policy.sample(images, lowdim, steps=args.flow_steps, generator=gen)
-                chunk = pdata.absolute(chunk.float().cpu().numpy(), arm_q[need])
+                chunk = pdata.absolute(chunk.float().cpu().numpy(), np.repeat(arm_q[need], S, axis=0))
+                chunk = chunk.reshape(len(need), S, *chunk.shape[1:])
                 for j, i in enumerate(need):
-                    queue[i].push(chunk[j])
+                    k = rollout.pick_sample(chunk[j][:, :, pdata.ARM], queue[i].tail, policy.cfg.n_action_steps)
+                    queue[i].push(chunk[j, k])
                     chunks[i] += 1
                 self.timing["inference"] += time.perf_counter() - t0
                 self.timing["chunks"] += len(need)
@@ -269,6 +284,13 @@ class Evaluator:
                 t0 = time.perf_counter()
                 obs, *_ = self.env.step(act)
                 self.timing["env_step"] += time.perf_counter() - t0
+                vel = obs["privileged"]["arm_joint_vel"].cpu().numpy().astype(float)
+                if vel_prev is not None:
+                    a_norm = np.linalg.norm(vel - vel_prev, axis=1) / rollout.CONTROL_DT
+                    for i in range(N):
+                        if stage[i] == "run":
+                            acc[i].append(float(a_norm[i]))
+                vel_prev = vel
                 self.timing["control_steps"] += 1
                 for i, w in writers.items():
                     if i < len(seeds) and stage[i] != "done":
@@ -300,6 +322,8 @@ class Evaluator:
                         stage[i] = "done"
                         results[i] = dict(seed=seeds[i], chunks=chunks[i],
                                           **judge[i].result(cube[i], closed[i], *tgt(i)))
+                        a = np.array(acc[i] or [0.0])
+                        results[i]["arm_acc_p95"], results[i]["arm_acc_max"] = float(np.percentile(a, 95)), float(a.max())
                         if APPROACH:
                             results[i]["min_gap"] = float(min_gap[i])
                             results[i]["base_stopped_at"] = base_locked[i]
@@ -388,7 +412,10 @@ def main() -> int:
         (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}"
             f"{f'_speed{args.speed_scale:g}' if args.speed_scale != 1 else ''}"
             f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}"
-            f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}.json").write_text(
+            f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
+            f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
+            f"{f'_samples{args.samples}' if args.samples > 1 else ''}"
+            f"{f'_smooth{args.v_max:g}-{args.a_max:g}' if args.smooth else ''}.json").write_text(
             json.dumps({"summary": summary, "episodes": results}, indent=1))
         summaries.append(summary)
         print(f"EVAL {path.name}: success {len(ok)}/{len(results)}, picked {summary['picked']}/{len(results)}, "
