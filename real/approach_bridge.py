@@ -646,8 +646,21 @@ def main():
                 if not closed and grip_state['held']:
                     grip_state['z_open'] = tcp_z(q_now)  # let go of the cube (on the red one, if all went well)
                 print('  gripper', 'close (base stopped)' if closed else 'open', flush=True)
+            # --stack: the policy lets go part-way through a chunk (the retreat follows in the same chunk), so the
+            # gripper opens at that step, as in the simulation (2026-12-19: following the first step only, it never
+            # opened and the arm took the cube back up four times)
+            open_at = (int(np.argmin(want)) if args.stack and closed and not want.all() else None)
 
             def stop_when():
+                nonlocal closed, z_close
+                if open_at is not None and closed and S['chunk'] is not None:
+                    c0, _, cstep = S['chunk']
+                    if time.monotonic() >= c0 + open_at * cstep:
+                        closed, z_close = False, None
+                        gripper_goal(False)
+                        if grip_state['held']:
+                            grip_state['z_open'] = tcp_z(joints()[0])
+                        print(f'  gripper open (step {open_at} of the chunk)', flush=True)
                 if S['error']:
                     return S['error']
                 if driven() > args.max_drive:
