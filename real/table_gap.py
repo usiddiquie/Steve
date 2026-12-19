@@ -69,19 +69,26 @@ def measure(depth_m: np.ndarray, K: np.ndarray, T_cam: np.ndarray, table_z: floa
         return {'ok': False, 'strips': len(edge_y),
                 'why': f'table edge seen in {len(edge_y)} strips (need {MIN_STRIPS})'}
     # a strip whose nearest "table" point is something else (on the robot 2026-12-19: about 1 frame in 4, 0.47 m
-    # off the line, the gap 0.05-0.13 m short) is dropped, the worst first, while enough strips are left
+    # off the line) must not bend the line. The line through each pair of strips; the one most strips lie within
+    # FIT_TOL of wins (fewer: the smaller mean distance), refitted to those strips. (Dropping the worst strip one at
+    # a time instead settled on the wrong subset in 7 frames of 20: -18 deg against the others' 0 deg.)
     edge_y, edge_x = np.array(edge_y), np.array(edge_x)
-    while True:
-        b, a = np.polyfit(edge_y, edge_x, 1)  # edge: x = a + b y
-        err = np.abs(np.polyval([b, a], edge_y) - edge_x)
-        if err.max() <= FIT_TOL or len(edge_y) <= MIN_STRIPS:
-            break
-        keep = np.arange(len(edge_y)) != int(np.argmax(err))
-        edge_y, edge_x = edge_y[keep], edge_x[keep]
-    resid = float(err.max())
-    if resid > FIT_TOL:
-        return {'ok': False, 'strips': len(edge_y), 'resid': resid,
-                'why': f'no straight edge: {len(edge_y)} strips {resid * 100:.1f} cm off the line'}
+    best = None
+    for i in range(len(edge_y)):
+        for j in range(i + 1, len(edge_y)):
+            bb = (edge_x[j] - edge_x[i]) / (edge_y[j] - edge_y[i])
+            err = np.abs(edge_x[i] + bb * (edge_y - edge_y[i]) - edge_x)
+            ins = err <= FIT_TOL
+            key = (int(ins.sum()), -float(err[ins].mean()))
+            if best is None or key > best[0]:
+                best = (key, ins)
+    ins = best[1]
+    if ins.sum() < MIN_STRIPS:
+        return {'ok': False, 'strips': int(ins.sum()),
+                'why': f'no straight edge: at most {int(ins.sum())} strips on one line (need {MIN_STRIPS})'}
+    b, a = np.polyfit(edge_y[ins], edge_x[ins], 1)  # edge: x = a + b y
+    resid = float(np.abs(np.polyval([b, a], edge_y[ins]) - edge_x[ins]).max())
+    edge_y = edge_y[ins]
     yaw = float(np.arctan(b))
     dist = float(a * np.cos(yaw))  # base_link to the edge line
     return {'ok': True, 'gap': dist - front_reach(yaw), 'yaw': yaw, 'dist': dist, 'strips': len(edge_y),
