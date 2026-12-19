@@ -67,6 +67,11 @@ from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import smooth_chunk  # noqa: E402  (on the robot: copied next to this file)
+except ImportError:  # in the repository: source/steve_il/policy/smooth_chunk.py
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'source', 'steve_il', 'policy'))
+    import smooth_chunk  # noqa: E402
 import table_gap  # noqa: E402
 import wire  # noqa: E402
 from kinematics import Chain  # noqa: E402
@@ -89,6 +94,7 @@ MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99t
 APPROACH_SPEED = np.array([0.25, 0.25, 0.5])  # [m/s, m/s, rad/s] Steve_il approach_pick_scene.APPROACH_SPEED
 HOLD = 0.15  # [s] the last twist held after a chunk while the next one is on its way (0.3 until 2026-12-18)
 DT = 0.1
+SMOOTH_DT = 0.05  # [s] --smooth: the trajectory's point spacing
 IMAGE = (640, 480)  # sent to the server (masks at full resolution)
 SIZE = (128, 96)  # the policy's depth, Steve_il wrist_camera.D435I
 JPEG_QUALITY = 90
@@ -114,6 +120,10 @@ p.add_argument('--lead', type=float, default=0.4, help='[s] the gap is predicted
 p.add_argument('--hard-gap', type=float, default=0.12, help='[m] the whole run stops this close (odometry)')
 p.add_argument('--scan-stop', type=float, default=0.15, help='[m] a scanner point this close ahead: the base stops')
 p.add_argument('--speed-scale', type=float, default=0.6, help='policy twists times this (direction kept)')
+p.add_argument('--smooth', action='store_true',
+               help='each chunk\'s arm as one smooth rest-to-rest motion (smooth_chunk), longer where it must be')
+p.add_argument('--v-max', type=float, default=smooth_chunk.V_MAX, help='[rad/s] --smooth: per joint')
+p.add_argument('--a-max', type=float, default=smooth_chunk.A_MAX, help='[rad/s^2] --smooth: per joint')
 p.add_argument('--server-timeout', type=float, default=3.0, help='[s]')
 p.add_argument('--port', type=int, default=5555)
 p.add_argument('--table-z', type=float, default=0.717, help='[m] table top in base_link (twin check 2026-12-15)')
@@ -247,11 +257,11 @@ def current_twist(now):
         chunk, locked = S['chunk'], S['base_locked']
     if chunk is None or locked:
         return np.zeros(3)
-    t0, twists = chunk
-    k = int((now - t0) // DT)
+    t0, twists, step = chunk  # step: [s] each twist's time (DT, longer for a stretched --smooth chunk)
+    k = int((now - t0) // step)
     if 0 <= k < len(twists):
         return twists[k] * args.speed_scale
-    if k >= len(twists) and now - t0 < len(twists) * DT + HOLD:
+    if k >= len(twists) and now - t0 < len(twists) * step + HOLD:
         return twists[-1] * args.speed_scale
     return np.zeros(3)
 
@@ -385,6 +395,18 @@ def check(targets, twists, q_now):
     return None
 
 
+def path_problem(path):
+    """Why a smoothed arm path [m, 6] may not run (outside the demos' joint range, the TCP under the floor), or None."""
+    lo, hi = (STACK_MIN_FROM_LOOK, STACK_MAX_FROM_LOOK) if args.stack else (MIN_FROM_LOOK, MAX_FROM_LOOK)
+    d = path - np.array(ARM_LOOK)
+    if ((d < lo) | (d > hi)).any():
+        return 'leaves the demos\' joint range'
+    z = min(CHAIN.fk(dict(zip(NAMES, q)))[2, 3] for q in path[::2])
+    if z < FLOOR - 0.003:
+        return f'goes {100 * (FLOOR - z):.1f} cm under the table floor'
+    return None
+
+
 def driven():
     """[m] the base's distance from where it started (odometry)."""
     with lock:
@@ -393,14 +415,31 @@ def driven():
 
 
 def execute(targets, twists, q_now, stop_when):
-    """One arm trajectory through the targets (a point every DT) and the base twists alongside."""
+    """One arm trajectory through the targets (a point every DT; --smooth: one smooth motion, a point every
+    SMOOTH_DT) and the base twists alongside."""
     goal = FollowJointTrajectory.Goal()
     goal.trajectory.joint_names = NAMES
-    pts = np.vstack([q_now, targets])
-    for k in range(1, len(pts)):
-        t = DT * k
-        v = (pts[k + 1] - pts[k - 1]) / (2 * DT) if k + 1 < len(pts) else np.zeros(6)
-        pt = JointTrajectoryPoint(positions=[float(x) for x in pts[k]], velocities=[float(x) for x in v])
+    duration, step, plan = DT * len(targets), DT, None
+    if args.smooth:
+        sc = smooth_chunk.SmoothChunk(q_now, targets, DT, args.v_max, args.a_max)
+        t = np.append(np.arange(1, int(round(sc.duration / SMOOTH_DT))) * SMOOTH_DT, sc.duration)
+        pq, pv, pa = sc.at(t)
+        why = path_problem(pq)
+        if why:
+            print(f'  smooth path {why}: this chunk as it is', flush=True)
+        else:
+            plan = (t, pq, pv, pa)
+            duration, step = sc.duration, DT * sc.stretch
+            twists = np.asarray(twists) / sc.stretch  # the base covers the same ground in the longer time
+            print(f'  smooth: {sc.duration:.1f} s (path within {sc.fit_err:.3f} rad of the targets)', flush=True)
+    if plan is None:
+        pts = np.vstack([q_now, targets])
+        vs = [(pts[k + 1] - pts[k - 1]) / (2 * DT) if k + 1 < len(pts) else np.zeros(6) for k in range(1, len(pts))]
+        plan = (DT * np.arange(1, len(pts)), pts[1:], np.array(vs), None)
+    for k, t in enumerate(plan[0]):
+        pt = JointTrajectoryPoint(positions=[float(x) for x in plan[1][k]], velocities=[float(x) for x in plan[2][k]])
+        if plan[3] is not None:
+            pt.accelerations = [float(x) for x in plan[3][k]]
         pt.time_from_start = Duration(sec=int(t), nanosec=int(round((t % 1) * 1e9)))
         goal.trajectory.points.append(pt)
     f = arm.send_goal_async(goal)
@@ -408,11 +447,11 @@ def execute(targets, twists, q_now, stop_when):
         raise RuntimeError('trajectory not accepted')
     start = time.monotonic()
     with lock:
-        S['chunk'] = (start, np.array(twists))
+        S['chunk'] = (start, np.array(twists), step)
     handle = f.result()
     S['goal'] = handle  # cancelled on the way out, whatever stops the run
     r = handle.get_result_async()
-    end = start + DT * len(targets) + 3
+    end = start + duration + 3
     while not r.done() and time.monotonic() < end:
         why = stop_when()
         if why:
