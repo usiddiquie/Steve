@@ -238,6 +238,31 @@ class TestRollout(unittest.TestCase):
         self.assertTrue(steps[-1][2] and not steps[0][2])
         np.testing.assert_allclose(q.tail, chunk[8:, 3:9])
 
+    def test_base_cap(self):
+        """The base ends within base_cap.LOCK of the stop gap, never past it, whether it gets its twists at once or
+        DELAY s late (1D: a base that accelerates at 0.5 and brakes at 1 m/s^2)."""
+        from steve_il.policy import base_cap as bc
+        self.assertEqual(bc.max_speed(0.0), 0.0)
+        self.assertLess(bc.max_speed(0.05), bc.max_speed(0.1))
+        np.testing.assert_allclose(bc.BaseCap(0.1)([0.0, 0.0, 0.3], 0.0), [0, 0, 0.3])  # turning kept
+        tw = bc.BaseCap(0.1)([0.3, 0.4, 0.1], 0.05)
+        self.assertAlmostEqual(tw[0] / tw[1], 0.75)  # direction kept
+        for dt in (0.05, 0.1):
+            for delay in (0.0, bc.DELAY):
+                for want in (0.15, 0.25):
+                    x, v, q, cap, locked = 0.0, 0.0, [0.0] * round(delay / dt), bc.BaseCap(dt), False
+                    for _ in range(int(30 / dt)):
+                        left = 0.6 - x
+                        locked = locked or left <= bc.LOCK
+                        q.append(0.0 if locked else float(cap([want, 0, 0], left)[0]))
+                        tgt = q.pop(0)
+                        for _ in range(10):
+                            v = max(tgt, v - 0.1 * dt) if tgt < v else min(tgt, v + 0.05 * dt)
+                            x += v * dt / 10
+                    self.assertTrue(locked)
+                    self.assertGreaterEqual(0.6 - x, -0.002, (dt, delay, want))
+                    self.assertLessEqual(0.6 - x, bc.LOCK + 0.001, (dt, delay, want))
+
     def test_smooth_chunk_limits(self):
         from steve_il.policy import smooth_chunk as smc
         rng = np.random.default_rng(0)

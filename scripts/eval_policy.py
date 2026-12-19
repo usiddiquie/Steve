@@ -36,7 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
 
 from isaaclab.app import AppLauncher  # noqa: E402
-from steve_il.policy import smooth_chunk  # noqa: E402  (numpy only)
+from steve_il.policy import base_cap, smooth_chunk  # noqa: E402  (numpy only)
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument("--run", type=Path, required=True, help="training run directory (outputs/fm/<name>)")
@@ -54,6 +54,11 @@ parser.add_argument("--base-stop", type=float, default=None,
                     help="approach: [m] the base stops for good once the footprint's gap to the table, less --lead s "
                          "at the current speed, is this (real/approach_bridge.py --stop-gap)")
 parser.add_argument("--lead", type=float, default=0.4, help="[s] see --base-stop")
+parser.add_argument("--base-cap", action="store_true",
+                    help="approach, with --base-stop: instead of the lock, the base's speed capped by the gap left "
+                         "(base_cap; the real bridge's --cap), stopped for good base_cap.LOCK from --base-stop")
+parser.add_argument("--base-delay", type=float, default=0.0,
+                    help="[s] approach: the base gets each twist this late (the real base's ~0.5 s, sometimes)")
 parser.add_argument("--real-holes", type=Path, default=None,
                     help="masks policies: an .npz of real depth-hole masks ('holes' [K, 96, 128] bool, from the real "
                          "wrist camera); each step one at random is cut into the table's depth (the D435i's stereo "
@@ -228,6 +233,8 @@ class Evaluator:
         chunks = [0] * N
         min_gap = [np.inf] * N  # approach_pick: the footprint's closest approach to the table edge [m]
         base_locked = [None] * N  # --base-stop: the gap [m] at which the base was stopped for good
+        capper = [base_cap.BaseCap(pdata.POLICY_DT) for _ in range(N)]  # --base-cap
+        twist_fifo = deque([np.zeros((N, 3))] * round(args.base_delay / pdata.POLICY_DT))  # --base-delay
         results: dict[int, dict] = {}
         gen = torch.Generator(device=self.dev).manual_seed(0)
         while any(s in ("settle", "run", "final") for s in stage):
@@ -284,10 +291,19 @@ class Evaluator:
                     speed = np.linalg.norm(obs["policy"]["base_odom_vel"].cpu().numpy()[:, :2], axis=1)
                     for i in range(N):
                         gap = -base[i, 0] - pls.base_front_reach(base[i, 2])
-                        if stage[i] == "run" and base_locked[i] is None and gap - speed[i] * args.lead <= args.base_stop:
+                        if args.base_cap:
+                            to_stop = gap - args.base_stop  # (not "left": the settle countdown)
+                            if stage[i] == "run" and base_locked[i] is None and to_stop <= base_cap.LOCK:
+                                base_locked[i] = float(gap)
+                            if stage[i] == "run":
+                                twist[i] = capper[i](twist[i] * BASE_SCALE, to_stop) / BASE_SCALE
+                        elif stage[i] == "run" and base_locked[i] is None and gap - speed[i] * args.lead <= args.base_stop:
                             base_locked[i] = float(gap)
                         if base_locked[i] is not None:
                             twist[i] = 0.0
+                if twist_fifo:
+                    twist_fifo.append(twist)
+                    twist = twist_fifo.popleft()
             for k in range(P):
                 act = torch.zeros(N, ACTION_DIM, device=self.dev)
                 act[:, BASE] = torch.as_tensor(twist, dtype=torch.float32, device=self.dev)
@@ -428,7 +444,10 @@ def main() -> int:
         }
         if APPROACH:
             gaps = [r["min_gap"] for r in results]
-            summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps))}
+            summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps)),
+                                     "max": 100 * max(gaps), "under_17": int(sum(g < 0.17 for g in gaps))}
+            print(f"closest to the table: min {100 * min(gaps):.1f} cm, median {100 * np.median(gaps):.1f} cm, max "
+                  f"{100 * max(gaps):.1f} cm, {sum(g < 0.17 for g in gaps)} under 17 cm", flush=True)
             pas = [r["pick_after_stop"] for r in results if r.get("pick_after_stop") is not None]
             if pas:
                 summary["pick_after_stop_s"] = {"median": float(np.median(pas)), "p90": float(np.percentile(pas, 90)),
@@ -438,6 +457,8 @@ def main() -> int:
         (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}"
             f"{f'_speed{args.speed_scale:g}' if args.speed_scale != 1 else ''}"
             f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}"
+            f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
+            f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
             f"{f'_samples{args.samples}' if args.samples > 1 else ''}{'_mean' if args.reduce == 'mean' else ''}"
