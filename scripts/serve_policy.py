@@ -47,6 +47,9 @@ parser.add_argument("--ckpt", type=int, required=True)
 parser.add_argument("--port", type=int, default=5555)
 parser.add_argument("--flow-steps", type=int, default=None)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--cube-threshold", type=float, default=None,
+                    help="Grounding DINO score the cube needs (default scene_masks.CUBE's); on the bright table of "
+                    "2026-12-19 the cube scored 0.41-0.50 at 1 m, the background ~0.3")
 args = parser.parse_args()
 
 
@@ -112,10 +115,14 @@ def main() -> None:
                   torch.zeros(1, cfg.obs_horizon, pdata.LOWDIM_DIM, device=dev), generator=gen)
     session = None
     if cfg.task in ("approach_pick", "approach_stack"):
-        from steve_il.perception.scene_masks import TARGET, SceneMasker
+        import dataclasses
+
+        from steve_il.perception.scene_masks import CUBE, TARGET, SceneMasker
         from steve_il.policy.serve import ApproachSession
 
-        masker = SceneMasker.load(str(dev), target=TARGET if cfg.image_mode == "masks_target" else None)
+        cube = CUBE if args.cube_threshold is None else dataclasses.replace(CUBE, box_threshold=args.cube_threshold)
+        print(f"cube: {cube.prompt!r}, score >= {cube.box_threshold}", flush=True)
+        masker = SceneMasker.load(str(dev), cube=cube, target=TARGET if cfg.image_mode == "masks_target" else None)
         session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps)
         print("Grounding DINO + SAM 2 loaded", flush=True)
     srv = socket.create_server(("127.0.0.1", args.port))
