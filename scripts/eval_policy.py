@@ -60,6 +60,11 @@ parser.add_argument("--real-holes", type=Path, default=None,
                          "shadow along the gripper, which the renderer does not have)")
 parser.add_argument("--samples", type=int, default=1,
                     help="chunks sampled per step; run the one that carries on the last (rollout.pick_sample)")
+parser.add_argument("--reduce", choices=("pick", "mean"), default="pick",
+                    help="--samples: run the one that carries on the last chunk (pick) or their mean (mean)")
+parser.add_argument("--n-exec", type=int, default=None,
+                    help="steps of each chunk run before the next (default: the checkpoint's n_action_steps)")
+parser.add_argument("--noise-scale", type=float, default=1.0, help="the flow's starting noise times this")
 parser.add_argument("--smooth", action="store_true",
                     help="each chunk's arm as one smooth rest-to-rest motion (smooth_chunk; the real bridge's --smooth)")
 parser.add_argument("--v-max", type=float, default=smooth_chunk.V_MAX, help="[rad/s] --smooth: per joint")
@@ -208,8 +213,11 @@ class Evaluator:
         stage = ["settle"] * len(seeds) + ["idle"] * (N - len(seeds))
         left = [SETTLE_STEPS] * N
         smooth = (args.v_max, args.a_max) if args.smooth else None
-        queue = [rollout.ActionQueue(policy.cfg.n_action_steps, smooth=smooth) for _ in range(N)]
-        acc = [[] for _ in range(N)]  # the arm's joint acceleration [rad/s^2] (norm) every control step while running
+        n_exec = args.n_exec or policy.cfg.n_action_steps
+        queue = [rollout.ActionQueue(n_exec, smooth=smooth) for _ in range(N)]
+        acc = [[] for _ in range(N)]
+        t_stop = [None] * N  # approach: the policy time [s] the base stopped (after it had moved)
+        moved = [False] * N  # the arm's joint acceleration [rad/s^2] (norm) every control step while running
         vel_prev = None
         driver = [rollout.GripperDriver(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0) if LIFT_TASK or STACK else None)
                   for _ in range(N)]
@@ -241,12 +249,16 @@ class Evaluator:
                 if S > 1:
                     images, lowdim = images.repeat_interleave(S, 0), lowdim.repeat_interleave(S, 0)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=images.is_cuda):
-                    chunk = policy.sample(images, lowdim, steps=args.flow_steps, generator=gen)
+                    chunk = policy.sample(images, lowdim, steps=args.flow_steps, generator=gen,
+                                          noise_scale=args.noise_scale)
                 chunk = pdata.absolute(chunk.float().cpu().numpy(), np.repeat(arm_q[need], S, axis=0))
                 chunk = chunk.reshape(len(need), S, *chunk.shape[1:])
                 for j, i in enumerate(need):
-                    k = rollout.pick_sample(chunk[j][:, :, pdata.ARM], queue[i].tail, policy.cfg.n_action_steps)
-                    queue[i].push(chunk[j, k])
+                    if args.reduce == "mean":
+                        queue[i].push(chunk[j].mean(0))
+                    else:
+                        k = rollout.pick_sample(chunk[j][:, :, pdata.ARM], queue[i].tail, n_exec)
+                        queue[i].push(chunk[j, k])
                     chunks[i] += 1
                 self.timing["inference"] += time.perf_counter() - t0
                 self.timing["chunks"] += len(need)
@@ -314,6 +326,11 @@ class Evaluator:
                                     else rollout.StackJudge(cube[i, 2], MAX_TIME) if STACK
                                     else rollout.Judge(cube[i, 2], MAX_TIME))
                 elif stage[i] == "run":
+                    if APPROACH and t_stop[i] is None:
+                        sp = float(np.linalg.norm(obs["policy"]["base_odom_vel"][i, :2].cpu().numpy()))
+                        moved[i] = moved[i] or sp > 0.05
+                        if moved[i] and sp < 0.01:
+                            t_stop[i] = judge[i].t
                     if judge[i].update(cube[i], closed[i], *tgt(i)):
                         stage[i], left[i] = "final", FINAL_STEPS
                 elif stage[i] == "final":
@@ -326,6 +343,9 @@ class Evaluator:
                         results[i]["arm_acc_p95"], results[i]["arm_acc_max"] = float(np.percentile(a, 95)), float(a.max())
                         if APPROACH:
                             results[i]["min_gap"] = float(min_gap[i])
+                            results[i]["t_base_stop"] = t_stop[i]
+                            tp = results[i].get("t_picked")
+                            results[i]["pick_after_stop"] = None if tp is None or t_stop[i] is None else tp - t_stop[i]
                             results[i]["base_stopped_at"] = base_locked[i]
         return [results[i] for i in range(len(seeds))]
 
@@ -409,12 +429,19 @@ def main() -> int:
         if APPROACH:
             gaps = [r["min_gap"] for r in results]
             summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps))}
+            pas = [r["pick_after_stop"] for r in results if r.get("pick_after_stop") is not None]
+            if pas:
+                summary["pick_after_stop_s"] = {"median": float(np.median(pas)), "p90": float(np.percentile(pas, 90)),
+                                                "n": len(pas)}
+                print(f"pick after the base stopped: median {np.median(pas):.1f} s, p90 {np.percentile(pas, 90):.1f} s "
+                      f"({len(pas)} picked)", flush=True)
         (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}"
             f"{f'_speed{args.speed_scale:g}' if args.speed_scale != 1 else ''}"
             f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
-            f"{f'_samples{args.samples}' if args.samples > 1 else ''}"
+            f"{f'_samples{args.samples}' if args.samples > 1 else ''}{'_mean' if args.reduce == 'mean' else ''}"
+            f"{f'_noise{args.noise_scale:g}' if args.noise_scale != 1 else ''}{f'_exec{args.n_exec}' if args.n_exec else ''}"
             f"{f'_smooth{args.v_max:g}-{args.a_max:g}' if args.smooth else ''}.json").write_text(
             json.dumps({"summary": summary, "episodes": results}, indent=1))
         summaries.append(summary)

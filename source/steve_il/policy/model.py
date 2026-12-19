@@ -202,11 +202,13 @@ class FlowMatchingPolicy(nn.Module):
         return F.mse_loss(v.float(), x1 - x0)
 
     @torch.no_grad()
-    def sample(self, images, lowdim, steps: int | None = None, generator: torch.Generator | None = None):
-        """Action chunks [B, H, ACTION_DIM], raw units (arm relative to the last observed arm joints)."""
+    def sample(self, images, lowdim, steps: int | None = None, generator: torch.Generator | None = None,
+               noise_scale: float = 1.0):
+        """Action chunks [B, H, ACTION_DIM], raw units (arm relative to the last observed arm joints).
+        ``noise_scale`` < 1: the flow starts from narrower noise (samples nearer the likeliest chunk, less spread)."""
         cond = self.condition(images, lowdim)
         B = cond.shape[0]
-        x = torch.randn(B, self.cfg.horizon, pdata.ACTION_DIM, device=cond.device, generator=generator)
+        x = torch.randn(B, self.cfg.horizon, pdata.ACTION_DIM, device=cond.device, generator=generator) * noise_scale
         steps = steps or self.cfg.flow_steps
         for i in range(steps):
             t = torch.full((B,), i / steps, device=cond.device)
