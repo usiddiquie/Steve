@@ -116,7 +116,9 @@ p.add_argument('--min-start-gap', type=float, default=0.88, help='[m] footprint 
 p.add_argument('--max-start-gap', type=float, default=1.12, help='[m]')
 p.add_argument('--max-start-yaw', type=float, default=22.0, help='[deg] the table edge turned from square at the start')
 p.add_argument('--stop-gap', type=float, default=0.20, help='[m] the base stops for good this close (predicted)')
-p.add_argument('--lead', type=float, default=0.4, help='[s] the gap is predicted this far ahead at the current speed')
+p.add_argument('--lead', type=float, default=0.8,
+               help='[s] the gap is predicted this far ahead at the current speed (0.4 until 2026-12-19: the base '
+                    'went on 0.12 m after the lock and stopped 0.16 m from the table)')
 p.add_argument('--hard-gap', type=float, default=0.12, help='[m] the whole run stops this close (odometry)')
 p.add_argument('--scan-stop', type=float, default=0.15, help='[m] a scanner point this close ahead: the base stops')
 p.add_argument('--speed-scale', type=float, default=0.6, help='policy twists times this (direction kept)')
@@ -140,7 +142,7 @@ node = rclpy.create_node('approach_pick_policy_bridge')
 lock, send_lock = threading.Lock(), threading.Lock()
 latest = {}  # joints, images (with their arrival time), odom
 # shared with the ROS thread: the chunk the base follows, the base stopped for good, frames, an error to stop on
-S = {'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
+S = {'cmd_log': [], 'lock_t': None, 'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
      'last_rgb': None, 'sock': None, 'goal': None, 'gap': None, 'lock_why': None, 'scan_T': None, 'scan_min': {},
      'spin': True}
 sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
@@ -222,7 +224,7 @@ def lock_base(why):
     """The base stops for good (the arm goes on)."""
     with lock:
         if not S['base_locked']:
-            S['base_locked'], S['lock_why'] = True, why
+            S['base_locked'], S['lock_why'], S['lock_t'] = True, why, time.monotonic()
             print(f'  base stopped for good: {why}', flush=True)
 
 
@@ -276,7 +278,12 @@ def cmd_tick():
     now = time.monotonic()
     base_guard(now)
     if not args.dry:
-        publish_twist(current_twist(now))
+        v = current_twist(now)
+        publish_twist(v)
+        if S['streaming']:
+            with lock:
+                odom = latest.get('odom')
+            S['cmd_log'].append((now, *v, *(odom[0][:3] if odom is not None else (np.nan,) * 3), driven()))
 
 
 def frame_tick():
@@ -656,8 +663,13 @@ def main():
         sock.close()
         if args.log:
             json.dump({'chunks': chunks, 'steps': step, 'frames': S['frame'], 'time': time.monotonic() - t0,
-                       'end': why, 'driven': driven(), 'start_gap': S['gap'], 'base_stop': S['lock_why']},
+                       'end': why, 'driven': driven(), 'start_gap': S['gap'], 'base_stop': S['lock_why'],
+                       'lock_t': None if S['lock_t'] is None else S['lock_t'] - t0},
                       open(os.path.join(args.log, 'run.json'), 'w'))
+            if S['cmd_log']:  # every /cmd_vel sent while streaming: t (as run.json), twist, odom twist, driven
+                c = np.array(S['cmd_log'], dtype=float)
+                c[:, 0] -= t0
+                np.save(os.path.join(args.log, 'cmd_vel.npy'), c)
         S['spin'] = False
         spinner.join(timeout=1.0)
         executor.shutdown()
