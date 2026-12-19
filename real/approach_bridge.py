@@ -96,6 +96,9 @@ CLOSED, FORCE = 0.7929, 20.0
 HOLDING = (0.15, 0.65)  # [rad] gripper reading when closed on something (empty: 0.712; the 5 cm cube: 0.32)
 OPEN_MAX = 0.1  # [rad] gripper reading at the start: open
 STALE = 0.5  # [s] camera images / odometry older than this: stop
+GAP_FRAMES = 10  # depth frames measured for the start gap
+GAP_MIN_OK = 6  # of them measured, at least
+GAP_SPREAD = 0.04  # [m] the measured gaps' 20-80 % spread, at most
 CAM = '/gripper_camera/camera'
 
 p = argparse.ArgumentParser()
@@ -463,20 +466,39 @@ def main():
         depth, info = latest.get('depth'), latest.get('info')
     if depth is None or info is None:
         sys.exit('no depth image or camera_info: not running')
-    d = img_to_np(depth[0]).astype(float) / 1000.0
-    K = np.array(info[0].k, dtype=float).reshape(3, 3)
-    if d.shape[::-1] != (info[0].width, info[0].height):
-        K = table_gap.scale_K(K, (info[0].width, info[0].height), d.shape[::-1])
-    cam = Chain(desc[0], 'base_link', 'droid_d435i')  # the colour optical frame (calibrated 2026-12-15)
-    meas = table_gap.measure(d, K, cam.fk(dict(zip(NAMES, q0))), args.table_z)
+    cam = Chain(desc[0], 'base_link', 'droid_d435i').fk(dict(zip(NAMES, q0)))  # colour optical frame (2026-12-15)
+    # one frame can be off (2026-12-19: ~1 in 10 even after table_gap drops bad strips): the median of GAP_FRAMES
+    meas_all, seen, end = [], None, time.monotonic() + 4
+    while len(meas_all) < GAP_FRAMES and time.monotonic() < end:
+        with lock:
+            depth = latest.get('depth')
+        if depth is None or depth[1] == seen:
+            time.sleep(0.02)
+            continue
+        seen = depth[1]
+        d = img_to_np(depth[0]).astype(float) / 1000.0
+        K = np.array(info[0].k, dtype=float).reshape(3, 3)
+        if d.shape[::-1] != (info[0].width, info[0].height):
+            K = table_gap.scale_K(K, (info[0].width, info[0].height), d.shape[::-1])
+        meas_all.append(table_gap.measure(d, K, cam, args.table_z))
+    good = [m for m in meas_all if m['ok']]
+    meas = {'ok': False, 'why': f'the edge measured in {len(good)} of {len(meas_all)} frames (need {GAP_MIN_OK})'}
+    if len(good) >= GAP_MIN_OK:
+        gaps, yaws = np.array([m['gap'] for m in good]), np.array([m['yaw'] for m in good])
+        meas = {'ok': True, 'gap': float(np.median(gaps)), 'yaw': float(np.median(yaws)),
+                'dist': float(np.median([m['dist'] for m in good])), 'frames': len(good),
+                'spread': float(np.percentile(gaps, 80) - np.percentile(gaps, 20))}
+        if meas['spread'] > GAP_SPREAD:
+            meas = {'ok': False, 'why': f'the frames disagree: gaps {np.round(np.sort(gaps), 3).tolist()}'}
     if not meas['ok']:
         print(f'table edge not measured: {meas["why"]}', flush=True)
         if not args.dry:
             sys.exit('no start gap: not running')
     else:
         print(f'table edge: footprint {meas["gap"]:.2f} m from it (base_link {meas["dist"]:.2f} m), turned '
-              f'{np.degrees(meas["yaw"]):+.1f} deg, {meas["strips"]} strips (fit within {meas["resid"] * 100:.1f} cm); '
-              f'allowed {args.min_start_gap:.2f}-{args.max_start_gap:.2f} m, {args.max_start_yaw:.0f} deg', flush=True)
+              f'{np.degrees(meas["yaw"]):+.1f} deg, median of {meas["frames"]} frames (20-80 % spread '
+              f'{meas["spread"] * 100:.1f} cm); allowed {args.min_start_gap:.2f}-{args.max_start_gap:.2f} m, '
+              f'{args.max_start_yaw:.0f} deg', flush=True)
         bad = not (args.min_start_gap <= meas['gap'] <= args.max_start_gap) or abs(np.degrees(meas['yaw'])) > args.max_start_yaw
         if bad and not args.dry:
             sys.exit('start gap or yaw outside the demos\' range: not running')
@@ -485,8 +507,16 @@ def main():
         print(f'base: stops for good {args.stop_gap:.2f} m from the table (after ~{meas["gap"] - args.stop_gap:.2f} m), '
               f'run stops at {args.hard_gap:.2f} m or {drive:.2f} m driven; twists x {args.speed_scale}', flush=True)
         args.max_drive = drive
-    with lock:
-        scans = dict(S['scan_min'])
+    end = time.monotonic() + 3  # both scanners must have reported (2026-12-19: lidar_2 had not yet: run failed)
+    while time.monotonic() < end:
+        with lock:
+            scans = dict(S['scan_min'])
+        if all(n in scans and time.monotonic() - scans[n][1] < STALE for n in ('lidar_1', 'lidar_2')):
+            break
+        time.sleep(0.05)
+    else:
+        if not args.dry:
+            sys.exit(f'scanners not both reporting ({sorted(scans)}): not running')
     print('scanners: nearest ahead of the footprint', {k: round(v[0], 2) for k, v in scans.items()}, flush=True)
     if args.log:
         os.makedirs(args.log, exist_ok=True)
