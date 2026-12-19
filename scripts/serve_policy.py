@@ -52,6 +52,9 @@ parser.add_argument("--samples", type=int, default=1,
 parser.add_argument("--cube-threshold", type=float, default=None,
                     help="Grounding DINO score the cube needs (default scene_masks.CUBE's); on the bright table of "
                     "2026-12-19 the cube scored 0.41-0.50 at 1 m, the background ~0.3")
+parser.add_argument("--target-threshold", type=float, default=None,
+                    help="approach_stack: the same for the red cube (default scene_masks.TARGET's); 2026-12-19: "
+                    "0.42-0.48 at 1 m")
 args = parser.parse_args()
 
 
@@ -124,7 +127,12 @@ def main() -> None:
 
         cube = CUBE if args.cube_threshold is None else dataclasses.replace(CUBE, box_threshold=args.cube_threshold)
         print(f"cube: {cube.prompt!r}, score >= {cube.box_threshold}", flush=True)
-        masker = SceneMasker.load(str(dev), cube=cube, target=TARGET if cfg.image_mode == "masks_target" else None)
+        target = None
+        if cfg.image_mode == "masks_target":
+            target = TARGET if args.target_threshold is None else dataclasses.replace(TARGET,
+                                                                                       box_threshold=args.target_threshold)
+            print(f"red cube: {target.prompt!r}, score >= {target.box_threshold}", flush=True)
+        masker = SceneMasker.load(str(dev), cube=cube, target=target)
         session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples)
         print("Grounding DINO + SAM 2 loaded", flush=True)
     srv = socket.create_server(("127.0.0.1", args.port))
