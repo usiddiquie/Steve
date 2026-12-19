@@ -32,7 +32,8 @@ Safety (stops at once: the arm's trajectory cancelled, the base at zero):
   (``table_gap.py``) and must be in ``--min-start-gap`` .. ``--max-start-gap`` (the demos started 0.90-1.10 m away),
   the table turned at most ``--max-start-yaw``. (2026-12-18: started 0.66 m away, the policy drove into the table.)
 * the base stops for good (the arm goes on) once the measured gap minus the distance driven (odometry), less what it
-  covers in ``--lead`` s at its current speed, is ``--stop-gap``; the whole run stops at ``--hard-gap`` or after
+  covers in ``--lead`` s at its current speed, is ``--stop-gap`` (with ``--cap``: its speed capped by the gap left
+  instead, base_cap.py, and stopped for good ``base_cap.LOCK`` from it); the whole run stops at ``--hard-gap`` or after
   ``--max-drive``; it also stops for good when a laser scanner sees anything within ``--scan-stop`` ahead of the
   footprint (the scanners are low: they see the table's legs, not its top);
 * the policy's twists are scaled by ``--speed-scale`` (direction kept) and held at most ``HOLD`` s after a chunk;
@@ -68,9 +69,11 @@ from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    import smooth_chunk  # noqa: E402  (on the robot: copied next to this file)
-except ImportError:  # in the repository: source/steve_il/policy/smooth_chunk.py
+    import base_cap  # noqa: E402  (on the robot: copied next to this file)
+    import smooth_chunk  # noqa: E402
+except ImportError:  # in the repository: source/steve_il/policy/
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'source', 'steve_il', 'policy'))
+    import base_cap  # noqa: E402
     import smooth_chunk  # noqa: E402
 import table_gap  # noqa: E402
 import wire  # noqa: E402
@@ -119,6 +122,10 @@ p.add_argument('--stop-gap', type=float, default=0.20, help='[m] the base stops 
 p.add_argument('--lead', type=float, default=0.8,
                help='[s] the gap is predicted this far ahead at the current speed (0.4 until 2026-12-19: the base '
                     'went on 0.12 m after the lock and stopped 0.16 m from the table)')
+p.add_argument('--cap', action='store_true',
+               help='instead of the --lead lock: the base\'s speed capped by the gap left to --stop-gap (base_cap: '
+                    'it can still stop even if it gets its twists base_cap.DELAY s late), stopped for good '
+                    'base_cap.LOCK from it')
 p.add_argument('--hard-gap', type=float, default=0.12, help='[m] the whole run stops this close (odometry)')
 p.add_argument('--scan-stop', type=float, default=0.15, help='[m] a scanner point this close ahead: the base stops')
 p.add_argument('--speed-scale', type=float, default=0.6, help='policy twists times this (direction kept)')
@@ -253,7 +260,9 @@ def base_guard(now):
     if left <= args.hard_gap:
         return fail(f'{left:.2f} m from the table (--hard-gap {args.hard_gap})')
     speed = 0.0 if odom is None else float(np.linalg.norm(odom[0][:2]))
-    if left - speed * args.lead <= args.stop_gap:
+    if args.cap and left - args.stop_gap <= base_cap.LOCK:
+        lock_base(f'{left:.2f} m from the table at {speed:.2f} m/s (--cap, --stop-gap {args.stop_gap})')
+    elif not args.cap and left - speed * args.lead <= args.stop_gap:
         lock_base(f'{left:.2f} m from the table at {speed:.2f} m/s (--stop-gap {args.stop_gap})')
     for name in ('lidar_1', 'lidar_2'):
         d, t = scans.get(name, (None, 0.0))
@@ -284,11 +293,17 @@ def publish_twist(v):
     cmd_pub.publish(m)
 
 
+CAP = base_cap.BaseCap(0.05)  # cmd_tick's period
+
+
 def cmd_tick():
     now = time.monotonic()
     base_guard(now)
     if not args.dry:
         v = current_twist(now)
+        if args.cap and S['streaming']:
+            left = gap_left()
+            v = CAP(v, -1.0 if left is None else left - args.stop_gap)  # no measurement: no driving
         publish_twist(v)
         if S['streaming']:
             with lock:
