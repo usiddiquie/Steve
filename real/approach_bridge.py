@@ -88,10 +88,11 @@ START_TOL = 0.02
 # (1.7 M rows) plus 0.1 (638 rows fall outside; one demo's lift straightens the elbow through 0 and is left out)
 MIN_FROM_LOOK = np.array([-0.56, -0.41, -1.74, -1.16, -1.34, -1.06])
 MAX_FROM_LOOK = np.array([1.21, 1.54, 1.05, 1.62, 0.36, 1.61])
-# --stack: from the 2999 demos of data/approach_stack_v1: the 0.5 / 99.5 percentiles of each demo's extremes + 0.15
-# (98.4% of the demos stay inside; a few flip a wrist, up to +3.4). The last joint turns up to 2.5 for the place
-STACK_MIN_FROM_LOOK = np.array([-0.61, -0.29, -0.6, -0.74, -1.21, -2.32])
-STACK_MAX_FROM_LOOK = np.array([1.15, 1.38, 0.85, 0.81, 0.39, 2.67])
+# --stack: from the 3000 demos of data/approach_stack_v2: the 0.5 / 99.5 percentiles of each demo's extremes + 0.15
+# (98.5% of the demos stay inside). v1 (approach_stack_v1) had the elbow to -0.6 and wrist 1 to +0.81 (v2: -0.91,
+# +1.2), the last joint to -2.32 / +2.67 (v2: -1.17 / +1.45)
+STACK_MIN_FROM_LOOK = np.array([-0.41, -0.29, -0.91, -0.76, -1.17, -1.17])
+STACK_MAX_FROM_LOOK = np.array([1.1, 1.4, 0.86, 1.2, 0.29, 1.45])
 RELEASE_UP = 0.08  # [m] --stack: done once the TCP is this far above where the gripper let go
 MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
 APPROACH_SPEED = np.array([0.25, 0.25, 0.5])  # [m/s, m/s, rad/s] Steve_il approach_pick_scene.APPROACH_SPEED
