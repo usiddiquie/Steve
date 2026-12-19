@@ -20,6 +20,7 @@ STRIP = 0.05  # [m] strip width along y
 STRIPS_Y = 0.35  # [m] strips cover |y| up to this
 MIN_POINTS = 15  # per strip, table points and points past the edge each
 MIN_STRIPS = 4
+FIT_TOL = 0.03  # [m] strips further than this from the edge line are dropped (worst first) and the line refitted
 
 
 def points(depth_m: np.ndarray, K: np.ndarray, T_cam: np.ndarray) -> np.ndarray:
@@ -67,9 +68,21 @@ def measure(depth_m: np.ndarray, K: np.ndarray, T_cam: np.ndarray, table_z: floa
     if len(edge_y) < MIN_STRIPS:
         return {'ok': False, 'strips': len(edge_y),
                 'why': f'table edge seen in {len(edge_y)} strips (need {MIN_STRIPS})'}
-    b, a = np.polyfit(edge_y, edge_x, 1)  # edge: x = a + b y
+    # a strip whose nearest "table" point is something else (on the robot 2026-12-19: about 1 frame in 4, 0.47 m
+    # off the line, the gap 0.05-0.13 m short) is dropped, the worst first, while enough strips are left
+    edge_y, edge_x = np.array(edge_y), np.array(edge_x)
+    while True:
+        b, a = np.polyfit(edge_y, edge_x, 1)  # edge: x = a + b y
+        err = np.abs(np.polyval([b, a], edge_y) - edge_x)
+        if err.max() <= FIT_TOL or len(edge_y) <= MIN_STRIPS:
+            break
+        keep = np.arange(len(edge_y)) != int(np.argmax(err))
+        edge_y, edge_x = edge_y[keep], edge_x[keep]
+    resid = float(err.max())
+    if resid > FIT_TOL:
+        return {'ok': False, 'strips': len(edge_y), 'resid': resid,
+                'why': f'no straight edge: {len(edge_y)} strips {resid * 100:.1f} cm off the line'}
     yaw = float(np.arctan(b))
     dist = float(a * np.cos(yaw))  # base_link to the edge line
-    resid = float(np.max(np.abs(np.polyval([b, a], edge_y) - np.array(edge_x))))
     return {'ok': True, 'gap': dist - front_reach(yaw), 'yaw': yaw, 'dist': dist, 'strips': len(edge_y),
             'resid': resid}
