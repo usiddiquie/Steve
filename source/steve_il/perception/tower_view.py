@@ -1,0 +1,74 @@
+"""The policy's tower-camera image on the real robot (approach_pick_side): a raw ZED 2i stereo frame -> the cube and
+table labels and the depth, 256 x 144, as ``scripts/render_dataset.py`` makes them in simulation.
+
+Rectified left image, always the part ``tower_camera.VIEW`` of it; Grounding DINO + SAM 2 on that part
+(``scene_masks.SceneMasker``); Fast-FoundationStereo's depth. The table's label is kept only at the table top's height
+(``TABLE_BAND``): SAM 2 takes the desk's legs along, the simulated desk has none.
+
+On the pictures of 2026-12-26 (4 arrangements of the cubes, exposure 496, gain 102: ``real/zed_exposure.py``) the green
+cube was the detector's best box every time, 0.53-0.80; with the camera's automatic exposure the desk is overexposed and
+only the cubes' tops can be seen.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+
+from ..collect.dataset import MASK_TABLE
+from ..robots import tower_camera as tcam
+from .scene_masks import CUBE, TABLE, SceneMasker
+
+SIZE = (tcam.WIDTH, tcam.HEIGHT)
+TABLE_BAND = 0.05  # [m] table labels at most this far from the table top's height
+# the cube: 5-12 px of 256 wide, so at most 1 % of the view; the scores: see above
+CUBE_TOWER = replace(CUBE, box_threshold=0.42, max_area_frac=0.02, min_area=60)
+TABLE_TOWER = replace(TABLE, min_area=4000)
+
+
+def heights(depth_m: np.ndarray, cam=tcam.ZED, tower_in_base: np.ndarray | None = None) -> np.ndarray:
+    """Height [m] above the floor (base_link z) of every pixel of a depth image of ``cam``; NaN without depth."""
+    v, u = np.mgrid[0:cam.height, 0:cam.width]
+    d = np.where(depth_m > 0, depth_m, np.nan)
+    p = np.stack([(u - cam.cx) / cam.fx * d, (v - cam.cy) / cam.fy * d, d], -1) @ cam.mount_rotation().T
+    return p[..., 2] + cam.mount_pos[2] + TOWER_FOOT_Z
+
+
+TOWER_FOOT_Z = 0.35 + 0.416  # [m] camera_tower_link above base_link (steve_minimal.urdf: cabinet_joint, camera_tower_joint)
+
+
+class TowerView:
+    """``reset`` at the start of a run, then ``step`` on every frame, in order."""
+
+    def __init__(self, rectifier, stereo, masker: SceneMasker, table_z: float):
+        self.rectifier, self.stereo, self.masker, self.table_z = rectifier, stereo, masker, table_z
+
+    @classmethod
+    def load(cls, detector, segmenter, table_z: float, scale: float = 0.5) -> TowerView:
+        """The detector and SAM 2 are shared with the wrist camera's masker."""
+        from .zed_depth import Rectifier, StereoDepth
+
+        rect = Rectifier()
+        return cls(rect, StereoDepth(rect, scale=scale), SceneMasker(detector, segmenter, cube=CUBE_TOWER,
+                                                                     table=TABLE_TOWER, size=SIZE), table_z)
+
+    def reset(self) -> None:
+        self.masker.reset()
+
+    def step(self, both: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
+        """[720, 2560, 3] BGR left | right -> labels [144, 256] uint8, depth [mm] [144, 256] uint16, tracker states."""
+        left, right = self.rectifier(both)
+        depth = self.stereo(left, right)
+        x, y, w, h = tcam.VIEW
+        _, labels, states = self.masker.step(left[y:y + h, x:x + w, ::-1].copy())
+        k = w // tcam.WIDTH
+        small = depth[y:y + h, x:x + w][k // 2::k, k // 2::k]  # the middle pixel of each 3 x 3, as the renderer samples
+        return self.clean(labels, small), np.clip(small * 1000, 0, 65534).round().astype(np.uint16), states
+
+    def clean(self, labels: np.ndarray, depth_m: np.ndarray) -> np.ndarray:
+        z = heights(depth_m)
+        off = np.isfinite(z) & (np.abs(z - self.table_z) > TABLE_BAND)
+        out = labels.copy()
+        out[(labels == MASK_TABLE) & off] = 0
+        return out
