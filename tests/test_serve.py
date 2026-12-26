@@ -165,5 +165,79 @@ class TestSession(unittest.TestCase):
         self.assertEqual(s.act()["frames"].tolist(), [0, 0])
 
 
+
+LOOK_DOWN = np.array([[1.0, 0, 0, 0], [0, -1, 0, 0], [0, 0, -1, 1.7], [0, 0, 0, 1]])  # 1.7 m up, straight down
+
+
+class FakeTower:
+    """Labels and depth from the frame index; counts the slow part."""
+
+    table_z = 0.7
+
+    def __init__(self):
+        self.finished, self.resets = [], 0
+
+    def reset(self):
+        self.resets += 1
+
+    def track(self, both):
+        return int(both[0, 0, 0]), {"cube": 2, "table": 1}
+
+    def finish(self, i):
+        self.finished.append(i)
+        labels = np.zeros((144, 256), np.uint8)
+        labels[60:60 + i + 1, 100:110] = MASK_CUBE
+        return labels, np.full((144, 256), 1500, np.uint16), {"ok": i > 1, "gap": 0.1 * i}
+
+
+class TestTwoCameras(unittest.TestCase):
+    def session(self):
+        policy, tower = FakePolicy(), FakeTower()
+        policy.cfg.image_mode, policy.cfg.crop, policy.cfg.crop_tower = "masks_two", (88, 116), (132, 236)
+        decode = lambda j: np.full((2, 2, 3), int(j), np.uint8) if j >= 100 else j  # noqa: E731
+        return serve.ApproachSession(policy, FakeMasker(), "cpu", decode=decode, tower=tower), policy, tower
+
+    def test_both_cameras_in_every_input(self):
+        s, policy, tower = self.session()
+        for i in range(3):
+            s.add_frame({**frame(i), "tower_jpeg": np.int64(100 + i), "cam_T": LOOK_DOWN})
+            s.mask_newest()
+        ans = s.act()
+        wrist, top = policy.seen[0][0]
+        self.assertEqual((tuple(wrist.shape), tuple(top.shape)), ((1, 2, 3, 88, 116), (1, 2, 3, 132, 236)))
+        self.assertEqual(tower.finished, [101, 102])  # depth only for the two frames looked at
+        self.assertEqual(int((top[0, 1, 0] > 0.5).sum()), 10 * min(103, 132 - 54))
+        self.assertAlmostEqual(float(ans["tower_gap"]), 10.2)
+        s.act()
+        self.assertEqual(tower.finished, [101, 102])  # not again
+
+    def test_first_frame_repeated_and_reset(self):
+        s, policy, tower = self.session()
+        s.add_frame({**frame(0), "tower_jpeg": np.int64(100), "cam_T": LOOK_DOWN})
+        s.act()
+        self.assertEqual(tower.finished, [100])
+        torch.testing.assert_close(policy.seen[0][0][1][0, 0], policy.seen[0][0][1][0, 1])
+        s.reset()
+        self.assertEqual(tower.resets, 2)
+
+    def test_table_only_at_its_height(self):
+        labels = np.full((H, W), MASK_TABLE, np.uint8)
+        labels[:5] = MASK_CUBE
+        depth = np.full((H, W), 1000, np.uint16)  # 0.7 m high
+        depth[-20:] = 1700  # the floor
+        depth[-25:-20] = 0
+        out, ok = serve.table_at_height(labels, depth, LOOK_DOWN, 0.7)
+        self.assertTrue(ok)
+        self.assertTrue((out[-20:] == 0).all() and (out[5:-20] == MASK_TABLE).all() and (out[:5] == MASK_CUBE).all())
+        out, ok = serve.table_at_height(labels, np.full((H, W), 1700, np.uint16), LOOK_DOWN, 0.7)  # all floor
+        self.assertFalse(ok)
+        self.assertTrue((out[5:] == 0).all() and (out[:5] == MASK_CUBE).all())
+
+    def test_needs_the_tower(self):
+        policy = FakePolicy()
+        policy.cfg.image_mode = "masks_two"
+        with self.assertRaises(ValueError):
+            serve.ApproachSession(policy, FakeMasker(), "cpu")
+
 if __name__ == "__main__":
     unittest.main()

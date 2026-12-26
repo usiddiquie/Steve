@@ -11,7 +11,8 @@ No Isaac Sim.
 approach_pick and approach_stack (``policy.serve``): messages with a ``kind``: ``reset`` (a new run; answered ``ready``), ``frame``
 (every 10 Hz frame: ``index``, ``jpeg`` 640 x 480, ``depth_mm`` 128 x 96, ``arm_q``, ``gripper_reading``, ``odom``;
 not answered), ``act`` (answered with the chunk: ``arm``, ``closed``, ``twist`` [m/s, m/s, rad/s], the frames and
-masks it saw). Messages that wait are read together; the newest waiting frame is masked after each batch.
+masks it saw). approach_pick_side: every frame also has ``tower_jpeg``, the ZED 2i's stereo image; ``gap`` with such an
+image is answered with the footprint's distance to the desk. Messages that wait are read together; the newest waiting frame is masked after each batch.
 
 pick_lift: per request (``real/wire.py``) the bridge sends the last ``obs_horizon`` observations at 10 Hz: the
 wrist camera's colour (uint8 RGB) and aligned depth (uint16 mm, 0 = none) already resized to the policy's camera
@@ -38,6 +39,7 @@ import torch  # noqa: E402
 
 import wire  # noqa: E402
 from steve_il.policy import data as pdata  # noqa: E402
+from steve_il.policy.serve import decode_jpeg  # noqa: E402
 from steve_il.policy.model import FlowMatchingPolicy  # noqa: E402
 from steve_il.robots import gripper as grip  # noqa: E402
 
@@ -55,6 +57,7 @@ parser.add_argument("--cube-threshold", type=float, default=None,
 parser.add_argument("--target-threshold", type=float, default=None,
                     help="approach_stack: the same for the red cube (default scene_masks.TARGET's); 2026-12-19: "
                     "0.42-0.48 at 1 m")
+parser.add_argument("--table-z", type=float, default=0.717, help="[m] approach_pick_side: the table top in base_link")
 args = parser.parse_args()
 
 
@@ -87,6 +90,10 @@ def serve_approach(conn: socket.socket, session) -> None:
                 print("reset", flush=True)
             elif kind == "frame":
                 session.add_frame(msg)
+            elif kind == "gap":  # approach_pick_side, before a run: the start gap from one stereo frame
+                m = session.tower.gap(decode_jpeg(msg["tower_jpeg"])[..., ::-1])
+                wire.send(conn, kind="gap", ok=m["ok"], why=m.get("why", ""),
+                          **{k: np.float64(m.get(k, np.nan)) for k in ("gap", "yaw", "dist")})
             elif kind == "act":
                 try:
                     ans = session.act()
@@ -99,7 +106,9 @@ def serve_approach(conn: socket.socket, session) -> None:
                       f"{float(ans['mask_ms']):.0f} ms), cube {int(ans['cube_state'])} table {int(ans['table_state'])} "
                       f"red {int(ans['target_state'])}, "
                       f"twist {np.round(ans['twist'][0], 3).tolist()}, closed {ans['closed'].astype(int).tolist()}, "
-                      f"{int(ans['skipped'])} frames skipped so far", flush=True)
+                      f"{int(ans['skipped'])} frames skipped so far"
+                      + (f"; tower: cube {int(ans['tower_cube_state'])} table {int(ans['tower_table_state'])}, gap "
+                         f"{float(ans['tower_gap']):.2f} m" if "tower_gap" in ans else ""), flush=True)
             else:
                 raise ValueError(f"unknown message kind {kind!r}")
         session.mask_newest()
@@ -110,16 +119,19 @@ def main() -> None:
     ckpt = torch.load(args.run / f"ckpt_{args.ckpt:06d}.pt", map_location=dev, weights_only=True)
     policy = FlowMatchingPolicy.from_checkpoint(ckpt).to(dev).eval()
     cfg = policy.cfg
-    if cfg.task not in ("pick_lift", "approach_pick", "approach_stack"):
+    if cfg.task not in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack"):
         raise SystemExit(f"{args.run}: a {cfg.task} policy")
     gen = torch.Generator(device=dev).manual_seed(args.seed)
     print(f"policy {args.run.name} step {args.ckpt}: {cfg.task}, {cfg.image_mode}, crop {cfg.crop}, obs "
           f"{cfg.obs_horizon}, executes {cfg.n_action_steps} of {cfg.horizon}", flush=True)
     h, w = pdata.crop_hw(cfg.crop)  # warm-up (the first call takes ~1 s)
-    policy.sample(torch.zeros(1, cfg.obs_horizon, pdata.IMAGE_MODES[cfg.image_mode], h, w, device=dev),
+    blank = torch.zeros(1, cfg.obs_horizon, pdata.IMAGE_MODES[cfg.image_mode], h, w, device=dev)
+    if cfg.image_mode == "masks_two":
+        blank = (blank, torch.zeros(1, cfg.obs_horizon, 3, *pdata.crop_hw(cfg.crop_tower), device=dev))
+    policy.sample(blank,
                   torch.zeros(1, cfg.obs_horizon, pdata.LOWDIM_DIM, device=dev), generator=gen)
     session = None
-    if cfg.task in ("approach_pick", "approach_stack"):
+    if cfg.task in ("approach_pick", "approach_pick_side", "approach_stack"):
         import dataclasses
 
         from steve_il.perception.scene_masks import CUBE, TARGET, SceneMasker
@@ -133,7 +145,15 @@ def main() -> None:
                                                                                        box_threshold=args.target_threshold)
             print(f"red cube: {target.prompt!r}, score >= {target.box_threshold}", flush=True)
         masker = SceneMasker.load(str(dev), cube=cube, target=target)
-        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples)
+        tower = None
+        if cfg.image_mode == "masks_two":
+            from steve_il.perception.tower_view import TowerView
+
+            tower = TowerView.load(masker.detector, masker.segmenter, args.table_z)
+            for _ in range(3):  # the first depth images are slow
+                tower.gap(np.zeros((720, 2560, 3), np.uint8))
+        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples,
+                                  tower=tower)
         print("Grounding DINO + SAM 2 loaded", flush=True)
     srv = socket.create_server(("127.0.0.1", args.port))
     while True:

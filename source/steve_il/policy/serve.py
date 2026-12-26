@@ -14,6 +14,11 @@ approach_stack also has the red cube's mask; centre crop, depth nearer than
 the camera's range dropped), low-dim = arm joints, the gripper reading as the simulated finger angle, base pose zero,
 odometry twist. Answer: absolute arm joint targets, gripper closed, base twist [m/s, m/s, rad/s] (the policy's
 normalised twist x ``SIM_MAX_SPEED``, scaled down as a whole to ``APPROACH_SPEED``: the collection's speed limit).
+
+
+approach_pick_side (image mode ``masks_two``): every frame also has the tower camera's stereo image of that moment
+(``tower_jpeg``), which goes through ``perception.tower_view.TowerView``: masks on every masked frame, depth only for the
+frames an ``act`` looks at. The answer then has ``tower_gap``, the footprint's distance to the desk in the newest frame.
 """
 
 from __future__ import annotations
@@ -24,9 +29,11 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from steve_il.collect.dataset import MASK_TABLE
 from steve_il.envs import approach_pick_scene as aps
 from steve_il.robots import base_limits as lim
 from steve_il.robots import gripper as grip
+from steve_il.robots import wrist_camera as wcam
 
 from . import data as pdata
 from . import rollout
@@ -38,6 +45,30 @@ def base_twist(action_base: np.ndarray, max_speed=aps.APPROACH_SPEED) -> np.ndar
     t = np.clip(np.asarray(action_base, dtype=np.float64), -1, 1) * np.asarray(lim.SIM_MAX_SPEED)
     over = np.abs(t) / np.asarray(max_speed, dtype=np.float64)
     return t / np.maximum(1.0, over.max(axis=-1, keepdims=True))
+
+
+TABLE_BAND = 0.06  # [m] table labels of the wrist camera at most this far from the table top's height
+TABLE_KEEP = 0.3  # less of the labels than this at that height: the tracker is on something else (the floor)
+
+
+def table_at_height(labels: np.ndarray, depth_mm: np.ndarray, cam_T: np.ndarray, table_z: float,
+                    cam=wcam.D435I) -> tuple[np.ndarray, bool]:
+    """The wrist camera's labels [h, w] with "table" only at the table top's height, and whether the table's tracker is
+    on the table. ``cam_T``: base_link <- colour optical frame. On 2026-12-26, no table in view, the detector took the
+    carpet for "a white table." and SAM 2 tracked it. Pixels without depth keep their label (close up there is none)."""
+    table = labels == MASK_TABLE
+    v, u = np.mgrid[0:cam.height, 0:cam.width]
+    d = np.asarray(depth_mm, np.float64) / 1000
+    p = np.stack([(u - cam.cx) / cam.fx * d, (v - cam.cy) / cam.fy * d, d], -1)
+    z = p @ np.asarray(cam_T)[2, :3] + np.asarray(cam_T)[2, 3]
+    known = table & (d > 0)
+    off = known & (np.abs(z - table_z) > TABLE_BAND)
+    out = labels.copy()
+    if known.sum() >= 30 and off.sum() > (1 - TABLE_KEEP) * known.sum():
+        out[table] = 0
+        return out, False
+    out[off] = 0
+    return out, True
 
 
 def decode_jpeg(data: np.ndarray) -> np.ndarray:
@@ -57,7 +88,12 @@ class Frame:
     gripper_reading: float  # [rad] the real gripper's joint
     odom: np.ndarray  # [3] body twist (vx, vy, wz) from the wheel odometry
     jpeg: np.ndarray | None = None  # dropped once masked
+    cam_T: np.ndarray | None = None  # [4, 4] base_link <- the wrist camera's colour optical frame
     labels: np.ndarray | None = None  # [96, 128] uint8, once masked
+    tower_jpeg: np.ndarray | None = None  # dropped once masked
+    tower: tuple | None = None  # TowerView.track's, until ``TowerView.finish``
+    tower_seen: tuple | None = None  # labels [144, 256], depth [mm] [144, 256], gap (table_gap.measure)
+    tower_states: dict | None = None
     states: dict | None = None  # the trackers' states (tracker.SEARCHING / DETECTED / TRACKED)
 
 
@@ -65,7 +101,12 @@ class ApproachSession:
     """One robot run: ``reset``, then ``add_frame`` per frame and ``act`` when the bridge wants a chunk."""
 
     def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
-                 flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True, samples: int = 1):
+                 flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True, samples: int = 1,
+                 tower=None):
+        self.two = policy.cfg.image_mode == "masks_two"
+        if self.two != (tower is not None):
+            raise ValueError(f"a {policy.cfg.image_mode} policy {'needs a' if self.two else 'has no'} tower camera")
+        self.tower = tower
         self.policy, self.masker, self.dev = policy, masker, device
         self.fill_holes = fill_holes  # depth holes inside the masks filled (pdata.fill_depth_holes)
         self.gen, self.flow_steps, self.decode = generator, flow_steps, decode
@@ -74,6 +115,8 @@ class ApproachSession:
 
     def reset(self) -> None:
         self.masker.reset()
+        if self.two:
+            self.tower.reset()
         self.waiting: list[Frame] = []  # received, not masked yet (oldest first)
         self.masked: list[Frame] = []  # the newest obs_horizon masked frames
         self.skipped = 0  # frames never masked (the masker behind)
@@ -82,7 +125,8 @@ class ApproachSession:
 
     def add_frame(self, msg: dict) -> None:
         f = Frame(int(msg["index"]), np.asarray(msg["depth_mm"]), np.asarray(msg["arm_q"], np.float64),
-                  float(msg["gripper_reading"]), np.asarray(msg["odom"], np.float64), jpeg=msg["jpeg"])
+                  float(msg["gripper_reading"]), np.asarray(msg["odom"], np.float64), jpeg=msg["jpeg"],
+                  tower_jpeg=msg["tower_jpeg"] if self.two else None, cam_T=msg["cam_T"] if self.two else None)
         if self.masked and f.index <= self.masked[-1].index or self.waiting and f.index <= self.waiting[-1].index:
             raise ValueError(f"frame {f.index} after a newer one")
         self.waiting.append(f)
@@ -95,6 +139,13 @@ class ApproachSession:
         self.waiting = []
         t0 = time.perf_counter()
         _, f.labels, f.states = self.masker.step(self.decode(f.jpeg))
+        if self.two:
+            f.tower, f.tower_states = self.tower.track(self.decode(f.tower_jpeg)[..., ::-1])  # RGB -> BGR
+            f.tower_jpeg = None
+            f.labels, on_table = table_at_height(f.labels, f.depth_mm, f.cam_T, self.tower.table_z)
+            if not on_table:
+                self.masker.table.reset()  # search again
+                f.states = {**f.states, "table": 0}
         self.mask_ms = (time.perf_counter() - t0) * 1000
         f.jpeg = None
         self.masked = (self.masked + [f])[-self.policy.cfg.obs_horizon:]
@@ -115,6 +166,14 @@ class ApproachSession:
         if self.fill_holes:  # the D435i's stereo shadow along the gripper (pdata.fill_depth_holes)
             depth = pdata.fill_depth_holes(mask, depth)
         images = pdata.masks_tensor(cfg.image_mode, mask, depth)[None]
+        if self.two:
+            for f in frames:
+                if f.tower_seen is None:
+                    f.tower_seen, f.tower = self.tower.finish(f.tower), None
+            mask, depth = (torch.as_tensor(np.stack([f.tower_seen[k] for f in frames]).astype(np.int32), device=self.dev)
+                           for k in (0, 1))
+            mask, depth = (pdata.center_crop(x, cfg.crop_tower, h_axis=-2) for x in (mask, depth))
+            images = (images, pdata.tower_image_tensor(mask, depth)[None])
         arm_q = np.stack([f.arm_q for f in frames]).astype(np.float32)
         finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)
         low = pdata.lowdim_obs(arm_q, finger, np.zeros((len(frames), 3), np.float32),
@@ -129,14 +188,23 @@ class ApproachSession:
         cfg = self.policy.cfg
         S = self.samples
         with torch.no_grad():
-            chunks = self.policy.sample(images.repeat_interleave(S, 0), low.repeat_interleave(S, 0),
+            images = (tuple(x.repeat_interleave(S, 0) for x in images) if self.two else images.repeat_interleave(S, 0))
+            chunks = self.policy.sample(images, low.repeat_interleave(S, 0),
                                         steps=self.flow_steps, generator=self.gen).float().cpu().numpy()
         chunks = pdata.absolute(chunks, np.repeat(frames[-1].arm_q.astype(np.float32)[None], S, axis=0))
         k = rollout.pick_sample(chunks[:, :, pdata.ARM], self.tail, cfg.n_action_steps)
         self.tail = chunks[k, cfg.n_action_steps:, pdata.ARM].astype(np.float64)
         chunk = chunks[k, : cfg.n_action_steps]
         last = frames[-1]
-        return {"arm": chunk[:, pdata.ARM].astype(np.float64), "closed": chunk[:, pdata.GRIPPER] > 0.5,
+        extra = {}
+        if self.two:
+            gap = last.tower_seen[2]
+            extra = {"tower_gap": np.float64(gap["gap"] if gap["ok"] else np.nan),
+                     "tower_labels": np.stack([f.tower_seen[0] for f in frames]),
+                     "tower_depth_mm": np.stack([f.tower_seen[1] for f in frames]),
+                     "tower_cube_state": np.int64(last.tower_states["cube"]),
+                     "tower_table_state": np.int64(last.tower_states["table"])}
+        return {**extra, "arm": chunk[:, pdata.ARM].astype(np.float64), "closed": chunk[:, pdata.GRIPPER] > 0.5,
                 "twist": base_twist(chunk[:, pdata.BASE]), "frames": np.array([f.index for f in frames]),
                 "labels": np.stack([f.labels for f in frames]),
                 "cube_state": np.int64(last.states["cube"]), "table_state": np.int64(last.states["table"]),
