@@ -6,9 +6,9 @@ robot_cfg:
     collision_link_names: [base_link, mmo_700_caster_front_left_link, mmo_700_caster_front_right_link,
       mmo_700_caster_back_left_link, mmo_700_caster_back_right_link, mmo_700_wheel_front_left_link,
       mmo_700_wheel_front_right_link, mmo_700_wheel_back_left_link, mmo_700_wheel_back_right_link,
-      cabinet_link, ur5e_base_link_inertia, ur5e_shoulder_link, ur5e_upper_arm_link,
-      ur5e_forearm_link, ur5e_wrist_1_link, ur5e_wrist_2_link, ur5e_wrist_3_link,
-      droid_camera_mount, droid_d435i, robotiq_coupling, robotiq_arg2f_base_link,
+      cabinet_link, camera_tower_link, ur5e_base_link_inertia, ur5e_shoulder_link,
+      ur5e_upper_arm_link, ur5e_forearm_link, ur5e_wrist_1_link, ur5e_wrist_2_link,
+      ur5e_wrist_3_link, droid_camera_mount, droid_d435i, robotiq_coupling, robotiq_arg2f_base_link,
       left_outer_knuckle, left_outer_finger, left_inner_finger, left_inner_finger_pad,
       left_inner_knuckle, right_outer_knuckle, right_outer_finger, right_inner_finger,
       right_inner_finger_pad, right_inner_knuckle, attached_object]
@@ -941,6 +941,49 @@ robot_cfg:
         radius: 0.032402679324150085
       - center: [-0.011237218976020813, 0.0076649384573102, -0.022630566731095314]
         radius: 0.030692894011735916
+      camera_tower_link:
+      - center: [-0.075, 0.0, 0.055]
+        radius: 0.078
+      - center: [-0.01, 0.0, 0.055]
+        radius: 0.078
+      - center: [0.055, 0.0, 0.055]
+        radius: 0.078
+      - center: [-0.075, 0.0, 0.12]
+        radius: 0.078
+      - center: [-0.01, 0.0, 0.12]
+        radius: 0.078
+      - center: [0.055, 0.0, 0.12]
+        radius: 0.078
+      - center: [-0.075, 0.0, 0.185]
+        radius: 0.078
+      - center: [-0.01, 0.0, 0.185]
+        radius: 0.078
+      - center: [0.055, 0.0, 0.185]
+        radius: 0.078
+      - center: [-0.075, 0.0, 0.25]
+        radius: 0.078
+      - center: [-0.01, 0.0, 0.25]
+        radius: 0.078
+      - center: [0.055, 0.0, 0.25]
+        radius: 0.078
+      - center: [-0.075, 0.0, 0.315]
+        radius: 0.078
+      - center: [-0.01, 0.0, 0.315]
+        radius: 0.078
+      - center: [0.055, 0.0, 0.315]
+        radius: 0.078
+      - center: [-0.075, 0.0, 0.38]
+        radius: 0.078
+      - center: [-0.01, 0.0, 0.38]
+        radius: 0.078
+      - center: [0.055, 0.0, 0.38]
+        radius: 0.078
+      - center: [-0.075, 0.0, 0.445]
+        radius: 0.078
+      - center: [-0.01, 0.0, 0.445]
+        radius: 0.078
+      - center: [0.055, 0.0, 0.445]
+        radius: 0.078
     cspace:
       acceleration_scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
       cspace_distance_weight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
@@ -989,9 +1032,9 @@ robot_cfg:
       droid_camera_mount, droid_d435i, robotiq_coupling, robotiq_arg2f_base_link,
       left_outer_knuckle, left_outer_finger, left_inner_finger, left_inner_finger_pad,
       left_inner_knuckle, right_outer_knuckle, right_outer_finger, right_inner_finger,
-      right_inner_finger_pad, right_inner_knuckle]
-    self_collision_buffer: {base_link: 0.0, cabinet_link: 0.0, droid_camera_mount: 0.0,
-      droid_d435i: 0.0, left_inner_finger: 0.0, left_inner_finger_pad: 0.0, left_inner_knuckle: 0.0,
+      right_inner_finger_pad, right_inner_knuckle, camera_tower_link]
+    self_collision_buffer: {base_link: 0.0, cabinet_link: 0.0, droid_camera_mount: 0.02,
+      droid_d435i: 0.02, left_inner_finger: 0.0, left_inner_finger_pad: 0.0, left_inner_knuckle: 0.0,
       left_outer_finger: 0.0, left_outer_knuckle: 0.0, mmo_700_caster_back_left_link: 0.0,
       mmo_700_caster_back_right_link: 0.0, mmo_700_caster_front_left_link: 0.0, mmo_700_caster_front_right_link: 0.0,
       mmo_700_wheel_back_left_link: 0.0, mmo_700_wheel_back_right_link: 0.0, mmo_700_wheel_front_left_link: 0.0,
@@ -999,7 +1042,7 @@ robot_cfg:
       right_inner_knuckle: 0.0, right_outer_finger: 0.0, right_outer_knuckle: 0.0,
       robotiq_arg2f_base_link: 0.0, robotiq_coupling: 0.0, ur5e_base_link_inertia: 0.0,
       ur5e_forearm_link: 0.0, ur5e_shoulder_link: 0.0, ur5e_upper_arm_link: 0.0, ur5e_wrist_1_link: 0.0,
-      ur5e_wrist_2_link: 0.0, ur5e_wrist_3_link: 0.0, attached_object: 0.0}
+      ur5e_wrist_2_link: 0.0, ur5e_wrist_3_link: 0.0, attached_object: 0.0, camera_tower_link: 0.0}
     self_collision_ignore:
       base_link: [base_y_link, mmo_700_caster_front_left_link, mmo_700_caster_front_right_link,
         mmo_700_caster_back_left_link, mmo_700_caster_back_right_link, cabinet_link,
@@ -1099,6 +1142,10 @@ robot_cfg:
         left_outer_finger, left_inner_finger, left_inner_finger_pad, left_inner_knuckle,
         right_outer_knuckle, right_outer_finger, right_inner_finger, right_inner_finger_pad,
         right_inner_knuckle]
+      camera_tower_link: [base_link, mmo_700_caster_front_left_link, mmo_700_caster_front_right_link,
+        mmo_700_caster_back_left_link, mmo_700_caster_back_right_link, mmo_700_wheel_front_left_link,
+        mmo_700_wheel_front_right_link, mmo_700_wheel_back_left_link, mmo_700_wheel_back_right_link,
+        cabinet_link, ur5e_base_link, ur5e_base_link_inertia, ur5e_shoulder_link]
     tool_frames: [tcp]
     urdf_path: urdf/steve_whole_body_planning.urdf
     use_external_assets: false

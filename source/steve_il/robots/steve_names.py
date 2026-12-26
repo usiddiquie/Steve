@@ -76,9 +76,12 @@ JOINTS = {
     "ur5e_wrist_3_flange": ("fixed", "ur5e_wrist_3_link", "ur5e_flange"),
     "ur5e_flange_tool0": ("fixed", "ur5e_flange", "ur5e_tool0"),
     # DROID wrist-camera mount and the D435i housing (droid_d435i = the colour camera's optical frame, as calibrated
-    # on the real robot 2026-12-15)
+    # on the real robot 2026-12-26)
     "droid_camera_mount_joint": ("fixed", "ur5e_tool0", "droid_camera_mount"),
     "droid_d435i_joint": ("fixed", "ur5e_tool0", "droid_d435i"),
+    # the camera tower behind the arm (since 2026-12-26) and the left eye of its ZED 2i (optical frame, as calibrated)
+    "camera_tower_joint": ("fixed", "cabinet_link", "camera_tower_link"),
+    "tower_zed_joint": ("fixed", "camera_tower_link", "tower_zed_left_optical"),
     # gripper
     "ur5e_tool0_robotiq_coupling_joint": ("fixed", "ur5e_tool0", "robotiq_coupling"),
     "robotiq_coupling_base_joint": ("fixed", "robotiq_coupling", GRIPPER_BASE_LINK),

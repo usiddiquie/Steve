@@ -145,8 +145,10 @@ D405 = _d405_model()  # the pick-place datasets' camera
 # steve_minimal.urdf. On the gripper's -y side, 8.7 cm out, tilted 21.8 deg towards the approach axis.
 # min_depth: the nearest valid depth in every capture at 640 x 480 is 0.155 m (the stereo matcher's disparity
 # limit); the fingers are closer and have no depth.
-D435I_MOUNT_POS = (-0.03652, -0.08741, 0.01333)  # [m] tool0 frame
-D435I_MOUNT_XYZW = (-0.188934, -0.012472, -0.007235, 0.981884)  # as calibrated (ROS order x, y, z, w)
+# Calibrated again 2026-12-26 with a ChArUco board (the camera had turned 1.5 deg on its mount since, 0.9 of it when the
+# forearm pushed it); the 2026-12-15 pose: (-0.03652, -0.08741, 0.01333), (-0.188934, -0.012472, -0.007235, 0.981884).
+D435I_MOUNT_POS = (-0.03844, -0.08861, 0.01230)  # [m] tool0 frame
+D435I_MOUNT_XYZW = (-0.193657, -0.008993, -0.000896, 0.981028)  # as calibrated (ROS order x, y, z, w)
 D435I_SENSOR = CameraModel("d435i_color", 640, 480, 604.140, 603.596, 318.468, 241.007, mount_pos=D435I_MOUNT_POS,
                            mount_wxyz=(D435I_MOUNT_XYZW[3], *D435I_MOUNT_XYZW[:3]), min_depth=0.155,
                            max_depth=DEPTH_MAX)

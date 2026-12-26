@@ -561,7 +561,7 @@
   <joint name="droid_d435i_joint" type="fixed">
     <parent link="ur5e_tool0" />
     <child link="droid_d435i" />
-    <origin rpy="-0.3800628979142852 -0.027227136331111543 -0.009494591130849153" xyz="-0.03652 -0.08741 0.01333" />
+    <origin rpy="-0.3898082189 -0.0179927621 0.0017253916" xyz="-0.03844 -0.08861 0.01230" />
   </joint>
   <link name="droid_d435i">
     <inertial>
@@ -917,4 +917,43 @@
     <child link="right_inner_finger_pad" />
     <axis xyz="0 0 1" />
   </joint>
+  <joint name="camera_tower_joint" type="fixed">
+    <origin rpy="0 0 0" xyz="-0.187 0 0.416" />
+    <parent link="cabinet_link" />
+    <child link="camera_tower_link" />
+  </joint>
+  <link name="camera_tower_link">
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 0 0.25" />
+      <mass value="1.0" />
+      <inertia ixx="0.02" ixy="0" ixz="0" iyy="0.02" iyz="0" izz="0.005" />
+    </inertial>
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.215" />
+      <geometry>
+        <box size="0.04 0.04 0.43" />
+      </geometry>
+      <material name="tower_grey">
+        <color rgba="0.7 0.7 0.7 1.0" />
+      </material>
+    </visual>
+    <collision>
+      <origin rpy="0 0 0" xyz="-0.01 0 0.25" />
+      <geometry>
+        <box size="0.22 0.14 0.50" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="tower_zed_joint" type="fixed">
+    <origin rpy="-2.085206 0.016458 3.139681" xyz="0.04188 -0.03296 0.44563" />
+    <parent link="camera_tower_link" />
+    <child link="tower_zed_left_optical" />
+  </joint>
+  <link name="tower_zed_left_optical">
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 0 0" />
+      <mass value="0.001" />
+      <inertia ixx="1e-06" ixy="0" ixz="0" iyy="1e-06" iyz="0" izz="1e-06" />
+    </inertial>
+  </link>
 </robot>

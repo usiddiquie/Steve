@@ -45,7 +45,9 @@ class MinimalUrdfTest(unittest.TestCase):
         for banned in ("imu", "lidar", "pan_tilt", "dynamixel", "l515", "d405"):
             self.assertFalse([n for n in self.links if banned in n], banned)
         # the wrist camera is back, as the real robot carries it: the DROID mount and the D435i housing
-        self.assertEqual({n for n in self.links if "camera" in n or "d435" in n}, {"droid_camera_mount", "droid_d435i"})
+        # and the tower's ZED 2i
+        self.assertEqual({n for n in self.links if "camera" in n or "d435" in n or "zed" in n},
+                         {"droid_camera_mount", "droid_d435i", "camera_tower_link", "tower_zed_left_optical"})
 
     def test_meshes_relative_and_present(self):
         meshes = list(self.robot.iter("mesh"))
@@ -134,6 +136,7 @@ class MinimalUrdfTest(unittest.TestCase):
             "ur5e": 4.0 + 3.761 + 8.058 + 2.846 + 1.37 + 1.3 + 0.365,
             "gripper": 0.002 + 0.22652 + 10 * 0.002,
             "wrist_camera": 0.05 + 0.072,  # DROID mount, D435i
+            "tower": 1.0 + 0.001,  # the camera tower (a guess, it never moves), the ZED frame
             "frames": 5 * 0.001,  # ur5e_base_link, _base, _ft_frame, _flange, _tool0
         }
         total = sum(
