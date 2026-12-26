@@ -41,13 +41,15 @@ def scale_K(K: np.ndarray, from_wh: tuple[int, int], to_wh: tuple[int, int]) -> 
     return out
 
 
-def front_reach(yaw: float) -> float:
-    return BASE_FRONT_X * float(np.cos(yaw)) + BASE_HALF_WIDTH * abs(float(np.sin(yaw)))
+def front_reach(yaw: float, front_x: float = BASE_FRONT_X, half_width: float = BASE_HALF_WIDTH) -> float:
+    return front_x * float(np.cos(yaw)) + half_width * abs(float(np.sin(yaw)))
 
 
-def measure(depth_m: np.ndarray, K: np.ndarray, T_cam: np.ndarray, table_z: float) -> dict:
+def measure(depth_m: np.ndarray, K: np.ndarray, T_cam: np.ndarray, table_z: float,
+            front_x: float = BASE_FRONT_X, half_width: float = BASE_HALF_WIDTH) -> dict:
     """{'ok', 'gap' [m] footprint to the edge, 'yaw' [rad] of the edge line, 'dist' [m] base_link to the edge line,
-    'strips' used, 'why' if not ok}."""
+    'strips' used, 'why' if not ok}. Another side of the robot towards the table: ``T_cam`` in a frame whose x points
+    there, and the footprint's reach (``front_x``) and half width in that frame."""
     W = points(depth_m, K, T_cam)
     x, y, z = W[..., 0], W[..., 1], W[..., 2]
     ok = np.isfinite(z)
@@ -91,5 +93,5 @@ def measure(depth_m: np.ndarray, K: np.ndarray, T_cam: np.ndarray, table_z: floa
     edge_y = edge_y[ins]
     yaw = float(np.arctan(b))
     dist = float(a * np.cos(yaw))  # base_link to the edge line
-    return {'ok': True, 'gap': dist - front_reach(yaw), 'yaw': yaw, 'dist': dist, 'strips': len(edge_y),
+    return {'ok': True, 'gap': dist - front_reach(yaw, front_x, half_width), 'yaw': yaw, 'dist': dist, 'strips': len(edge_y),
             'resid': resid}

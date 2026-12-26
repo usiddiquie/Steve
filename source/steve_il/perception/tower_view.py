@@ -14,9 +14,16 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import sys
+from pathlib import Path
+
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "real"))
+import table_gap  # noqa: E402  (shared with the robot, which has no steve_il)
+
 from ..collect.dataset import MASK_TABLE
+from ..envs.approach_pick_side_scene import SIDE_HALF_WIDTH, SIDE_REACH
 from ..robots import tower_camera as tcam
 from .scene_masks import CUBE, TABLE, SceneMasker
 
@@ -35,7 +42,20 @@ def heights(depth_m: np.ndarray, cam=tcam.ZED, tower_in_base: np.ndarray | None 
     return p[..., 2] + cam.mount_pos[2] + TOWER_FOOT_Z
 
 
+TOWER_FOOT_X = -0.115  # [m] camera_tower_link in base_link
 TOWER_FOOT_Z = 0.35 + 0.416  # [m] camera_tower_link above base_link (steve_minimal.urdf: cabinet_joint, camera_tower_joint)
+
+
+def _front_from_camera() -> np.ndarray:
+    """The rectified left eye's pose [4, 4] in the front frame (base_link turned so that x points to the robot's right)."""
+    turn = np.array([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    T = np.eye(4)
+    T[:3, :3] = turn @ tcam.ZED.mount_rotation()
+    T[:3, 3] = turn @ (np.array(tcam.ZED.mount_pos) + [TOWER_FOOT_X, 0, TOWER_FOOT_Z])
+    return T
+
+
+FRONT_FROM_CAMERA = _front_from_camera()
 
 
 class TowerView:
@@ -56,15 +76,38 @@ class TowerView:
     def reset(self) -> None:
         self.masker.reset()
 
-    def step(self, both: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
-        """[720, 2560, 3] BGR left | right -> labels [144, 256] uint8, depth [mm] [144, 256] uint16, tracker states."""
+    def track(self, both: np.ndarray) -> tuple[tuple, dict]:
+        """The masks only (every frame, in order): what ``finish`` needs, and the tracker states."""
         left, right = self.rectifier(both)
-        depth = self.stereo(left, right)
         x, y, w, h = tcam.VIEW
         _, labels, states = self.masker.step(left[y:y + h, x:x + w, ::-1].copy())
+        return (left, right, labels), states
+
+    def finish(self, tracked: tuple) -> tuple[np.ndarray, np.ndarray, dict]:
+        """The depth (the slow part, only for the frames the policy looks at) -> labels, depth [mm], ``gap``."""
+        left, right, labels = tracked
+        depth = self.stereo(left, right)
+        x, y, w, h = tcam.VIEW
         k = w // tcam.WIDTH
         small = depth[y:y + h, x:x + w][k // 2::k, k // 2::k]  # the middle pixel of each 3 x 3, as the renderer samples
-        return self.clean(labels, small), np.clip(small * 1000, 0, 65534).round().astype(np.uint16), states
+        return (self.clean(labels, small), np.clip(small * 1000, 0, 65534).round().astype(np.uint16),
+                self.gap_from_depth(depth))
+
+    def step(self, both: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
+        """[720, 2560, 3] BGR left | right -> labels [144, 256] uint8, depth [mm] [144, 256] uint16, tracker states."""
+        tracked, states = self.track(both)
+        labels, depth, _ = self.finish(tracked)
+        return labels, depth, states
+
+    def gap(self, both: np.ndarray) -> dict:
+        """``table_gap.measure`` on one stereo frame (no masks): the footprint's right edge to the desk's front edge."""
+        return self.gap_from_depth(self.stereo(*self.rectifier(both)))
+
+    def gap_from_depth(self, depth_m: np.ndarray, every: int = 2) -> dict:
+        K = self.stereo.K.astype(float).copy()
+        K[:2] /= every  # every 2nd pixel, the first one kept
+        return table_gap.measure(depth_m[::every, ::every], K, FRONT_FROM_CAMERA, self.table_z, front_x=SIDE_REACH,
+                                 half_width=SIDE_HALF_WIDTH)
 
     def clean(self, labels: np.ndarray, depth_m: np.ndarray) -> np.ndarray:
         z = heights(depth_m)
