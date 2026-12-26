@@ -77,6 +77,8 @@ parser.add_argument("--a-max", type=float, default=smooth_chunk.A_MAX, help="[ra
 parser.add_argument("--fill-holes", action="store_true",
                     help="masks policies: fill the depth holes inside the masks (pdata.fill_depth_holes), as the "
                          "policy server does on the robot")
+parser.add_argument("--blank", choices=("wrist", "tower"), default=None,
+                    help="approach_pick_side: this camera sees nothing at all (the policy must do with the other)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -107,14 +109,14 @@ FINAL_STEPS = round(epi.FINAL_SETTLE_TIME / pdata.POLICY_DT)
 
 
 TASK = json.loads((args.run / "run.json").read_text())["config"].get("task", "pick_place")
-LIFT_TASK = TASK in ("pick_lift", "approach_pick")  # pick the cube and lift it (success: LiftJudge)
+LIFT_TASK = TASK in ("pick_lift", "approach_pick", "approach_pick_side")  # pick the cube and lift it (success: LiftJudge)
 SEG = "instance_id_segmentation_fast"
 if TASK == "pick_lift":
     from steve_il.envs import pick_lift_scene as pls  # noqa: E402
     from steve_il.envs.pick_lift_env_cfg import VIDEO_SIZE, VIDEO_VIEWS, place_video_cameras, with_video_cameras  # noqa: E402
 
     CAM_MODEL = wcam.D435I
-elif TASK in ("approach_pick", "approach_stack"):
+elif TASK in ("approach_pick", "approach_pick_side", "approach_stack"):
     from steve_il.envs import pick_lift_scene as pls  # noqa: E402
     from steve_il.envs.approach_pick_env_cfg import (  # noqa: E402
         VIDEO_SIZE,
@@ -134,10 +136,19 @@ else:
 
     CAM_MODEL = None
 TASK_DEF = tasks.get(TASK)
-MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0}.get(TASK, 60.0)
+MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0, "approach_pick_side": 45.0}.get(TASK, 60.0)
 REAL_HOLES = None if args.real_holes is None else torch.as_tensor(np.load(args.real_holes)["holes"]).bool()
-APPROACH = TASK in ("approach_pick", "approach_stack")  # the base drives up: report its closest approach
+APPROACH = TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # the base drives up: report its closest approach
 STACK = TASK == "approach_stack"
+SIDE = TASK == "approach_pick_side"  # the robot's right side to the table, and the tower camera
+if SIDE:
+    from steve_il.envs import approach_pick_side_scene as side_scene  # noqa: E402
+    from steve_il.envs.approach_pick_side_env_cfg import TOWER_CAM, own_labels, with_tower_camera  # noqa: E402
+
+
+def edge_gap(base) -> float:
+    """The footprint's distance to the table edge."""
+    return side_scene.edge_gap(base) if SIDE else -base[0] - pls.base_front_reach(base[2])
 
 
 def checkpoints(run: Path, which: list[str]) -> list[Path]:
@@ -158,13 +169,17 @@ class Evaluator:
     def __init__(self, env):
         self.env, self.dev, self.n = env, env.device, env.num_envs
         self.robot, self.cube, self.cam = env.scene["robot"], env.scene["cube"], env.scene[WRIST_CAM]
+        self.tower = env.scene[TOWER_CAM] if SIDE else None
         self.q_ids = self.robot.find_joints(list(n.BASE_PLANAR_JOINTS) + list(n.ARM_JOINTS), preserve_order=True)[0]
         self.timing = {"env_step": 0.0, "inference": 0.0, "chunks": 0, "control_steps": 0}
 
-    def scene_labels(self) -> torch.Tensor:
+    def scene_labels(self, cam=None) -> torch.Tensor:
         """[N, H, W] uint8: ds.MASK_TABLE / ds.MASK_CUBE where the renderer's segmentation has the table / the cube."""
-        labels = self.cam.data.info[SEG]["idToLabels"]
-        seg = self.cam.data.output[SEG][..., 0]
+        cam = cam or self.cam
+        if SIDE:  # only the sub-env's own table and cube
+            return own_labels(cam, SEG)
+        labels = cam.data.info[SEG]["idToLabels"]
+        seg = cam.data.output[SEG][..., 0]
         out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
         for name, value in (("/table", ds.MASK_TABLE), ("/cube", ds.MASK_CUBE), ("/target", ds.MASK_TARGET)):
             inst = [int(i) for i, path in labels.items() if name in str(path).lower()]
@@ -188,6 +203,10 @@ class Evaluator:
             if args.fill_holes:
                 depth = pdata.fill_depth_holes(mask, depth)
             image = pdata.masks_tensor(self.image_mode, mask, depth)
+            if SIDE:
+                image = (image, self.observe_tower())
+                if args.blank:
+                    image[("wrist", "tower").index(args.blank)].zero_()
         else:
             image = pdata.image_tensor(pdata.center_crop(out["rgb"][..., :3], self.crop, h_axis=-3), depth)
         p = {k: v.cpu().numpy() for k, v in obs["policy"].items()}
@@ -195,6 +214,15 @@ class Evaluator:
         low = pdata.lowdim_obs(p["arm_joint_pos"], p["gripper_pos"], p.get("base_pose", zeros),
                                p.get("base_odom_vel", zeros))
         return image, torch.as_tensor(low, device=self.dev), p["arm_joint_pos"].astype(float)
+
+    def observe_tower(self) -> torch.Tensor:
+        """The tower camera's image [N, 3, h, w] as the policy was trained on it."""
+        depth = pdata.depth_mm_tensor(pdata.center_crop(
+            self.tower.data.output["distance_to_image_plane"][..., 0], self.crop_tower, h_axis=-2))
+        mask = pdata.center_crop(self.scene_labels(self.tower), self.crop_tower, h_axis=-2)
+        if args.mask_noise:
+            mask, depth = pdata.mask_noise(mask, depth, edge=pdata.TOWER_EDGE)
+        return pdata.tower_image_tensor(mask, depth)
 
     def reset(self, scenarios: list) -> dict:
         obs, _ = self.env.reset()
@@ -211,6 +239,7 @@ class Evaluator:
 
     def run_wave(self, policy: FlowMatchingPolicy, seeds: list[int], writers: dict) -> list[dict]:
         self.crop, self.min_depth_mm, self.image_mode = policy.cfg.crop, policy.cfg.min_depth_mm, policy.cfg.image_mode
+        self.crop_tower = policy.cfg.crop_tower
         To = policy.cfg.obs_horizon
         N = self.n
         scen = [TASK_DEF.sample(np.random.default_rng(s)) for s in seeds]
@@ -244,18 +273,24 @@ class Evaluator:
                     arm_hold[i] = arm_q[i]
                 if stage[i] != "run":
                     continue
+                im = tuple(x[i] for x in img) if SIDE else img[i]
                 while len(hist[i]) < To - 1:  # the first step: its observation repeated, as in training
-                    hist[i].append((img[i], low[i]))
-                hist[i].append((img[i], low[i]))
+                    hist[i].append((im, low[i]))
+                hist[i].append((im, low[i]))
             need = [i for i in range(N) if stage[i] == "run" and queue[i].empty]
             if need:
                 t0 = time.perf_counter()
-                images = torch.stack([torch.stack([h[0] for h in hist[i]]) for i in need])
+                if SIDE:
+                    images = tuple(torch.stack([torch.stack([h[0][c] for h in hist[i]]) for i in need]) for c in (0, 1))
+                else:
+                    images = torch.stack([torch.stack([h[0] for h in hist[i]]) for i in need])
                 lowdim = torch.stack([torch.stack([h[1] for h in hist[i]]) for i in need])
                 S = args.samples
                 if S > 1:
-                    images, lowdim = images.repeat_interleave(S, 0), lowdim.repeat_interleave(S, 0)
-                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=images.is_cuda):
+                    lowdim = lowdim.repeat_interleave(S, 0)
+                    images = (tuple(x.repeat_interleave(S, 0) for x in images) if SIDE
+                              else images.repeat_interleave(S, 0))
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=lowdim.is_cuda):
                     chunk = policy.sample(images, lowdim, steps=args.flow_steps, generator=gen,
                                           noise_scale=args.noise_scale)
                 chunk = pdata.absolute(chunk.float().cpu().numpy(), np.repeat(arm_q[need], S, axis=0))
@@ -290,7 +325,7 @@ class Evaluator:
                     base = obs["privileged"]["base_pose"].cpu().numpy().astype(float)
                     speed = np.linalg.norm(obs["policy"]["base_odom_vel"].cpu().numpy()[:, :2], axis=1)
                     for i in range(N):
-                        gap = -base[i, 0] - pls.base_front_reach(base[i, 2])
+                        gap = edge_gap(base[i])
                         if args.base_cap:
                             to_stop = gap - args.base_stop  # (not "left": the settle countdown)
                             if stage[i] == "run" and base_locked[i] is None and to_stop <= base_cap.LOCK:
@@ -331,7 +366,7 @@ class Evaluator:
                 base = obs["privileged"]["base_pose"].cpu().numpy().astype(float)
                 for i in range(N):
                     if stage[i] in ("run", "final"):
-                        min_gap[i] = min(min_gap[i], -base[i, 0] - pls.base_front_reach(base[i, 2]))
+                        min_gap[i] = min(min_gap[i], edge_gap(base[i]))
             for i in range(N):
                 if stage[i] == "settle":
                     left[i] -= 1
@@ -377,6 +412,10 @@ class Evaluator:
         depth = cv2.applyColorMap((depth / wcam.DEPTH_MAX * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
         ww = round(h * rgb.shape[1] / rgb.shape[0])
         wrist = [cv2.resize(np.ascontiguousarray(im), (ww, h), interpolation=cv2.INTER_NEAREST) for im in (rgb, depth)]
+        if SIDE:
+            top = self.tower.data.output["rgb"][i, ..., :3].cpu().numpy()
+            tw = round(h * top.shape[1] / top.shape[0])
+            wrist.append(cv2.resize(np.ascontiguousarray(top), (tw, h), interpolation=cv2.INTER_NEAREST))
         img = np.ascontiguousarray(np.concatenate([*views, *wrist], axis=1))
         t = judge.t if judge is not None else 0.0
         lines = [f"policy  seed {seed}  t={t:5.1f}s  {stage}", f"gripper {'closed' if closed else 'open'}  chunk {chunks}"]
@@ -391,6 +430,8 @@ def main() -> int:
     run_cfg = json.loads((args.run / "run.json").read_text())["config"]
     data_types = (*wcam.DATA_TYPES, SEG) if run_cfg.get("image_mode") in pdata.MASK_MODES else wcam.DATA_TYPES
     cfg = with_wrist_camera(TASK_DEF.env_cfg(), camera=CAM_MODEL, data_types=data_types)
+    if SIDE:
+        cfg = with_tower_camera(cfg, data_types=data_types)
     if args.video:
         cfg = with_video_cameras(cfg)
     cfg.scene.num_envs = min(args.envs, args.episodes)
@@ -459,6 +500,7 @@ def main() -> int:
             f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}"
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
             f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
+            f"{f'_blank{args.blank}' if args.blank else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
             f"{f'_samples{args.samples}' if args.samples > 1 else ''}{'_mean' if args.reduce == 'mean' else ''}"

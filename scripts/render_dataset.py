@@ -9,7 +9,8 @@ approach_pick with the real robot's D435i (``wrist_camera.D435I``, 128 x 96) and
 (its recorded pose). approach_pick also gets the true masks of the table and the cube at every kept row
 (``render/wrist_mask``, uint8: 0 nothing, ``MASK_TABLE``, ``MASK_CUBE``; the renderer's instance segmentation, in the
 same renders), the policy's input in place of the RGB. approach_stack: the same with the red cube (``MASK_TARGET``),
-replayed from ``state/target_pose``.
+replayed from ``state/target_pose``. approach_pick_side: also the tower camera's masks and depth
+(``render/tower_mask``, ``render/tower_depth_mm``, ``tower_camera.ZED``: 256 x 144), in the same renders.
 
 No physics: N sub-envs each take an episode. Each iteration puts every sub-env into the recorded state of its next
 row: all robot joints and the cube. Then it renders once and reads the wrist camera. Every row of the 30 Hz
@@ -68,13 +69,18 @@ from steve_il.envs.pick_place_env_cfg import WRIST_CAM, PickPlaceEnvCfg, with_wr
 from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
 TASK = json.loads((args.data / ds.META).read_text()).get("task", "pick_place")
-MASKS = TASK in ("approach_pick", "approach_stack")  # table and cube (and target) masks in the main pass
+TOWER = TASK == "approach_pick_side"  # also the tower camera: render/tower_mask, render/tower_depth_mm
+MASKS = TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # table and cube (and target) masks in the main pass
 TARGET = TASK == "approach_stack"  # the red cube, replayed from state/target_pose
-if TASK in ("pick_lift", "approach_pick", "approach_stack"):
+if TASK in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack"):
     if TASK == "pick_lift":
         from steve_il.envs.pick_lift_env_cfg import PickLiftEnvCfg as EnvCfg  # noqa: E402
     elif TASK == "approach_pick":
         from steve_il.envs.approach_pick_env_cfg import ApproachPickEnvCfg as EnvCfg  # noqa: E402
+    elif TOWER:
+        from steve_il.envs.approach_pick_side_env_cfg import TOWER_CAM, own_labels, with_tower_camera  # noqa: E402
+        from steve_il.envs.approach_pick_side_env_cfg import ApproachPickSideEnvCfg as EnvCfg  # noqa: E402
+        from steve_il.robots import tower_camera as tcam  # noqa: E402
     else:
         from steve_il.envs.approach_stack_env_cfg import ApproachStackEnvCfg as EnvCfg  # noqa: E402
 
@@ -95,6 +101,11 @@ CAMERA = ({"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG
            "cx": CAM_MODEL.cx, "cy": CAM_MODEL.cy, "mount_link": wcam.MOUNT_LINK,
            "mount_pos": list(CAM_MODEL.mount_pos), "mount_wxyz": list(CAM_MODEL.mount_wxyz), "clip": list(CAM_MODEL.clip),
            "depth": "distance to the image plane, uint16 mm, 0 = no hit"})
+if TOWER:
+    TH, TW = tcam.ZED.height, tcam.ZED.width
+    CAMERA = {**CAMERA, "tower": {"model": tcam.ZED.name, "width": TW, "height": TH, "fx": tcam.ZED.fx, "fy": tcam.ZED.fy,
+                                  "cx": tcam.ZED.cx, "cy": tcam.ZED.cy, "mount_link": tcam.MOUNT_LINK,
+                                  "mount_pos": list(tcam.ZED.mount_pos), "mount_wxyz": list(tcam.ZED.mount_wxyz)}}
 
 
 class Job:
@@ -118,6 +129,10 @@ class Job:
         self.rgb = np.zeros((len(self.rows), H, W, 3), np.uint8)
         self.depth = np.zeros((len(self.rows), H, W), np.uint16)
         self.mask = np.zeros((len(self.rows), H, W), np.uint8)
+        if TOWER:
+            self.tower_depth = np.zeros((len(self.rows), TH, TW), np.uint16)
+            self.tower_mask = np.zeros((len(self.rows), TH, TW), np.uint8)
+            self.tower_rgb = np.zeros((len(self.rows), TH, TW, 3), np.uint8) if args.video else None
 
 
 def write_video(job: Job, phases: list[str]) -> Path:
@@ -134,7 +149,12 @@ def write_video(job: Job, phases: list[str]) -> Path:
             panels = [job.rgb[k], depth]
             if MASKS:  # the policy's view: table and cube masks
                 panels.append(MASK_COLORS[job.mask[k]])
-            img = np.concatenate(panels, axis=1)
+            if TOWER:  # the tower camera's picture and masks above, as wide as the wrist camera's panels
+                top = np.concatenate([job.tower_rgb[k], MASK_COLORS[job.tower_mask[k]]], axis=1)
+                bottom = np.concatenate([*panels, np.zeros_like(panels[0])], axis=1)
+                img = np.concatenate([top, bottom], axis=0)
+            else:
+                img = np.concatenate(panels, axis=1)
             img = np.ascontiguousarray(cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST))
             text = f"seed {job.seed}  t={job.t[k]:5.2f}s  {phases[job.phase[k]]}"
             for color, thick in (((0, 0, 0), 3), ((255, 255, 255), 1)):
@@ -169,10 +189,13 @@ def main() -> int:
 
     data_types = (*wcam.DATA_TYPES, SEG) if args.gt_mask or MASKS else wcam.DATA_TYPES
     cfg = with_wrist_camera(EnvCfg(), tiled=not args.no_tiled, data_types=data_types, camera=CAM_MODEL)
+    if TOWER:
+        cfg = with_tower_camera(cfg, tiled=not args.no_tiled, data_types=data_types)
     cfg.scene.num_envs = min(args.envs, len(todo))
     env = ManagerBasedRLEnv(cfg)
     env.reset()
     robot, cube, cam = env.scene["robot"], env.scene["cube"], env.scene[WRIST_CAM]
+    tower = env.scene[TOWER_CAM] if TOWER else None
     if list(robot.joint_names) != meta["joint_names"]:
         raise SystemExit("the robot's joints differ from the dataset's (meta.json)")
     n, dev = env.num_envs, env.device
@@ -185,8 +208,10 @@ def main() -> int:
         seg = cam.data.output[SEG][ids, ..., 0]
         return torch.isin(seg, torch.tensor(cube_ids, dtype=seg.dtype, device=seg.device)).cpu().numpy()
 
-    def scene_labels(ids: list[int]) -> np.ndarray:
+    def scene_labels(ids: list[int], cam=cam) -> np.ndarray:
         """Per pixel: ds.MASK_TABLE where the table is, ds.MASK_CUBE where the cube is, else 0 (uint8)."""
+        if TOWER:  # only the sub-env's own table and cube
+            return own_labels(cam, SEG, ids).cpu().numpy()
         labels = cam.data.info[SEG]["idToLabels"]
         seg = cam.data.output[SEG][ids, ..., 0]
         out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
@@ -195,7 +220,7 @@ def main() -> int:
             out[torch.isin(seg, torch.tensor(inst, dtype=seg.dtype, device=seg.device))] = value
         return out.cpu().numpy()
 
-    table = env.scene["table"] if TASK in ("pick_lift", "approach_pick", "approach_stack") else None
+    table = env.scene["table"] if CAM_MODEL is not None else None
     target = env.scene["target"] if TARGET else None
 
     def render(ids: list[int], q: np.ndarray, pose: np.ndarray, target_pose=None) -> tuple[np.ndarray, np.ndarray]:
@@ -217,6 +242,8 @@ def main() -> int:
             target.write_root_velocity_to_sim(torch.zeros(len(ids), 6, device=dev), env_ids=env_ids)
         env.sim.render()
         cam.update(0.0, force_recompute=True)
+        if TOWER:
+            tower.update(0.0, force_recompute=True)
         out = cam.data.output
         return (out["rgb"][env_ids, ..., :3].cpu().numpy(),
                 out["distance_to_image_plane"][env_ids, ..., 0].cpu().numpy())
@@ -243,6 +270,11 @@ def main() -> int:
         t0 = time.perf_counter()
         rgb, depth = render(ids, q, pose, tpose)
         mask = cube_mask(ids) if args.gt_mask else scene_labels(ids) if MASKS else None
+        tower_out = None
+        if TOWER and not args.gt_mask:
+            o = tower.data.output
+            tower_out = (o["distance_to_image_plane"][ids, ..., 0].cpu().numpy(), scene_labels(ids, tower),
+                         o["rgb"][ids, ..., :3].cpu().numpy())
         if args.check:
             rgb2, depth2 = render(ids, q, pose, tpose)
             diffs["rgb"].append(np.abs(rgb.astype(int) - rgb2).max(axis=(1, 2, 3)))
@@ -257,6 +289,10 @@ def main() -> int:
                 job.rgb[kept], job.depth[kept] = rgb[j], ds.depth_to_mm(depth[j])
                 if job.gt_mask or MASKS:
                     job.mask[kept] = mask[j]
+                if tower_out is not None:
+                    job.tower_depth[kept], job.tower_mask[kept] = ds.depth_to_mm(tower_out[0][j]), tower_out[1][j]
+                    if job.tower_rgb is not None:
+                        job.tower_rgb[kept] = tower_out[2][j]
             job.k += job.step
             if job.k >= job.n_rows:
                 t0 = time.perf_counter()
@@ -269,7 +305,8 @@ def main() -> int:
                     ds.add_render_arrays(job.path, {"wrist_mask_gt": job.mask},
                                          attrs={"source": f"renderer {SEG}, prims under */cube"})
                 else:
-                    ds.write_render(job.path, job.rows, job.rgb, job.depth)
+                    ds.write_render(job.path, job.rows, job.rgb, job.depth, extra={
+                        ds.TOWER_MASK: job.tower_mask, ds.TOWER_DEPTH: job.tower_depth} if TOWER else None)
                     if MASKS:
                         ds.add_render_arrays(job.path, {ds.MASK: job.mask}, attrs={
                             "source": f"renderer {SEG}: {ds.MASK_TABLE} prims under */table, {ds.MASK_CUBE} */cube"

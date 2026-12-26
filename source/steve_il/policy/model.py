@@ -30,6 +30,7 @@ class PolicyConfig:
     min_depth_mm: int = 0  # nearer depth is "no hit" (the real camera's range; 155 for the D435i)
     task: str = "pick_place"
     image_mode: str = "rgbd"  # data.IMAGE_MODES: rgbd (4 channels) or masks (3)
+    crop_tower: tuple[int, int] | None = None  # masks_two: the tower camera's crop (h, w)
     num_keypoints: int = 32  # spatial softmax
     image_features: int = 64
     down_dims: tuple[int, ...] = (128, 256, 512)
@@ -47,6 +48,8 @@ class PolicyConfig:
         d["down_dims"] = tuple(d["down_dims"])
         if isinstance(d.get("crop"), list):
             d["crop"] = tuple(d["crop"])
+        if d.get("crop_tower") is not None:
+            d["crop_tower"] = tuple(d["crop_tower"])
         return cls(**d)
 
 
@@ -181,13 +184,24 @@ class FlowMatchingPolicy(nn.Module):
         self.cfg = cfg or PolicyConfig()
         c = self.cfg
         self.encoder = ImageEncoder(pdata.IMAGE_MODES[c.image_mode], c.num_keypoints, c.image_features)
+        # masks_two: the tower camera through an encoder of its own, and per camera whether it sees the cube
+        self.two = c.image_mode == "masks_two"
+        self.encoder_tower = ImageEncoder(pdata.IMAGE_MODES[c.image_mode], c.num_keypoints, c.image_features) if self.two else None
         self.lowdim_norm = pdata.Normalizer(pdata.LOWDIM_DIM)
         self.action_norm = pdata.Normalizer(pdata.ACTION_DIM)
-        cond_dim = c.obs_horizon * (c.image_features + pdata.LOWDIM_DIM)
+        cond_dim = c.obs_horizon * ((2 * c.image_features + 2 if self.two else c.image_features) + pdata.LOWDIM_DIM)
         self.unet = ConditionalUnet1D(pdata.ACTION_DIM, cond_dim, c)
 
     def condition(self, images: torch.Tensor, lowdim: torch.Tensor) -> torch.Tensor:
-        """images [B, To, C, h, w] (``data.image_tensor`` / ``mask_image_tensor``), lowdim [B, To, LOWDIM_DIM] (raw) -> [B, cond]."""
+        """images [B, To, C, h, w] (``data.image_tensor`` / ``mask_image_tensor``), lowdim [B, To, LOWDIM_DIM] (raw) -> [B, cond].
+        masks_two: ``images`` is (wrist, tower), both [B, To, 3, h, w] of their own size."""
+        if self.two:
+            B, To = images[0].shape[:2]
+            parts = []
+            for enc, im in zip((self.encoder, self.encoder_tower), images):
+                seen = (im[:, :, 0] > 0.5).flatten(2).any(-1, keepdim=True).float()  # channel 0: the cube's mask
+                parts += [enc(im.flatten(0, 1)).reshape(B, To, -1), 2 * seen - 1]
+            return torch.cat([*parts, self.lowdim_norm(lowdim)], dim=-1).flatten(1)
         B, To = images.shape[:2]
         f = self.encoder(images.flatten(0, 1)).reshape(B, To, -1)
         return torch.cat([f, self.lowdim_norm(lowdim)], dim=-1).flatten(1)

@@ -14,7 +14,10 @@ The wrist image, by ``image_mode``: ``rgbd`` (pick_place, pick_lift): RGB and de
 ``masks`` (approach_pick): the cube's mask, the table's mask and the depth inside those masks only, 3 channels
 (``mask_image_tensor``), from the renderer's true masks (``render/wrist_mask``) in training, made to look like
 Grounding DINO + SAM 2's (``mask_noise``), and from those on the real robot. ``masks_target`` (approach_stack): the
-same with the red cube's mask as well (cube, target, table, depth: 4 channels).
+same with the red cube's mask as well (cube, target, table, depth: 4 channels). ``masks_two`` (approach_pick_side): the
+``masks`` channels of both cameras, every step, the wrist's 96 x 128 and the tower's 144 x 256 (``Batch.images`` is the
+pair); a camera that does not see the cube has an empty cube mask, and in training one camera is now and then blank
+(``WRIST_BLANK_P``, ``TOWER_BLANK_P``), so that the policy learns to use either.
 
 A training sample at step ``j``: observations of steps ``j - OBS_HORIZON + 1 .. j`` (the first repeated at the
 start) and the actions of steps ``j .. j + HORIZON - 1`` (the last repeated past the end); arm targets relative to
@@ -23,6 +26,7 @@ the arm joints observed at step ``j``.
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +35,7 @@ import torch
 import torch.nn.functional as F
 
 from steve_il.collect import dataset as ds
+from steve_il.robots import tower_camera as tcam
 from steve_il.robots import wrist_camera as wcam
 
 OBS_HORIZON = 2  # observation steps the policy sees
@@ -51,8 +56,8 @@ def lowdim_obs(arm_q, gripper, base_pose, odom) -> np.ndarray:
                            np.sin(yaw), np.cos(yaw), np.asarray(odom, np.float32)], axis=-1).astype(np.float32)
 
 
-IMAGE_MODES = {"rgbd": 4, "masks": 3, "masks_target": 4}  # image mode -> channels
-MASK_MODES = ("masks", "masks_target")
+IMAGE_MODES = {"rgbd": 4, "masks": 3, "masks_target": 4, "masks_two": 3}  # image mode -> channels (per camera)
+MASK_MODES = ("masks", "masks_target", "masks_two")
 
 
 def episode_steps(e: dict) -> dict[str, np.ndarray]:
@@ -77,7 +82,8 @@ def episode_steps(e: dict) -> dict[str, np.ndarray]:
     # tasks with a fixed base (pick_lift) record no base pose or odometry: constant zeros (the base never moves)
     obs = {k: e[f"obs/policy/{k}"][rows] if f"obs/policy/{k}" in e else np.zeros((len(rows), 3), np.float32)
            for k in ("arm_joint_pos", "gripper_pos", "base_pose", "base_odom_vel")}
-    return dict(rgb=e["render/wrist_rgb"], depth_mm=e["render/wrist_depth_mm"], mask=e.get(f"render/{ds.MASK}"),
+    return dict(tower_mask=e.get(f"render/{ds.TOWER_MASK}"), tower_depth_mm=e.get(f"render/{ds.TOWER_DEPTH}"),
+                rgb=e["render/wrist_rgb"], depth_mm=e["render/wrist_depth_mm"], mask=e.get(f"render/{ds.MASK}"),
                 arm_q=obs["arm_joint_pos"],
                 lowdim=lowdim_obs(obs["arm_joint_pos"], obs["gripper_pos"], obs["base_pose"], obs["base_odom_vel"]),
                 action=action)
@@ -122,19 +128,25 @@ def image_tensor(rgb: torch.Tensor, depth_mm: torch.Tensor) -> torch.Tensor:
     return (x * 2 - 1).movedim(-1, -3)
 
 
-def mask_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, target: bool = False) -> torch.Tensor:
+def mask_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, target: bool = False,
+                      max_depth: float = wcam.DEPTH_MAX) -> torch.Tensor:
     """uint8 labels [..., H, W] (``dataset.MASK_TABLE`` / ``MASK_CUBE`` / ``MASK_TARGET``) and depth [..., H, W] in mm
     (int32, 0 = none) -> float [..., C, H, W] in [0, 1]: the cube's mask, (``target``: the target's mask,) the table's
     mask, and the depth inside any of them as ``1 - d / DEPTH_MAX`` (nearer is larger; 0: outside the masks, no depth,
-    or beyond ``DEPTH_MAX``)."""
+    or beyond ``DEPTH_MAX``; ``max_depth``: the tower camera's instead)."""
     cube = mask == ds.MASK_CUBE
     table = mask == ds.MASK_TABLE
     tgt = mask == ds.MASK_TARGET
     d = depth_mm.float() / 1000.0
-    ok = (cube | table | (tgt if target else torch.zeros_like(cube))) & (d > 0) & (d < wcam.DEPTH_MAX)
-    depth = torch.where(ok, 1.0 - d / wcam.DEPTH_MAX, torch.zeros_like(d))
+    ok = (cube | table | (tgt if target else torch.zeros_like(cube))) & (d > 0) & (d < max_depth)
+    depth = torch.where(ok, 1.0 - d / max_depth, torch.zeros_like(d))
     chans = [cube.float(), tgt.float(), table.float(), depth] if target else [cube.float(), table.float(), depth]
     return torch.stack(chans, dim=-3)
+
+
+def tower_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor) -> torch.Tensor:
+    """``mask_image_tensor`` for the tower camera (its depth range)."""
+    return mask_image_tensor(mask, depth_mm, max_depth=tcam.ZED.max_depth)
 
 
 FILL_ITERS = 32  # [px] fill_depth_holes reaches this far into a hole
@@ -196,6 +208,8 @@ DEPTH_HOLES = (0, 4)  # rectangles of no depth per frame (the D435i on edges and
 DEPTH_HOLE_SIZE = (2, 10)  # ... this many pixels across
 DEPTH_DROPOUT = 0.02  # single pixels with no depth
 DEPTH_NOISE = 0.003  # [m] x (depth [m])^2: the D435i's error grows with the square of the distance
+TOWER_EDGE = (0.4, 0.0)  # MASK_EDGE_P, MASK_EDGE_2PX_P of the tower camera (3 of its image's pixels are one here)
+WRIST_BLANK_P, TOWER_BLANK_P = 0.05, 0.10  # masks_two: one camera's image empty for a whole sample
 DEPTH_OFFSET = 0.01  # relative, uniform +- per frame (calibration)
 
 
@@ -211,7 +225,7 @@ def _grow(x: torch.Tensor, px: int) -> torch.Tensor:
 
 
 def mask_noise(mask: torch.Tensor, depth_mm: torch.Tensor, generator: torch.Generator | None = None,
-               target: bool = False):
+               target: bool = False, edge: tuple[float, float] = (MASK_EDGE_P, MASK_EDGE_2PX_P)):
     """Make true masks [N, H, W] (uint8 labels) and rendered depth [N, H, W] (int32 mm) look like the real
     pipeline's (see the constants above), one random draw per frame; ``target``: the task has the red cube (its mask
     gets the same errors as the cube's, false blobs included). Returns the new (mask, depth_mm)."""
@@ -225,7 +239,7 @@ def mask_noise(mask: torch.Tensor, depth_mm: torch.Tensor, generator: torch.Gene
     for label, miss in ((ds.MASK_TABLE, TABLE_MISS_P), (ds.MASK_CUBE, CUBE_MISS_P), (ds.MASK_TARGET, TARGET_MISS_P)):
         m = mask == label
         r = rand(N)
-        px = torch.where(r < MASK_EDGE_P, 1, 0) + torch.where(r < MASK_EDGE_2PX_P, 1, 0)  # 0, 1 or 2
+        px = torch.where(r < edge[0], 1, 0) + torch.where(r < edge[1], 1, 0)  # 0, 1 or 2
         px = px * torch.where(rand(N) < 0.5, -1, 1)
         for v in (-2, -1, 1, 2):
             sel = px == v
@@ -296,9 +310,45 @@ class Normalizer(torch.nn.Module):
 
 @dataclass
 class Batch:
-    images: torch.Tensor  # [B, To, 4, h, w] float
+    images: torch.Tensor  # [B, To, 4, h, w] float (masks_two: the pair wrist, tower)
     lowdim: torch.Tensor  # [B, To, LOWDIM_DIM]
     action: torch.Tensor  # [B, H, ACTION_DIM], arm relative
+
+
+class PackedFrames:
+    """Label + depth images of one size, each compressed on its own (zlib), in memory: ~60 GB as they are for 3000
+    two-camera episodes. One int16 per pixel: depth [mm] (at most 8191) x 4 + label (0..3)."""
+
+    def __init__(self, n: int, threads: int = 8):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.blobs: list[bytes] = [b""] * n
+        self.pool = ThreadPoolExecutor(threads)  # zlib releases the GIL
+        self.shape: tuple[int, int] = (0, 0)
+
+    def put(self, start: int, mask: np.ndarray, depth_mm: np.ndarray) -> None:
+        if mask.max() > 3:
+            raise ValueError("labels must be 0..3")
+        self.shape = mask.shape[1:]
+        v = (np.minimum(depth_mm, 8191).astype(np.uint16) << 2) | mask
+        for k, b in enumerate(self.pool.map(lambda x: zlib.compress(np.diff(x, axis=1, prepend=np.uint16(0)).tobytes(), 1), v)):
+            self.blobs[start + k] = b
+
+    def get(self, idx) -> tuple[torch.Tensor, torch.Tensor]:
+        """(labels uint8, depth int16 [mm]), [len(idx), H, W]."""
+        idx = np.asarray(idx)
+        out = np.empty((len(idx), *self.shape), np.uint16)
+
+        def one(k):
+            np.cumsum(np.frombuffer(zlib.decompress(self.blobs[idx[k]]), np.uint16).reshape(self.shape), axis=1,
+                      dtype=np.uint16, out=out[k])
+
+        list(self.pool.map(one, range(len(idx)), chunksize=8))
+        return torch.from_numpy((out & 3).astype(np.uint8)), torch.from_numpy((out >> 2).astype(np.int16))
+
+    @property
+    def nbytes(self) -> int:
+        return sum(map(len, self.blobs))
 
 
 class ChunkDataset:
@@ -322,8 +372,10 @@ class ChunkDataset:
         dev = self.device
         # filled episode by episode: loading never holds the images twice
         masks = image_mode in MASK_MODES
-        self.rgb = torch.empty((n, H, W, 3) if not masks else (n, H, W), dtype=torch.uint8, device=dev)  # or the masks
-        self.depth = torch.empty((n, H, W), dtype=torch.int16, device=dev)
+        self.packed = (PackedFrames(n), PackedFrames(n)) if image_mode == "masks_two" else None  # wrist, tower
+        if self.packed is None:
+            self.rgb = torch.empty((n, H, W, 3) if not masks else (n, H, W), dtype=torch.uint8, device=dev)  # or the masks
+            self.depth = torch.empty((n, H, W), dtype=torch.int16, device=dev)
         self.lowdim = torch.empty((n, LOWDIM_DIM), device=dev)
         self.arm_q = torch.empty((n, 6), device=dev)
         self.action = torch.empty((n, ACTION_DIM), device=dev)
@@ -341,11 +393,17 @@ class ChunkDataset:
             sl = slice(start, start + T)
             if masks and s["mask"] is None:
                 raise ValueError(f"{p}: no render/{ds.MASK} (render the masks first)")
-            self.rgb[sl] = torch.from_numpy(s["mask"] if masks else s["rgb"])
             d = s["depth_mm"]
             if min_depth_mm:
                 d = np.where(d < min_depth_mm, 0, d)
-            self.depth[sl] = torch.from_numpy(d.astype(np.int16))
+            if self.packed is not None:
+                if s["tower_mask"] is None:
+                    raise ValueError(f"{p}: no render/{ds.TOWER_MASK}")
+                self.packed[0].put(start, s["mask"], d)
+                self.packed[1].put(start, s["tower_mask"], s["tower_depth_mm"])
+            else:
+                self.rgb[sl] = torch.from_numpy(s["mask"] if masks else s["rgb"])
+                self.depth[sl] = torch.from_numpy(d.astype(np.int16))
             self.lowdim[sl] = torch.from_numpy(s["lowdim"])
             self.arm_q[sl] = torch.from_numpy(s["arm_q"])
             self.action[sl] = torch.from_numpy(s["action"])
@@ -377,11 +435,13 @@ class ChunkDataset:
         return relative(self.action[self.act_idx[idx]], self.arm_q[idx])
 
     def batch(self, idx: torch.Tensor, crop, random_crop: bool, generator: torch.Generator | None = None,
-              device: str | torch.device | None = None, jitter: bool = False) -> Batch:
+              device: str | torch.device | None = None, jitter: bool = False, crop_tower=None) -> Batch:
         """Samples ``idx`` (steps): images cropped to ``crop`` (int: square, or (h, w); random offset per sample, the
         same for its observation steps; else centred); ``jitter``: random colour (``color_jitter``), or with masks
         the real pipeline's errors (``mask_noise``). Gathered where the data is, then moved to ``device`` (default:
         there) as uint8 / int16 and only there turned into floats."""
+        if self.packed is not None:
+            return self._batch_two(idx, (crop, crop_tower), random_crop, generator, device, jitter)
         ch, cw = crop_hw(crop)
         idx = idx.to(self.device)
         o = self.obs_idx[idx]  # [B, To]
@@ -417,6 +477,38 @@ class ChunkDataset:
         if jitter:
             rgb = color_jitter(rgb, generator=generator if out == self.device else None)
         return Batch(image_tensor(rgb, depth.to(torch.int32)), lowdim, action)
+
+
+    def _batch_two(self, idx, crops, random_crop, generator, device, jitter) -> Batch:
+        """``batch`` for masks_two: both cameras' frames unpacked here (on the CPU), the rest on ``device``."""
+        idx = idx.to(self.device)
+        o = self.obs_idx[idx]
+        B, To = o.shape
+        out = torch.device(device) if device is not None else self.device
+        lowdim, action = self.lowdim[o].to(out), self.relative_actions(idx).to(out)
+        flat = o.flatten().cpu().numpy()
+        blank = torch.rand(B, device=self.device, generator=generator).to(out) if jitter else torch.ones(B, device=out)
+        blanks = blank < WRIST_BLANK_P, (blank >= WRIST_BLANK_P) & (blank < WRIST_BLANK_P + TOWER_BLANK_P)
+        images = []
+        for frames, crop, gone, edge, to_tensor in zip(
+                self.packed, crops, blanks, ((MASK_EDGE_P, MASK_EDGE_2PX_P), TOWER_EDGE), (mask_image_tensor, tower_image_tensor)):
+            mask, depth = (x.to(out) for x in frames.get(flat))
+            H, W = mask.shape[1:]
+            ch, cw = crop_hw(crop)
+            if random_crop:
+                oy = torch.randint(0, H - ch + 1, (B,), device=self.device, generator=generator).to(out)
+                ox = torch.randint(0, W - cw + 1, (B,), device=self.device, generator=generator).to(out)
+            else:
+                oy, ox = torch.full((B,), (H - ch) // 2, device=out), torch.full((B,), (W - cw) // 2, device=out)
+            rows = (oy[:, None] + torch.arange(ch, device=out)).repeat_interleave(To, 0)[:, :, None]
+            cols = (ox[:, None] + torch.arange(cw, device=out)).repeat_interleave(To, 0)[:, None, :]
+            k = torch.arange(B * To, device=out)[:, None, None]
+            mask, depth = mask[k, rows, cols], depth[k, rows, cols].to(torch.int32)
+            if jitter:
+                mask, depth = mask_noise(mask, depth, generator=generator if out == self.device else None, edge=edge)
+                mask[gone.repeat_interleave(To)] = 0
+            images.append(to_tensor(mask, depth).reshape(B, To, 3, ch, cw))
+        return Batch(tuple(images), lowdim, action)
 
 
 def crop_hw(crop) -> tuple[int, int]:

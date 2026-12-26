@@ -109,8 +109,8 @@ def evaluate(policy: FlowMatchingPolicy, data: pdata.ChunkDataset, idx: torch.Te
     losses, base, arm, grip = [], [], [], []
     K = policy.cfg.n_action_steps
     for chunk in idx.split(256):
-        b = data.batch(chunk, crop, random_crop=False, device=device)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=b.images.is_cuda):
+        b = data.batch(chunk, crop, random_crop=False, device=device, crop_tower=policy.cfg.crop_tower)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=b.lowdim.is_cuda):
             losses.append(policy.loss(b.images, b.lowdim, b.action).item() * len(chunk))
             pred = policy.sample(b.images, b.lowdim, generator=g)
         err = (pred - b.action)[:, :K]
@@ -125,19 +125,22 @@ def evaluate(policy: FlowMatchingPolicy, data: pdata.ChunkDataset, idx: torch.Te
 def main() -> int:
     torch.manual_seed(args.seed)
     dev = torch.device(args.device)
-    data_dev = torch.device(args.data_device or data_device(len(list((args.data / "episodes").glob("seed_*.h5")))))
+    two = json.loads((args.data / "meta.json").read_text()).get("task") == "approach_pick_side"  # packed, unpacked by the CPU
+    data_dev = torch.device(args.data_device or ("cpu" if two else None) or data_device(len(list((args.data / "episodes").glob("seed_*.h5")))))
     torch.backends.cudnn.benchmark = True
     paths = sorted((args.data / "episodes").glob("seed_*.h5"))
     train_paths, val_paths = split(paths, args.val_episodes, args.seed)
     run = args.out / (args.name or datetime.now().strftime("%Y%m%d_%H%M%S"))
     run.mkdir(parents=True, exist_ok=args.resume)
     task = json.loads((args.data / "meta.json").read_text()).get("task", "pick_place")
-    d435i = task in ("pick_lift", "approach_pick", "approach_stack")  # the real camera (128 x 96)
+    d435i = task in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack")  # the real camera (128 x 96)
     crop = args.crop or ([88, 116] if d435i else [116])
     cfg = PolicyConfig(crop=crop[0] if len(crop) == 1 else tuple(crop),
                        color_jitter=args.jitter if args.jitter is not None else d435i,
                        min_depth_mm=round(wcam.D435I.min_depth * 1000) if d435i else 0, task=task,
-                       image_mode={"approach_pick": "masks", "approach_stack": "masks_target"}.get(task, "rgbd"))
+                       image_mode={"approach_pick": "masks", "approach_stack": "masks_target",
+                                   "approach_pick_side": "masks_two"}.get(task, "rgbd"),
+                       crop_tower=(132, 236) if task == "approach_pick_side" else None)
 
     t0 = time.perf_counter()
     train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode)
@@ -205,7 +208,8 @@ def main() -> int:
 
     def make_batch() -> pdata.Batch:
         idx = torch.randint(0, len(train), (args.batch,), device=data_dev, generator=gen)
-        return train.batch(idx, cfg.crop, random_crop=True, generator=gen, device=dev, jitter=cfg.color_jitter)
+        return train.batch(idx, cfg.crop, random_crop=True, generator=gen, device=dev, jitter=cfg.color_jitter,
+                           crop_tower=cfg.crop_tower)
 
     next_batch = Prefetcher(make_batch) if data_dev != dev else make_batch
     start, running, metrics = time.perf_counter(), 0.0, {}
