@@ -39,6 +39,11 @@ Safety (stops at once: the arm's trajectory cancelled, the base at zero):
 * the policy's twists are scaled by ``--speed-scale`` (direction kept) and held at most ``HOLD`` s after a chunk;
 * /odom, the scanners and the camera must keep coming;
 * a server error or no answer within ``--server-timeout``; at most ``--max-time`` seconds; Ctrl-C.
+``--side`` (approach_pick_side): the robot's right side goes to the table. The tower's ZED 2i is read here
+(``zed_sender.Camera``; the image sensors' exposure fixed for the run, ``zed_exposure.py``) and its newest stereo image goes
+along with every frame; the start gap comes from its depth, measured by the server. While the base drives, the server's
+gap of the newest frame is compared with the start gap less the distance driven: more than ``GAP_DISAGREE`` apart, or
+closer than ``--hard-gap``, and the base stops for good.
 The real base's laser scanners also safety-stop it close to the table (the policy was trained to stop 22 cm short).
 Run it with someone at the E-stop and the teach pendant's speed slider low for the first runs.
 """
@@ -93,6 +98,14 @@ MAX_FROM_LOOK = np.array([1.21, 1.54, 1.05, 1.62, 0.36, 1.61])
 # +1.2), the last joint to -2.32 / +2.67 (v2: -1.17 / +1.45)
 STACK_MIN_FROM_LOOK = np.array([-0.41, -0.29, -0.91, -0.76, -1.17, -1.17])
 STACK_MAX_FROM_LOOK = np.array([1.1, 1.4, 0.86, 1.2, 0.29, 1.45])
+# --side: Steve_il approach_pick_side_scene.ARM_LOOK; the ranges: PROVISIONAL, the 48 test demos of 2026-12-26 plus 0.1, to
+# be replaced by those of data/approach_pick_side_v1
+SIDE_ARM_LOOK = [-3.649, -2.018, 1.769, -2.313, -1.132, -0.263]
+SIDE_MIN_FROM_LOOK = np.array([-0.23, -0.21, -1.11, -0.48, -0.79, -0.88])
+SIDE_MAX_FROM_LOOK = np.array([0.73, 1.55, 0.45, 1.09, 0.18, 1.58])
+SIDE_REACH, SIDE_HALF_WIDTH = 0.29, 0.35  # [m] the footprint, seen from the table
+ZED_EXPOSURE, ZED_GAIN = 496, 102  # raw; on automatic the desk is overexposed and swallows the cube (2026-12-26)
+GAP_DISAGREE = 0.10  # [m]
 RELEASE_UP = 0.08  # [m] --stack: done once the TCP is this far above where the gripper let go
 MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
 APPROACH_SPEED = np.array([0.25, 0.25, 0.5])  # [m/s, m/s, rad/s] Steve_il approach_pick_scene.APPROACH_SPEED
@@ -140,7 +153,15 @@ p.add_argument('--table-z', type=float, default=0.717, help='[m] table top in ba
 p.add_argument('--clearance', type=float, default=0.020, help='[m] lowest TCP height above the table top')
 p.add_argument('--lift', type=float, default=0.10, help='[m] stop once the held cube is this far up (not --stack)')
 p.add_argument('--stack', action='store_true', help='an approach_stack policy (see above)')
+p.add_argument('--side', action='store_true', help='an approach_pick_side policy (see above)')
 args = p.parse_args()
+if args.side and args.stack:
+    p.error('--side or --stack')
+FROM_LOOK = (STACK_MIN_FROM_LOOK, STACK_MAX_FROM_LOOK) if args.stack else (MIN_FROM_LOOK, MAX_FROM_LOOK)
+REACH, HALF_WIDTH = table_gap.BASE_FRONT_X, table_gap.BASE_HALF_WIDTH
+if args.side:
+    ARM_LOOK, FROM_LOOK = SIDE_ARM_LOOK, (SIDE_MIN_FROM_LOOK, SIDE_MAX_FROM_LOOK)
+    REACH, HALF_WIDTH = SIDE_REACH, SIDE_HALF_WIDTH
 
 # rclpy's own SIGINT handler shuts the context down at once, before the finally below can send the base a zero
 # twist and write run.json (2026-12-18); without it Ctrl-C is a KeyboardInterrupt in the main loop, and SIGTERM too
@@ -202,8 +223,10 @@ def on_scan(name):
         a = m.angle_min + m.angle_increment * np.arange(r.size)
         ok = np.isfinite(r) & (r > max(m.range_min, 0.05)) & (r < m.range_max)
         p = np.stack([r * np.cos(a), r * np.sin(a), np.zeros_like(r)], -1)[ok] @ T[:3, :3].T + T[:3, 3]
-        ahead = p[(p[:, 0] > table_gap.BASE_FRONT_X - 0.02) & (np.abs(p[:, 1]) < table_gap.BASE_HALF_WIDTH + 0.05)]
-        d = float(np.min(ahead[:, 0]) - table_gap.BASE_FRONT_X) if len(ahead) else np.inf
+        if args.side:  # x to the robot's right
+            p = np.stack([-p[:, 1], p[:, 0], p[:, 2]], -1)
+        ahead = p[(p[:, 0] > REACH - 0.02) & (np.abs(p[:, 1]) < HALF_WIDTH + 0.05)]
+        d = float(np.min(ahead[:, 0]) - REACH) if len(ahead) else np.inf
         with lock:
             S['scan_min'][name] = (d, time.monotonic())
     return cb
@@ -228,6 +251,56 @@ node.create_subscription(String, '/robot_description', lambda m: desc.append(m.d
 cmd_pub = node.create_publisher(Twist, '/cmd_vel', 10)
 arm = ActionClient(node, FollowJointTrajectory, '/scaled_joint_trajectory_controller/follow_joint_trajectory')
 grip = ActionClient(node, GripperCommand, '/gripper_controller/gripper_cmd')
+
+
+class Tower(threading.Thread):
+    """The ZED 2i's newest stereo image as a JPEG, encoded outside the ROS thread."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        import zed_exposure
+        import zed_sender
+        self.camera = zed_sender.Camera(zed_sender.DEVICE, 15)
+        self.camera.start()
+        self.newest, self.quit, self.sensors = None, threading.Event(), None
+        if self.camera.newest(-1)[2] is None:
+            raise RuntimeError('no image from the ZED')
+        try:
+            self.sensors = zed_exposure.Sensors()
+            got = self.sensors.set(ZED_EXPOSURE, ZED_GAIN)
+            if any(tuple(g) != (ZED_EXPOSURE, ZED_GAIN) for g in got):
+                raise RuntimeError(f'ZED exposure not set: {got}')
+        except Exception:
+            self.close()
+            raise
+        time.sleep(0.5)  # the frames exposed before that
+        self.start()
+
+    def run(self):
+        last = -1
+        while not self.quit.is_set():
+            last, stamp, raw = self.camera.newest(last)
+            jpeg = cv2.imencode('.jpg', cv2.cvtColor(raw, cv2.COLOR_YUV2BGR_YUYV), [cv2.IMWRITE_JPEG_QUALITY, 90])[1]
+            self.newest = (jpeg.reshape(-1), stamp)
+
+    def get(self):
+        """The newest JPEG, or None if there is none younger than STALE (``stamp``: capture time, wall clock)."""
+        n = self.newest
+        return None if n is None or time.time() - n[1] > STALE else n[0]
+
+    def close(self):
+        """The automatic exposure back on, the camera closed (before Python exits: zed_sender)."""
+        self.quit.set()
+        try:
+            if self.sensors is not None:
+                self.sensors.auto(True)
+                self.sensors.close()
+        finally:
+            self.camera.stop.set()
+            self.camera.join(timeout=12)
+
+
+TOWER = None  # --side: a Tower, from main
 
 
 def fail(msg):
@@ -340,6 +413,11 @@ def frame_tick():
     i = S['frame']
     msg = {'kind': 'frame', 'index': np.int64(i), 'jpeg': jpeg.reshape(-1), 'depth_mm': d,
            'arm_q': np.array(q, dtype=float), 'gripper_reading': np.float64(g), 'odom': odom[0]}
+    if args.side:
+        msg['tower_jpeg'] = TOWER.get()
+        if msg['tower_jpeg'] is None:
+            return fail('the tower camera\'s images stopped')
+        msg['cam_T'] = CAMERA.fk(dict(zip(NAMES, q)))  # the server keeps "table" only at the table's height
     try:
         with send_lock:
             wire.send(S['sock'], **msg)
@@ -348,6 +426,8 @@ def frame_tick():
     S['frame'] = i + 1
     if args.log:
         jpeg.tofile(os.path.join(args.log, f'frame_{i:05d}.jpg'))
+        if args.side:
+            msg['tower_jpeg'].tofile(os.path.join(args.log, f'tower_{i:05d}.jpg'))
         np.savez(os.path.join(args.log, f'frame_{i:05d}.npz'), depth_mm=d, arm_q=msg['arm_q'], gripper_reading=g,
                  odom=odom[0], odom_xy=odom[1], t=now)
 
@@ -412,7 +492,7 @@ def lifted(z_close):
 
 def check(targets, twists, q_now):
     prev = q_now
-    lo, hi = (STACK_MIN_FROM_LOOK, STACK_MAX_FROM_LOOK) if args.stack else (MIN_FROM_LOOK, MAX_FROM_LOOK)
+    lo, hi = FROM_LOOK
     for k, q in enumerate(targets):
         d = q - np.array(ARM_LOOK)
         out = (d < lo) | (d > hi)
@@ -430,7 +510,7 @@ def check(targets, twists, q_now):
 
 def path_problem(path):
     """Why a smoothed arm path [m, 6] may not run (outside the demos' joint range, the TCP under the floor), or None."""
-    lo, hi = (STACK_MIN_FROM_LOOK, STACK_MAX_FROM_LOOK) if args.stack else (MIN_FROM_LOOK, MAX_FROM_LOOK)
+    lo, hi = FROM_LOOK
     d = path - np.array(ARM_LOOK)
     if ((d < lo) | (d > hi)).any():
         return 'leaves the demos\' joint range'
@@ -507,8 +587,60 @@ def ask(sock, **msg):
     return wire.recv(sock)
 
 
+def wrist_gaps(q0, desc):
+    """``table_gap.measure`` of GAP_FRAMES wrist depth frames."""
+    end = time.monotonic() + 3
+    while not all(k in latest for k in ('depth', 'info')) and time.monotonic() < end:
+        time.sleep(0.05)
+    with lock:
+        depth, info = latest.get('depth'), latest.get('info')
+    if depth is None or info is None:
+        sys.exit('no depth image or camera_info: not running')
+    cam = Chain(desc, 'base_link', 'droid_d435i').fk(dict(zip(NAMES, q0)))  # colour optical frame (2026-12-15)
+    # one frame can be off (2026-12-19: ~1 in 10 even after table_gap drops bad strips): the median of GAP_FRAMES
+    out, seen, end = [], None, time.monotonic() + 4
+    while len(out) < GAP_FRAMES and time.monotonic() < end:
+        with lock:
+            depth = latest.get('depth')
+        if depth is None or depth[1] == seen:
+            time.sleep(0.02)
+            continue
+        seen = depth[1]
+        d = img_to_np(depth[0]).astype(float) / 1000.0
+        K = np.array(info[0].k, dtype=float).reshape(3, 3)
+        if d.shape[::-1] != (info[0].width, info[0].height):
+            K = table_gap.scale_K(K, (info[0].width, info[0].height), d.shape[::-1])
+        out.append(table_gap.measure(d, K, cam, args.table_z))
+    return out
+
+
+def tower_gaps(sock):
+    """The same from GAP_FRAMES stereo images of the tower camera, measured by the server."""
+    out, last, end = [], None, time.monotonic() + 8
+    while len(out) < GAP_FRAMES and time.monotonic() < end:
+        jpeg = TOWER.get()
+        if jpeg is None or jpeg is last:
+            time.sleep(0.02)
+            continue
+        last = jpeg
+        a = ask(sock, kind='gap', tower_jpeg=jpeg)
+        if str(a['kind']) != 'gap':
+            sys.exit(f'server: {a.get("message", a["kind"])}')
+        out.append({'ok': bool(a['ok']), 'why': str(a['why']), **{k: float(a[k]) for k in ('gap', 'yaw', 'dist')}})
+    return out
+
+
+def check_tower_gap(measured):
+    """The tower camera's gap while the base drives (a frame some 0.3 s old): it must agree with the odometry's."""
+    left = gap_left()
+    if left is None or S['base_locked'] or not np.isfinite(measured):
+        return
+    if measured <= args.hard_gap or abs(measured - left) > GAP_DISAGREE:
+        lock_base(f'the tower camera measures {measured:.2f} m to the table, the odometry leaves {left:.2f} m')
+
+
 def main():
-    global CHAIN, FLOOR
+    global CHAIN, FLOOR, TOWER, CAMERA
     spinner = threading.Thread(target=spin, daemon=True)
     spinner.start()
     atexit.register(lambda: (S.__setitem__('spin', False), spinner.join(timeout=1.0)))  # also on sys.exit
@@ -531,28 +663,13 @@ def main():
     if odom is None and not args.dry:
         sys.exit('no /odom: start the base (real_steve_bringup base.launch.py)')
     S['odom_start'] = None if odom is None else odom[1].copy()
-    end = time.monotonic() + 3
-    while not all(k in latest for k in ('depth', 'info')) and time.monotonic() < end:
-        time.sleep(0.05)
-    with lock:
-        depth, info = latest.get('depth'), latest.get('info')
-    if depth is None or info is None:
-        sys.exit('no depth image or camera_info: not running')
-    cam = Chain(desc[0], 'base_link', 'droid_d435i').fk(dict(zip(NAMES, q0)))  # colour optical frame (2026-12-15)
-    # one frame can be off (2026-12-19: ~1 in 10 even after table_gap drops bad strips): the median of GAP_FRAMES
-    meas_all, seen, end = [], None, time.monotonic() + 4
-    while len(meas_all) < GAP_FRAMES and time.monotonic() < end:
-        with lock:
-            depth = latest.get('depth')
-        if depth is None or depth[1] == seen:
-            time.sleep(0.02)
-            continue
-        seen = depth[1]
-        d = img_to_np(depth[0]).astype(float) / 1000.0
-        K = np.array(info[0].k, dtype=float).reshape(3, 3)
-        if d.shape[::-1] != (info[0].width, info[0].height):
-            K = table_gap.scale_K(K, (info[0].width, info[0].height), d.shape[::-1])
-        meas_all.append(table_gap.measure(d, K, cam, args.table_z))
+    if args.side:
+        CAMERA = Chain(desc[0], 'base_link', 'droid_d435i')
+        TOWER = Tower()
+        atexit.register(TOWER.close)
+    sock = socket.create_connection(('127.0.0.1', args.port), timeout=args.server_timeout)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    meas_all = tower_gaps(sock) if args.side else wrist_gaps(q0, desc[0])
     good = [m for m in meas_all if m['ok']]
     meas = {'ok': False, 'why': f'the edge measured in {len(good)} of {len(meas_all)} frames (need {GAP_MIN_OK})'}
     if len(good) >= GAP_MIN_OK:
@@ -592,8 +709,6 @@ def main():
     print('scanners: nearest ahead of the footprint', {k: round(v[0], 2) for k, v in scans.items()}, flush=True)
     if args.log:
         os.makedirs(args.log, exist_ok=True)
-    sock = socket.create_connection(('127.0.0.1', args.port), timeout=args.server_timeout)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     S['sock'] = sock
     if str(ask(sock, kind='reset')['kind']) != 'ready':
         sys.exit('server not ready')
@@ -617,6 +732,8 @@ def main():
             want, twists = ans['closed'], np.array(ans['twist'])
             if closed or want[0]:
                 twists = np.zeros_like(twists)  # the base stands still for the pick
+            if args.side:
+                check_tower_gap(float(ans['tower_gap']))
             err = check(targets, twists, q_now)
             print(f'[{time.monotonic() - t0:5.1f} s] chunk {chunks} (frames {ans["frames"].tolist()}): '
                   f'{float(ans["ms"]):.0f} ms, cube {int(ans["cube_state"])} table {int(ans["table_state"])}, '
@@ -624,15 +741,21 @@ def main():
                   f'{np.max(np.abs(targets[-1] - q_now)):.3f} rad, TCP {tcp_z(q_now) - args.table_z:.3f} m up'
                   f'{f" ({raised} raised to the floor)" if raised else ""}, closed {want.astype(int).tolist()}',
                   flush=True)
+            if args.side:
+                left = gap_left()
+                print(f'          tower: cube {int(ans["tower_cube_state"])} table {int(ans["tower_table_state"])}, gap '
+                      f'{float(ans["tower_gap"]):.2f} m (odometry {-1 if left is None else left:.2f} m)', flush=True)
             if args.log:
                 np.savez(os.path.join(args.log, f'chunk_{chunks:04d}.npz'), targets=targets, twists=twists,
                          closed=want, frames=ans['frames'], labels=ans['labels'], q_now=q_now,
-                         ms=ans['ms'], skipped=ans['skipped'])
+                         ms=ans['ms'], skipped=ans['skipped'], **{k: v for k, v in ans.items() if k.startswith('tower_')})
             chunks += 1
-            if err:
+            if err and not args.dry:
                 why = err
                 break
             if args.dry:
+                if err:
+                    print(f'  would stop here: {err}', flush=True)
                 time.sleep(len(targets) * DT)
                 step += len(targets)
                 continue
