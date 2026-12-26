@@ -3,7 +3,8 @@
 ``whole_body_pick_place`` -> ``WholeBodyPickPlaceController`` (clients ``WholeBodyPickPlaceClient``, ``ExpertPool``),
 ``pick_lift`` -> ``WholeBodyPickController`` with the base held still and the lift of ``envs.pick_lift_scene``
 (``PickLiftClient``, ``ExpertPool(client_cls=PickLiftClient)``), ``approach_pick`` -> ``ApproachPickController``
-(drive up to the table, then the pick-and-lift expert; ``ApproachPickClient``), ``approach_stack`` ->
+(drive up to the table, then the pick-and-lift expert; ``ApproachPickClient``), ``approach_pick_side`` -> the same with
+the robot's right side to the table (``ApproachPickSideClient``), ``approach_stack`` ->
 ``ApproachStackController`` (drive up, pick the green cube, put it on the red one; ``ApproachStackClient``).
 
 Started by the client (never by hand); one client per server. The server builds ``n`` independent controllers of
@@ -70,6 +71,19 @@ def _approach_pick():
     return ctrl
 
 
+def _approach_pick_side():
+    from steve_il.envs import approach_pick_side_scene as ss
+    from steve_il.envs import pick_lift_scene as pls
+    from steve_il.planning.approach_pick import ApproachPickController
+    from steve_il.planning.whole_body_mpc import WholeBodyMpc
+    from steve_il.robots import base_limits as lim
+
+    ctrl = ApproachPickController(WholeBodyMpc(base_velocity_scale=lim.plan_velocity_scale(ss.APPROACH_SPEED)),
+                                  lift_height=pls.LIFT_HEIGHT, look_goal=ss.look_goal)
+    ctrl.tcp_pose = ctrl.mpc.tcp_pose
+    return ctrl
+
+
 def _approach_stack():
     from steve_il.envs import approach_pick_scene as aps
     from steve_il.planning.approach_stack import ApproachStackController
@@ -104,6 +118,7 @@ KINDS = {
     "whole_body_pick_place": (_whole_body_pick_place, frozenset({"reset", "act", "tcp_pose"})),
     "pick_lift": (_pick_lift, frozenset({"reset", "act", "tcp_pose"})),
     "approach_pick": (_approach_pick, frozenset({"reset", "act", "tcp_pose"})),
+    "approach_pick_side": (_approach_pick_side, frozenset({"reset", "act", "tcp_pose"})),
     "approach_stack": (_approach_stack, frozenset({"reset", "act", "tcp_pose"})),
     "echo": (_Echo, frozenset({"reset", "act"})),
 }

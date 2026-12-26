@@ -225,6 +225,12 @@ class ApproachPickClient(WholeBodyPickClient):
                                                               close_time))
 
 
+class ApproachPickSideClient(ApproachPickClient):
+    """The same on the robot's right side (``server._approach_pick_side``)."""
+
+    KIND = "approach_pick_side"
+
+
 def _approach_stack_reset_args(prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, stop, target: Prim,
                                close_time: float | None = None) -> tuple:
     return (prims, cube, tuple(float(v) for v in base_xy_yaw), np.asarray(arm_q, dtype=float), float(support_z),

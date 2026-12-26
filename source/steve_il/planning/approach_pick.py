@@ -40,9 +40,11 @@ DRIVE_BASE_WEIGHT = 50.0  # joint-target weight pulling the base to the carrot (
 
 
 class ApproachPickController(WholeBodyPickController):
-    def __init__(self, mpc: WholeBodyMpc, lift_height: float, close_time: float = 0.6):
+    def __init__(self, mpc: WholeBodyMpc, lift_height: float, close_time: float = 0.6, look_goal=aps.look_goal):
+        """``look_goal``: the TCP goal in base_link while driving (``approach_pick_side_scene``'s: the right side)."""
         super().__init__(mpc, schedule=wbc.FIXED_BASE_SCHEDULE, close_time=close_time, lift_height=lift_height,
                          nearest_grasp=True)
+        self.look_goal = look_goal
 
     def reset(self, prims: list[Prim], cube: Prim, base_xy_yaw, arm_q, support_z: float, stop,
               close_time: float | None = None) -> np.ndarray:
@@ -74,7 +76,7 @@ class ApproachPickController(WholeBodyPickController):
                 self._latch_grasp(base_xy_yaw, arm_q)
             else:
                 carrot = self.carry.carrot(base_xy_yaw)
-                look = aps.look_goal(base_xy_yaw, self.carry.waypoint, self.cube_top, self.support_z)
+                look = self.look_goal(base_xy_yaw, self.carry.waypoint, self.cube_top, self.support_z)
                 goal = geo.base_to_world(look, carrot)
                 self._set_contact(True)
                 return self._track(q, tcp, speed, goal, 1.0, wbc.DRIVE, carrot, DRIVE_BASE_WEIGHT, DRIVE_SCHEDULE)

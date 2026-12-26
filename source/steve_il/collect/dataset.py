@@ -37,6 +37,8 @@ RENDER = "render.json"
 RENDER_PERIOD = 3  # render every 3rd recorded row: 30 Hz -> 10 Hz, the policy's rate
 MASK = "wrist_mask"  # render/ array of the scene masks (approach_pick): uint8 labels per pixel
 MASK_TABLE, MASK_CUBE = 1, 2
+# the tower camera (approach_pick_side): the same two, 144 x 256
+TOWER_MASK, TOWER_DEPTH = "tower_mask", "tower_depth_mm"
 MASK_TARGET = 3  # approach_stack: the red-top cube the green one goes on
 OUTCOME_KEYS = ("success", "place_err", "yaw_err", "height_err", "tilt", "phase", "time", "stall_resets", "lifted")
 # (pick-lift episodes have no place_* / *_err: NaN)
@@ -107,8 +109,10 @@ def is_rendered(path: Path) -> bool:
         return "render" in f
 
 
-def write_render(path: Path, rows: np.ndarray, rgb: np.ndarray, depth_mm: np.ndarray) -> None:
-    """Add ``render/`` to an episode file: via a copy that replaces it, so a crash leaves the original intact."""
+def write_render(path: Path, rows: np.ndarray, rgb: np.ndarray, depth_mm: np.ndarray,
+                 extra: dict[str, np.ndarray] | None = None) -> None:
+    """Add ``render/`` to an episode file: via a copy that replaces it, so a crash leaves the original intact.
+    ``extra``: more per-frame arrays, in the same go."""
     import shutil
 
     import h5py
@@ -124,6 +128,8 @@ def write_render(path: Path, rows: np.ndarray, rgb: np.ndarray, depth_mm: np.nda
         img = dict(compression="gzip", compression_opts=4, shuffle=True)
         g.create_dataset("wrist_rgb", data=rgb, chunks=(1, *rgb.shape[1:]), **img)
         g.create_dataset("wrist_depth_mm", data=depth_mm, chunks=(1, *depth_mm.shape[1:]), **img)
+        for k, v in (extra or {}).items():
+            g.create_dataset(k, data=v, chunks=(1, *v.shape[1:]), **img)
     tmp.replace(path)
 
 

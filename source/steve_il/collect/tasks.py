@@ -6,6 +6,8 @@
   ``pick_lift`` expert).
 * ``approach_pick``: start about a metre from that table, drive up to it, stop short of it, then pick and lift as in
   ``pick_lift`` (``envs.approach_pick_*``, the ``approach_pick`` expert).
+* ``approach_pick_side``: approach_pick with the robot's right side to the table, where the tower's ZED 2i looks
+  (``envs.approach_pick_side_*``; the policy sees both cameras).
 * ``approach_stack``: as approach_pick, with a second (red-top) cube on the table, the target: pick the green cube
   and put it on the red one (``envs.approach_stack_*``, the ``approach_stack`` expert).
 
@@ -129,6 +131,24 @@ def _approach_pick() -> Task:
     )
 
 
+def _side_place_scene(env, env_ids, scenarios) -> None:
+    from steve_il.envs.approach_pick_side_env_cfg import place_desk
+
+    place_desk(env, env_ids, [sc.table_top_z for sc in scenarios])
+
+
+def _approach_pick_side() -> Task:
+    from dataclasses import replace
+
+    from steve_il.envs import approach_pick_side_scene as ss
+
+    base = _approach_pick()
+    return replace(base, name="approach_pick_side", sample=ss.sample_scenario, client="ApproachPickSideClient",
+                   env_cfg_name="steve_il.envs.approach_pick_side_env_cfg:ApproachPickSideEnvCfg",
+                   place_scene=_side_place_scene,
+                   success_info={**base.success_info, "stop_gap": ss.STOP_GAP, "side": "right"})
+
+
 def approach_stack_outcome(scenario, cube_pose, phase: str, target_pose=None) -> dict:
     """``success``: the expert finished (let go, retreated) and the green cube rests squarely on the red one
     (``approach_stack_scene.stacked``)."""
@@ -175,6 +195,7 @@ def _approach_stack() -> Task:
 
 
 TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift, "approach_pick": _approach_pick,
+         "approach_pick_side": _approach_pick_side,
          "approach_stack": _approach_stack}
 
 
