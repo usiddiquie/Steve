@@ -40,7 +40,8 @@ Safety (stops at once: the arm's trajectory cancelled, the base at zero):
 * /odom, the scanners and the camera must keep coming;
 * a server error or no answer within ``--server-timeout``; at most ``--max-time`` seconds; Ctrl-C.
 ``--side`` (approach_pick_side): the robot's right side goes to the table. The tower's ZED 2i is read here
-(``zed_sender.Camera``; the image sensors' exposure fixed for the run, ``zed_exposure.py``) and its newest stereo image goes
+(``zed_sender.Camera``; the image sensors' exposure fixed for the run, ``zed_exposure.py``;
+the wrist camera's colour exposure too) and its newest stereo image goes
 along with every frame; the start gap comes from its depth, measured by the server. While the base drives, the server's
 gap of the newest frame is compared with the start gap less the distance driven: more than ``GAP_DISAGREE`` apart, or
 closer than ``--hard-gap``, and the base stops for good.
@@ -64,6 +65,8 @@ from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory, GripperCommand
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.signals import SignalHandlerOptions
@@ -105,6 +108,7 @@ SIDE_MIN_FROM_LOOK = np.array([-0.32, -0.26, -1.46, -0.65, -1.05, -0.98])
 SIDE_MAX_FROM_LOOK = np.array([0.79, 1.53, 0.74, 1.43, 0.33, 1.22])
 SIDE_REACH, SIDE_HALF_WIDTH = 0.29, 0.35  # [m] the footprint, seen from the table
 ZED_EXPOSURE, ZED_GAIN = 496, 102  # raw; on automatic the desk is overexposed and swallows the cube (2026-12-26)
+WRIST_EXPOSURE, WRIST_GAIN = 80, 64  # on automatic the dark carpet makes the desk and the cube's white side burn out
 GAP_DISAGREE = 0.10  # [m]
 RELEASE_UP = 0.08  # [m] --stack: done once the TCP is this far above where the gripper let go
 MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
@@ -443,6 +447,26 @@ def spin():
         executor.spin_once(timeout_sec=0.05)
 
 
+def wrist_exposure(**values):
+    """Set the wrist camera's rgb_camera.* parameters, in this order; True if the camera took them all."""
+    client = node.create_client(SetParameters, CAM + '/set_parameters')
+    if not client.wait_for_service(timeout_sec=3.0):
+        return False
+    ok = True
+    for name, v in values.items():
+        value = (ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=v) if isinstance(v, bool) else
+                 ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=v))
+        fut = client.call_async(SetParameters.Request(parameters=[Parameter(name='rgb_camera.' + name, value=value)]))
+        ok = wait(fut, 3.0) and fut.result().results[0].successful and ok
+    return ok
+
+
+def wrist_exposure_auto():
+    """Once, while the node still lives: at the end of the run, or at exit when it did not get that far."""
+    if S.pop('wrist_fixed', False) and not wrist_exposure(enable_auto_exposure=True):
+        print('wrist camera: automatic exposure NOT back on', flush=True)
+
+
 def wait(fut, timeout):
     end = time.monotonic() + timeout
     while not fut.done() and time.monotonic() < end:
@@ -665,6 +689,10 @@ def main():
     S['odom_start'] = None if odom is None else odom[1].copy()
     if args.side:
         CAMERA = Chain(desc[0], 'base_link', 'droid_d435i')
+        atexit.register(wrist_exposure_auto)
+        S['wrist_fixed'] = True
+        if not wrist_exposure(enable_auto_exposure=False, exposure=WRIST_EXPOSURE, gain=WRIST_GAIN):
+            sys.exit('wrist camera: exposure not set, not running')
         TOWER = Tower()
         atexit.register(TOWER.close)
     sock = socket.create_connection(('127.0.0.1', args.port), timeout=args.server_timeout)
@@ -836,6 +864,7 @@ def main():
                 c = np.array(S['drive_log'], dtype=float)
                 c[:, 0] -= t0
                 np.save(os.path.join(args.log, 'drives.npy'), c)
+        wrist_exposure_auto()
         S['spin'] = False
         spinner.join(timeout=1.0)
         executor.shutdown()
