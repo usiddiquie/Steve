@@ -98,11 +98,11 @@ MAX_FROM_LOOK = np.array([1.21, 1.54, 1.05, 1.62, 0.36, 1.61])
 # +1.2), the last joint to -2.32 / +2.67 (v2: -1.17 / +1.45)
 STACK_MIN_FROM_LOOK = np.array([-0.41, -0.29, -0.91, -0.76, -1.17, -1.17])
 STACK_MAX_FROM_LOOK = np.array([1.1, 1.4, 0.86, 1.2, 0.29, 1.45])
-# --side: Steve_il approach_pick_side_scene.ARM_LOOK; the ranges: PROVISIONAL, the 48 test demos of 2026-12-26 plus 0.1, to
-# be replaced by those of data/approach_pick_side_v1
+# --side: Steve_il approach_pick_side_scene.ARM_LOOK; the ranges: from the 3000 demos of
+# data/approach_pick_side_v1 the 0.5 / 99.5 percentiles of each demo's extremes + 0.1 (a few swing the elbow far round)
 SIDE_ARM_LOOK = [-3.649, -2.018, 1.769, -2.313, -1.132, -0.263]
-SIDE_MIN_FROM_LOOK = np.array([-0.23, -0.21, -1.11, -0.48, -0.79, -0.88])
-SIDE_MAX_FROM_LOOK = np.array([0.73, 1.55, 0.45, 1.09, 0.18, 1.58])
+SIDE_MIN_FROM_LOOK = np.array([-0.32, -0.26, -1.46, -0.65, -1.05, -0.98])
+SIDE_MAX_FROM_LOOK = np.array([0.79, 1.53, 0.74, 1.43, 0.33, 1.22])
 SIDE_REACH, SIDE_HALF_WIDTH = 0.29, 0.35  # [m] the footprint, seen from the table
 ZED_EXPOSURE, ZED_GAIN = 496, 102  # raw; on automatic the desk is overexposed and swallows the cube (2026-12-26)
 GAP_DISAGREE = 0.10  # [m]
