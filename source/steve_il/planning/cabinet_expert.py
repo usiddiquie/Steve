@@ -3,9 +3,13 @@ inverse kinematics, the base standing still. No planner: ``CabinetPool`` has the
 runs in this process.
 
 * ``open_door``: the closed fingers go in front of the door, to the right of the handle; forward beside the bar; push it
-  to the left, all the way; back out.
+  to the left, all the way; back out. From wherever the fingers are (``open_door_moves``): beside the bar of a half-open
+  door they push on, slipped off in front of it they go around it again.
 * ``shelf_pick``: the open gripper goes in front of the box, the fingers left and right of its thin side; forward; close;
   lift; back out of the cabinet.
+
+``CabinetPool`` can disturb the arm on the way (``Disturbance``): the env gets the disturbed targets, the episode keeps
+the clean ones as the action, so the demonstrations show the way back to the line at full speed.
 
 The hand points into the cabinet with the wrist camera on top, the fingers opening to the sides.
 """
@@ -63,21 +67,38 @@ class Move:
     phase: str
     speed: float = SPEED
     hold: float = 0.0  # [s] at the goal
+    blend: float = 0.0  # [m] back on the line through the goal along the world's x after this much way (0: straight there)
 
 
-def open_door_moves(door: float) -> list[Move]:
-    """``door``: the joint's position now."""
-    x = cab.handle_x(True) + door + cab.HANDLE_WIDTH / 2 + TIP_HALF
+def contact_x(door: float) -> float:
+    """The TCP's world x with the closed fingers touching the handle's bar from the right."""
+    return cab.handle_x(True) + door + cab.HANDLE_WIDTH / 2 + TIP_HALF
+
+
+OUTSIDE = -cab.HANDLE_OUT - 0.002  # [m] world y: the fingertips in front of the bar, not beside it
+NEAR = -0.095  # [m] world y: fingertips nearer to the door than this have slipped off (nominal: ``FRONT`` away)
+AT_END = 0.006  # [m] the door this close to ``DOOR_END``: pushed far enough
+
+
+def open_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
+    """``door``: the joint's position now; ``tcp``: where the hand is now [4, 4] (world; None: in free space)."""
+    x, end = contact_x(door), contact_x(DOOR_END)
     tcp_y = DOOR_TIP_Y - TIP
-    end = cab.handle_x(True) + DOOR_END + cab.HANDLE_WIDTH / 2 + TIP_HALF
-    return [Move(pose((x + DOOR_SIDE, tcp_y - FRONT, DOOR_Z)), wbc.APPROACH),
-            Move(pose((x + DOOR_SIDE, tcp_y, DOOR_Z)), wbc.APPROACH, SLOW),
-            Move(pose((end, tcp_y, DOOR_Z)), wbc.CARRY, 0.10, 0.3),
-            Move(pose((end + 0.02, tcp_y, DOOR_Z)), wbc.RETREAT, SLOW),
+    push = Move(pose((end, tcp_y, DOOR_Z)), wbc.CARRY, 0.10, 0.3, blend=0.08)
+    back = [Move(pose((end + 0.02, tcp_y, DOOR_Z)), wbc.RETREAT, SLOW),
             Move(pose((end + 0.02, tcp_y - FRONT, DOOR_Z)), wbc.RETREAT)]
+    beside = Move(pose((x + DOOR_SIDE, tcp_y, DOOR_Z)), wbc.APPROACH, SLOW)
+    tip = None if tcp is None else tcp[:3, 3] + tcp[:3, 2] * TIP
+    if tip is None or tip[1] < NEAR:
+        return [Move(pose((x + DOOR_SIDE, tcp_y - FRONT, DOOR_Z)), wbc.APPROACH), beside, push, *back]
+    if tip[1] < OUTSIDE:  # in front of the bar: around it
+        around = Move(pose((x + DOOR_SIDE, tip[1] - TIP, DOOR_Z)), wbc.APPROACH, SLOW)
+        return [around, beside, push, *back]
+    return back if door <= DOOR_END + AT_END else [push, *back]
 
 
-def shelf_pick_moves(box_pose, close_time: float) -> list[Move]:
+def shelf_pick_moves(box_pose, close_time: float, tcp: np.ndarray | None = None) -> list[Move]:
+    """``tcp``: where the hand is now [4, 4] (world): already in front of the box it goes on from there."""
     b = np.asarray(box_pose, dtype=float)
     yaw = geo.quat_to_yaw(b[3:])
     into = np.array([-np.sin(yaw), np.cos(yaw), 0.0])
@@ -85,7 +106,8 @@ def shelf_pick_moves(box_pose, close_time: float) -> list[Move]:
     front = grasp - into * (GRASP_DEPTH + TIP + FRONT)
     up = grasp + [0, 0, LIFT]
     out = np.array([up[0], OUT_Y, up[2]])
-    return [Move(pose(front, yaw), wbc.APPROACH), Move(pose(grasp, yaw), wbc.APPROACH, SLOW),
+    near = tcp is not None and tcp[:3, 3] @ into > front @ into + 0.005
+    return [*([] if near else [Move(pose(front, yaw), wbc.APPROACH)]), Move(pose(grasp, yaw), wbc.APPROACH, SLOW),
             Move(pose(grasp, yaw), wbc.CLOSING, hold=close_time), Move(pose(up, yaw), wbc.LIFT, SLOW),
             Move(pose(out, yaw), wbc.LIFT, 0.10)]
 
@@ -96,6 +118,16 @@ def _between(a: np.ndarray, b: np.ndarray, s: float) -> np.ndarray:
     k = float(np.linalg.norm(w))
     t[:3, :3] = (arm_ik._about(w / k, s * k) if k > 1e-9 else np.eye(3)) @ a[:3, :3]
     t[:3, 3] = a[:3, 3] + s * (b[:3, 3] - a[:3, 3])
+    return t
+
+
+def _blended(a: np.ndarray, b: np.ndarray, s: float, blend: float) -> np.ndarray:
+    """As ``_between``, but the way off the line through ``b`` along x is gone after ``blend`` m."""
+    way = abs(b[0, 3] - a[0, 3])
+    k = min(1.0, s * way / min(blend, way)) if way > 1e-6 else 1.0
+    k = k * k * (3 - 2 * k)
+    t = _between(a, b, k)
+    t[0, 3] = a[0, 3] + s * (b[0, 3] - a[0, 3])
     return t
 
 
@@ -117,7 +149,7 @@ def _follow(start: np.ndarray, move: Move, fractions, inv: np.ndarray, q) -> tup
     """[(joints, TCP)] along a straight move, and the fastest joint's speed [rad/s]."""
     out, fastest = [], 0.0
     for f in fractions:
-        want = _between(start, move.goal, f)
+        want = _blended(start, move.goal, f, move.blend) if move.blend else _between(start, move.goal, f)
         new, err = arm_ik.ik(inv @ want, q)
         if err > IK_TOL:
             raise IkError(f"no joints for {want[:3, 3].round(3)} in {move.phase} (error {err:.4f})")
@@ -125,6 +157,13 @@ def _follow(start: np.ndarray, move: Move, fractions, inv: np.ndarray, q) -> tup
         q = new
         out.append((q, want))
     return out, fastest
+
+
+def tcp_in_world(base_xy_yaw, arm_q) -> np.ndarray:
+    c, s = np.cos(base_xy_yaw[2]), np.sin(base_xy_yaw[2])
+    base = np.eye(4)
+    base[:2, :2], base[:2, 3] = [[c, -s], [s, c]], base_xy_yaw[:2]
+    return base @ arm_ik.fk(arm_q)
 
 
 def plan(moves: list[Move], base_xy_yaw, arm_q) -> tuple[list[np.ndarray], list[str], list[np.ndarray]]:
@@ -177,25 +216,103 @@ def mid_start(moves: list[Move], base_xy_yaw, arm_q, rng: np.random.Generator) -
     return q if err < IK_TOL else np.asarray(arm_q, dtype=float)
 
 
+def start_at(tcp: np.ndarray, base_xy_yaw, arm_q, via: np.ndarray) -> np.ndarray | None:
+    """Arm joints with the TCP at ``tcp`` (world), in the posture the arm gets there with from ``arm_q`` over ``via``."""
+    c, s = np.cos(base_xy_yaw[2]), np.sin(base_xy_yaw[2])
+    base = np.eye(4)
+    base[:2, :2], base[:2, 3] = [[c, -s], [s, c]], base_xy_yaw[:2]
+    inv, q = np.linalg.inv(base), np.asarray(arm_q, dtype=float)
+    now = base @ arm_ik.fk(q)
+    err = 0.0
+    for a, b in ((now, via), (via, tcp)):
+        for f in np.linspace(0.1, 1.0, 10):
+            q, err = arm_ik.ik(inv @ _between(a, b, f), q)
+    return q if err < IK_TOL else None
+
+
+def door_start(kind: str, door: float, base_xy_yaw, arm_q, rng: np.random.Generator) -> np.ndarray | None:
+    """Arm joints at the half-open door (joint at ``door``): ``push``: the fingers beside the bar, a little off the line;
+    ``slipped``: in front of the bar; ``end``: as ``push``, for a door that is open."""
+    if kind == "slipped":
+        x, y = rng.uniform(-0.07, 0.04), rng.uniform(NEAR + 0.005, OUTSIDE - 0.006)
+    else:
+        x, y = rng.uniform(0.002, 0.03), rng.uniform(-0.023, -0.005)
+    turn = rng.uniform(-START_TURN, START_TURN, 3)
+    k = np.linalg.norm(turn)
+    t = np.eye(4)
+    t[:3, :3] = arm_ik._about(turn / k, k) @ hand_rotation()
+    t[:3, 3] = np.array([contact_x(door) + x, y, DOOR_Z + rng.uniform(-0.025, 0.025)]) - t[:3, 2] * TIP
+    return start_at(t, base_xy_yaw, arm_q, open_door_moves(door)[0].goal)
+
+
+def box_start(box_pose, base_xy_yaw, arm_q, rng: np.random.Generator) -> np.ndarray | None:
+    """Arm joints with the open gripper between the waypoint in front of the box and the grasp, off the line: 3 cm at the
+    first, 1 cm (what the opening leaves) once the fingers are beside the box."""
+    moves = shelf_pick_moves(box_pose, 1.0)
+    front, grasp = moves[0].goal, moves[1].goal
+    f = rng.uniform(0.03, 0.9)
+    side = 0.03 + (0.01 - 0.03) * min(1.0, f * (GRASP_DEPTH + TIP + FRONT) / FRONT)
+    t = _between(front, grasp, f)
+    t[:3, 3] += t[:3, :3] @ [rng.uniform(-side, side), rng.uniform(-0.03, 0.03), 0.0]  # hand x: sideways, y: down
+    turn = rng.uniform(-START_TURN, START_TURN, 3)
+    k = np.linalg.norm(turn)
+    t[:3, :3] = arm_ik._about(turn / k, k) @ t[:3, :3]
+    return start_at(t, base_xy_yaw, arm_q, front)
+
+
+START_TURN = 0.05  # [rad] each axis, +-
+
+
+class Disturbance:
+    """A slow random wander of the TCP: sums of sines, ``SIZE`` (standard deviation per axis, [m] and [rad]); it fades in
+    over the first second. ``seed`` 0: none."""
+
+    SIZE = np.array([0.003, 0.004, 0.005, 0.012, 0.012, 0.012])  # world x, y, z, about x, y, z
+    PERIOD = (1.0, 5.0)  # [s]
+    WAVES = 3
+
+    def __init__(self, seed: int, scale: float = 1.0):
+        rng = np.random.default_rng(seed)
+        self.size = self.SIZE * (scale * rng.uniform(0.3, 1.0) if seed else 0.0)
+        self.w = 2 * np.pi / rng.uniform(*self.PERIOD, (self.WAVES, 6))
+        self.p = rng.uniform(0, 2 * np.pi, (self.WAVES, 6))
+
+    def __call__(self, q, base_yaw: float, t: float) -> np.ndarray:
+        """Joint offsets [6] at time ``t`` with the arm at ``q``."""
+        if not self.size.any():
+            return np.zeros(6)
+        d = self.size * np.sqrt(2 / self.WAVES) * np.sin(self.w * t + self.p).sum(0) * min(1.0, t)
+        c, s = np.cos(base_yaw), np.sin(base_yaw)
+        r = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])  # world -> base_link
+        d = np.r_[r @ d[:3], r @ d[3:]]
+        j = arm_ik._fk_jacobian(np.asarray(q, dtype=float))[1]
+        return j.T @ np.linalg.solve(j @ j.T + 1e-4 * np.eye(6), d)
+
+
 def _pose7(t: np.ndarray) -> np.ndarray:
     return np.array([*t[:3, 3], *geo.quat_from_matrix(t[:3, :3])])
 
 
 class CabinetPool:
-    """``client.ExpertPool``'s interface: ``reset({env: (moves, base_xy_yaw, arm_q)})``, ``act({env: (base, arm, cube)})``."""
+    """``client.ExpertPool``'s interface: ``reset({env: (moves, base_xy_yaw, arm_q[, disturbance's seed])})``, ``act({env: (base, arm, cube)})``."""
 
     restarts = 0
 
     def __init__(self, *_args, **_kwargs):
         self._plans: dict[int, tuple] = {}
         self._step: dict[int, int] = {}
+        self._disturb: dict[int, Disturbance] = {}
+        self._calm: dict[int, int] = {}  # the step from which nothing is disturbed: the gripper closes on the box
         self.failed: list[int] = []
 
     def reset(self, requests: dict[int, tuple]) -> dict:
         self.failed = []
-        for i, (moves, base, arm) in requests.items():
+        for i, (moves, base, arm, *seed) in requests.items():
+            self._disturb[i] = Disturbance(*seed or (0,))
             try:
                 self._plans[i], self._step[i] = plan(moves, base, arm), 0
+                phases = self._plans[i][1]
+                self._calm[i] = phases.index(wbc.CLOSING) if wbc.CLOSING in phases else 10**9
             except IkError as e:
                 print(f"[CabinetPool] env {i}: {e}", flush=True)
                 self.failed.append(i)
@@ -204,6 +321,7 @@ class CabinetPool:
     def act(self, requests: dict[int, tuple]) -> dict[int, PickCommand]:
         self.failed = []
         out = {}
+        fade = round(0.5 / DT)
         for i, (base, arm, *_) in requests.items():
             qs, phases, goals = self._plans[i]
             k = self._step[i]
@@ -211,7 +329,9 @@ class CabinetPool:
             tcp = arm_ik.fk(arm)
             tcp = geo.base_to_world(_pose7(tcp), base)
             j = min(k, len(qs) - 1)
-            out[i] = PickCommand(qs[j], np.zeros(3), phases[j] if k < len(qs) else wbc.DONE, _pose7(goals[j]), tcp)
+            size = float(np.clip((self._calm[i] - k) / fade, 0, 1))
+            out[i] = PickCommand(qs[j], np.zeros(3), phases[j] if k < len(qs) else wbc.DONE, _pose7(goals[j]), tcp,
+                                 arm_offset=size * self._disturb[i](qs[j], base[2], k * DT))
         return out
 
     def close(self) -> None:

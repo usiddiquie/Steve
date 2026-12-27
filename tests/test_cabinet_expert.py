@@ -37,7 +37,7 @@ class TestPaths(unittest.TestCase):
             for seed in range(6):
                 sc = sample(np.random.default_rng(seed))
                 args = task.expert_reset_args(sc, sc.cube_prim(), sc.base_start, sc.arm_start, 1.0)
-                qs, phases, goals = ce.plan(*args)
+                qs, phases, goals = ce.plan(*args[:3])
                 q = np.array([sc.arm_start, *qs])
                 self.assertLessEqual(np.abs(np.diff(q, axis=0)).max() * 30, ce.JOINT_SPEED + 1e-6)
                 self.assertEqual(len(qs), len(phases))

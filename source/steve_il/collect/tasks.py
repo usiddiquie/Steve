@@ -209,7 +209,6 @@ def _approach_stack() -> Task:
 
 
 # -- the cabinet (the robot's left side, the base stands still) --------------------------------------------------
-MID_START_P = 0.4  # of the demonstrations start on the way to the cabinet, off the line (``cabinet_expert.mid_start``)
 
 
 class ClosedGripper:
@@ -278,20 +277,52 @@ def shelf_pick_outcome(scenario, box_pose, phase: str, door) -> dict:
                              and tilt < cs.TILT_SUCCESS and door_moved < 0.01))
 
 
-def _cabinet_task(name: str, sample: str, moves, outcome, schedule, info: dict, prompt: str) -> Task:
+DISTURB_P = 0.6  # of the demonstrations have the arm disturbed on the way (``cabinet_expert.Disturbance``)
+# where the open_door demonstrations start: at rest; on the way (``mid_start``); at rest, the door half open; at the
+# half-open door, the fingers beside the handle / slipped off it; the door open, the fingers still beside the handle
+DOOR_STARTS = {"rest": 0.35, "way": 0.20, "ajar": 0.10, "push": 0.22, "slipped": 0.08, "end": 0.05}
+# ... the shelf_pick ones: at rest; on the way; in front of the box or already around it, off the line (``box_start``)
+BOX_STARTS = {"rest": 0.35, "way": 0.30, "near": 0.35}
+
+
+def _shelf_pick_starts(rng):
+    from steve_il.envs import cabinet_scene as cs
+    from steve_il.planning import cabinet_expert as ce
+
+    sc = cs.sample_shelf_pick(rng)
+    kind, arm = rng.choice(list(BOX_STARTS), p=list(BOX_STARTS.values())), None
+    if kind == "way":
+        arm = ce.mid_start(ce.shelf_pick_moves(sc.box_pose(), 1.0), sc.base_start, sc.arm_start, rng)
+    elif kind == "near":
+        arm = ce.box_start(sc.box_pose(), sc.base_start, sc.arm_start, rng)
+    seed = int(rng.integers(1, 2**31)) if rng.random() < DISTURB_P else 0
+    return dataclasses.replace(sc, disturb_seed=seed, arm_start=sc.arm_start if arm is None else tuple(arm))
+
+
+def _open_door_starts(rng):
+    from steve_il.envs import cabinet as cab
+    from steve_il.envs import cabinet_scene as cs
+    from steve_il.planning import cabinet_expert as ce
+
+    sc = cs.sample_open_door(rng)
+    kind = rng.choice(list(DOOR_STARTS), p=list(DOOR_STARTS.values()))
+    door, arm = sc.door, None
+    if kind in ("ajar", "push", "slipped"):
+        door = float(rng.uniform(-cab.TRAVEL + 0.03, 0.0))
+    elif kind == "end":
+        door = float(rng.uniform(-cab.TRAVEL, ce.DOOR_END + ce.AT_END - 0.002))
+    if kind == "way":
+        arm = ce.mid_start(ce.open_door_moves(door), sc.base_start, sc.arm_start, rng)
+    elif kind in ("push", "slipped", "end"):
+        arm = ce.door_start(kind, door, sc.base_start, sc.arm_start, rng)
+    seed = int(rng.integers(1, 2**31)) if rng.random() < DISTURB_P else 0
+    return dataclasses.replace(sc, door=door, disturb_seed=seed, start_closed=arm is not None and kind != "way", arm_start=sc.arm_start if arm is None else tuple(arm))
+
+
+def _cabinet_task(name: str, sample: Callable, eval_sample: str, args, outcome, schedule, info: dict, prompt: str) -> Task:
     from steve_il.envs import cabinet_scene as cs
 
-    def with_mid_starts(rng):
-        from steve_il.planning import cabinet_expert as ce
-
-        sc = getattr(cs, sample)(rng)
-        if rng.random() >= MID_START_P:
-            return sc
-        first = moves(sc, sc.cube_prim(), 1.0)
-        return dataclasses.replace(sc, arm_start=tuple(ce.mid_start(first, sc.base_start, sc.arm_start, rng)))
-
-    return Task(name=name, sample=with_mid_starts, eval_sample=getattr(cs, sample), cube_prim=_box_prim,
-                expert_reset_args=lambda sc, box, base, arm, close_time: (moves(sc, box, close_time), base, arm),
+    return Task(name=name, sample=sample, eval_sample=getattr(cs, eval_sample), cube_prim=_box_prim, expert_reset_args=args,
                 outcome=outcome, client="CabinetPool", env_cfg_name="steve_il.envs.cabinet_env_cfg:CabinetEnvCfg",
                 success_info=info, place_scene=_cabinet_place_scene, fixed_base=True, detector_prompt=prompt,
                 schedule=schedule, outcome_obs="door_pos")
@@ -301,7 +332,9 @@ def _open_door() -> Task:
     from steve_il.envs import cabinet_scene as cs
     from steve_il.planning import cabinet_expert as ce
 
-    return _cabinet_task("open_door", "sample_open_door", lambda sc, box, close: ce.open_door_moves(sc.door),
+    return _cabinet_task("open_door", _open_door_starts, "sample_open_door",
+                         lambda sc, box, base, arm, close: (ce.open_door_moves(sc.door, ce.tcp_in_world(base, arm)), base, arm,
+                                                            sc.disturb_seed),
                          open_door_outcome, ClosedGripper, {"door": cs.DOOR_SUCCESS}, "a red handle.")
 
 
@@ -309,7 +342,9 @@ def _shelf_pick() -> Task:
     from steve_il.envs import cabinet_scene as cs
     from steve_il.planning import cabinet_expert as ce
 
-    return _cabinet_task("shelf_pick", "sample_shelf_pick", lambda sc, box, close: ce.shelf_pick_moves(box.pose, close),
+    return _cabinet_task("shelf_pick", _shelf_pick_starts, "sample_shelf_pick",
+                         lambda sc, box, base, arm, close: (
+                             ce.shelf_pick_moves(box.pose, close, ce.tcp_in_world(base, arm)), base, arm, sc.disturb_seed),
                          shelf_pick_outcome, BoxGripper, {"lifted": cs.LIFT_SUCCESS, "y": cs.OUT_SUCCESS},
                          "a small yellow box.")
 

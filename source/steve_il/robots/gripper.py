@@ -20,6 +20,10 @@ GRIP_TARGET = 0.75  # while holding
 GRIP_PRE_CLOSE = 0.15  # close quickly to this far before the expected contact angle ...
 GRIP_CLOSE_RATE = 0.30  # [rad/s] ... then ramp the target this slowly up to GRIP_TARGET
 
+# all joints of the closed, empty gripper with the target at GRIP_TARGET, as simulated
+CLOSED_JOINTS = {"finger_joint": 0.748, "right_outer_knuckle_joint": 0.748, "left_inner_knuckle_joint": 0.748,
+                 "right_inner_knuckle_joint": 0.748, "left_inner_finger_joint": -0.748, "right_inner_finger_joint": -0.748}
+
 PAD_THICKNESS = 0.00635  # [m] box collider of the inner finger pads along the closing axis
 
 # finger_joint [rad] -> distance between the two pad *centres* [m]

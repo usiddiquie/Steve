@@ -36,6 +36,7 @@ class PickCommand:
     feasible: bool | None = None
     stall_reset: bool = False
     weights: dict = field(default_factory=dict)
+    arm_offset: np.ndarray | None = None  # [6] added to what the env gets, not to the recorded action (cabinet_expert.Disturbance)
 
 
 class WholeBodyPickController:

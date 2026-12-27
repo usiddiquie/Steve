@@ -38,7 +38,7 @@ from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER
 from steve_il.planning import whole_body_control as wbc
 from steve_il.robots import base_limits as lim
 from steve_il.robots import steve_names as n
-from steve_il.robots.gripper import GRIP_OPEN
+from steve_il.robots.gripper import CLOSED_JOINTS, GRIP_OPEN, GRIP_TARGET
 
 BASE_SCALE = np.array(lim.SIM_MAX_SPEED)  # normalised base action 1.0 = this twist (steve_env_cfg.ActionsCfg)
 SETTLE, EXPERT, FINAL = "settle", "expert", "final"
@@ -131,6 +131,14 @@ class ParallelExpertRunner:
         q = torch.tensor([[*self.slots[i].scenario.base_start, *self.slots[i].scenario.arm_start] for i in started],
                          dtype=torch.float32, device=self.device)
         self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), joint_ids=self._q_ids, env_ids=env_ids)
+        closed = [i for i in started if getattr(self.slots[i].scenario, "start_closed", False)]
+        if closed:
+            for i in closed:
+                self.slots[i].grip = GRIP_TARGET
+            g = torch.tensor([list(CLOSED_JOINTS.values())] * len(closed), dtype=torch.float32, device=self.device)
+            ids = self.robot.find_joints(list(CLOSED_JOINTS), preserve_order=True)[0]
+            self.robot.write_joint_state_to_sim(g, torch.zeros_like(g), joint_ids=ids,
+                                                env_ids=torch.tensor(closed, dtype=torch.long, device=self.device))
         pose = torch.tensor(np.array([self.slots[i].scenario.cube_prim().pose for i in started]), dtype=torch.float32,
                             device=self.device)
         pose[:, :3] += self.env.scene.env_origins[env_ids]
@@ -184,6 +192,8 @@ class ParallelExpertRunner:
                     over = np.abs(s.twist) / np.asarray(self.task.max_base_speed)
                     s.twist = s.twist / max(1.0, float(over.max()))
                 s.arm_target = np.asarray(cmd.arm_target, dtype=float)
+                if getattr(cmd, "arm_offset", None) is not None:
+                    s.arm_target = s.arm_target + cmd.arm_offset
                 s.grip = s.schedule.command(cmd.phase, self.dt)
                 acting.append(i)
 
