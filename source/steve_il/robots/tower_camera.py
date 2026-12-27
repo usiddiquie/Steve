@@ -26,9 +26,32 @@ VIEW = (102, 125, 768, 432)  # x, y, width, height in ZED_LEFT: 3 of its pixels 
 WIDTH, HEIGHT = 256, 144
 
 
+# since 2026-12-27 the tower is turned round: it looks to the robot's left (+y), 29.3 deg down; calibration of that day
+# (board in 3 places + 1 to check: 2.3 mm). The policies for the cabinet use this one, ``ZED`` above is the right side's
+LEFT_MOUNT_POS = (-0.07427, 0.03936, 0.43606)  # [m] in MOUNT_LINK
+LEFT_MOUNT_XYZW = (0.862865, 0.006298, 0.004947, -0.505370)  # the rectified left eye
+ZED_LEFT_SIDE = replace(ZED_LEFT, name="zed2i_left_rect_left_side", mount_pos=LEFT_MOUNT_POS,
+                        mount_wxyz=(LEFT_MOUNT_XYZW[3], *LEFT_MOUNT_XYZW[:3]))
+LEFT_VIEW = (400, 170, 768, 432)  # the closed door's handle, the opening and the shelf, from 0.45 to 0.79 m away
+
+
 def cropped(cam: CameraModel, x: int, y: int, w: int, h: int) -> CameraModel:
     """The camera whose image is the part ``x .. x + w``, ``y .. y + h`` of ``cam``'s."""
     return replace(cam, name=f"{cam.name}[{x},{y},{w},{h}]", width=w, height=h, cx=cam.cx - x, cy=cam.cy - y)
 
 
 ZED = cropped(ZED_LEFT, *VIEW).scaled(WIDTH, HEIGHT)
+ZED_CABINET = cropped(ZED_LEFT_SIDE, *LEFT_VIEW).scaled(WIDTH, HEIGHT)
+
+
+def centred(cam: CameraModel) -> tuple[CameraModel, tuple[int, int]]:
+    """Isaac's renderer puts the principal point in the image's middle and ignores any offset (found 2026-12-27: the
+    tower images of ``approach_pick_side_v1`` are 44 px of 256 off to the side). So: the smallest camera with its
+    principal point in the middle (to 1/4 px) whose image contains ``cam``'s, and where ``cam``'s begins in it (x, y)."""
+    def pad(c, size):  # pixels to add before / after
+        extra = round(2 * (c + 0.5) - size)
+        return (0, extra) if extra >= 0 else (-extra, 0)
+
+    (l, r), (t, b) = pad(cam.cx, cam.width), pad(cam.cy, cam.height)
+    return replace(cam, name=f"{cam.name}_centred", width=l + cam.width + r, height=t + cam.height + b, cx=cam.cx + l,
+                   cy=cam.cy + t), (l, t)

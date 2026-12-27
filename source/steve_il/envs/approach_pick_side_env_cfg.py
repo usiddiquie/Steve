@@ -85,7 +85,11 @@ def place_desk(env, env_ids: torch.Tensor, top_z: list[float]) -> None:
 
 def with_tower_camera(cfg, update_period: float = 0.0, tiled: bool = True, data_types=wcam.DATA_TYPES,
                       camera: wcam.CameraModel = tcam.ZED):
-    """Add the tower camera (as ``pick_place_env_cfg.with_wrist_camera``), ``env.scene["tower_cam"]``."""
+    """Add the tower camera (as ``pick_place_env_cfg.with_wrist_camera``), ``env.scene["tower_cam"]``.
+
+    WRONG for ``tcam.ZED``: Isaac ignores the principal point's offset, so its images are 44 px (of 256) to the side of
+    the real camera's. Left as it is because ``side_v1`` was trained and is evaluated on them; a new policy must use
+    ``tower_camera.centred`` as ``cabinet_env_cfg.with_tower_camera`` does."""
     k = camera.intrinsic_matrix()
     k[2], k[5] = camera.cx + 0.5, camera.cy + 0.5  # Isaac counts from the image's middle (w / 2)
     spawn = sim_utils.PinholeCameraCfg.from_intrinsic_matrix(k, camera.width, camera.height,
