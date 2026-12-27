@@ -1,0 +1,92 @@
+"""The cabinet tasks' robot program: its checks before and during a run (no ROS, no robot)."""
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "source"), str(ROOT / "real")]
+
+import cabinet_bridge as cb  # noqa: E402
+from steve_il.collect import tasks  # noqa: E402
+from steve_il.envs import cabinet as cab  # noqa: E402
+from steve_il.envs import cabinet_scene as cs  # noqa: E402
+from steve_il.planning import arm_ik  # noqa: E402
+from steve_il.planning import cabinet_expert as ce  # noqa: E402
+from steve_il.policy import smooth_chunk  # noqa: E402
+
+
+class SimChain:
+    """The simulated arm's TCP moved to the robot's ``gripper_tcp`` (0.163 m from tool0)."""
+
+    def fk(self, q):
+        t = arm_ik.fk([q[n] for n in cb.NAMES])
+        t[:3, 3] = t[:3, 3] + t[:3, 2] * (0.163 - 0.148324)
+        return t
+
+
+def in_base(sc, p):
+    x, y, a = sc.base_start
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]]) @ (np.asarray(p, float) - [x, y, 0])
+
+
+def demonstration(name, seed):
+    task = tasks.get(name)
+    sc = task.eval_sample(np.random.default_rng(seed))
+    qs, _, _ = ce.plan(*task.expert_reset_args(sc, sc.cube_prim(), sc.base_start, sc.arm_start, 1.0))
+    ref = ([cab.handle_x(True) + sc.door, -0.028, (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2] if name == "open_door"
+           else sc.box_pose()[:3])
+    return sc, np.array(qs)[2::3], in_base(sc, ref)
+
+
+class TestLimits(unittest.TestCase):
+    def test_demonstrations_pass_smoothed_too(self):
+        for name in cb.TASKS:
+            for seed in range(100, 112):
+                sc, q, ref = demonstration(name, seed)
+                self.assertIsNone(cb.placement_problem(cb.TASKS[name], ref))
+                lim = cb.Limits(cb.TASKS[name], SimChain(), ref)
+                now = np.array(sc.arm_start)
+                for k in range(0, len(q) - 8, 8):
+                    self.assertIsNone(lim.check(q[k:k + 8], now), (name, seed, k))
+                    path = smooth_chunk.SmoothChunk(now, q[k:k + 8], cb.DT, 0.5, 1.0)
+                    self.assertIsNone(lim.problem(path.at(np.linspace(0.05, path.duration, 20))[0]), (name, seed, k))
+                    now = q[k + 7]
+
+    def test_refuses(self):
+        sc, q, ref = demonstration("open_door", 3)
+        lim = cb.Limits(cb.TASKS["open_door"], SimChain(), ref)
+        jump = q[:8].copy()
+        jump[3:, 0] += 0.3
+        self.assertIn("jumps", lim.check(jump, np.array(sc.arm_start)))
+        deep = arm_ik.fk(q[len(q) // 2])
+        deep[1, 3] += 0.12  # through the door
+        q_deep = arm_ik.ik(deep, q[len(q) // 2])[0]
+        self.assertIsNotNone(lim.problem([q_deep]))
+        wide = cb.Limits(cb.TASKS["open_door"], SimChain(), ref)
+        wide.joint_lo, wide.joint_hi = wide.joint_lo - 1, wide.joint_hi + 1
+        self.assertIn("TCP y", wide.problem([q_deep]))  # also without the joint limits
+        far = np.array(cb.ARM_REST)
+        far[0] += 1.5
+        self.assertIn("joint 0", lim.problem([far]))
+
+    def test_placement(self):
+        t = cb.TASKS["open_door"]
+        self.assertIn("not found", cb.placement_problem(t, np.full(3, np.nan)))
+        why = cb.placement_problem(t, np.array([-0.147, 1.056, 0.787]))  # where the robot stood on 2026-12-27
+        self.assertIn("backwards", why)
+        self.assertIn("towards the cabinet", why)
+
+
+class TestNoBase(unittest.TestCase):
+    def test_nothing_is_sent_to_the_base(self):
+        text = (ROOT / "real" / "cabinet_bridge.py").read_text()
+        self.assertNotIn("create_publisher", text)
+        self.assertNotIn("cmd_vel", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
