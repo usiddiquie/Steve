@@ -69,14 +69,20 @@ from steve_il.envs.pick_place_env_cfg import WRIST_CAM, PickPlaceEnvCfg, with_wr
 from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
 TASK = json.loads((args.data / ds.META).read_text()).get("task", "pick_place")
-TOWER = TASK == "approach_pick_side"  # also the tower camera: render/tower_mask, render/tower_depth_mm
-MASKS = TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # table and cube (and target) masks in the main pass
+CABINET = TASK in ("open_door", "shelf_pick")  # labels: the box MASK_CUBE, the red handle MASK_TARGET; the doors replayed
+TOWER = TASK == "approach_pick_side" or CABINET  # also the tower camera: render/tower_mask, render/tower_depth_mm
+MASKS = CABINET or TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # table and cube (and target) masks in the main pass
 TARGET = TASK == "approach_stack"  # the red cube, replayed from state/target_pose
-if TASK in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack"):
+if CABINET or TASK in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack"):
     if TASK == "pick_lift":
         from steve_il.envs.pick_lift_env_cfg import PickLiftEnvCfg as EnvCfg  # noqa: E402
     elif TASK == "approach_pick":
         from steve_il.envs.approach_pick_env_cfg import ApproachPickEnvCfg as EnvCfg  # noqa: E402
+    elif CABINET:
+        from steve_il.envs.approach_pick_side_env_cfg import TOWER_CAM  # noqa: E402
+        from steve_il.envs.cabinet_env_cfg import own_labels, place_doors, tower_image, with_tower_camera  # noqa: E402
+        from steve_il.envs.cabinet_env_cfg import CabinetEnvCfg as EnvCfg  # noqa: E402
+        from steve_il.robots import tower_camera as tcam  # noqa: E402
     elif TOWER:
         from steve_il.envs.approach_pick_side_env_cfg import TOWER_CAM, own_labels, with_tower_camera  # noqa: E402
         from steve_il.envs.approach_pick_side_env_cfg import ApproachPickSideEnvCfg as EnvCfg  # noqa: E402
@@ -102,10 +108,11 @@ CAMERA = ({"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG
            "mount_pos": list(CAM_MODEL.mount_pos), "mount_wxyz": list(CAM_MODEL.mount_wxyz), "clip": list(CAM_MODEL.clip),
            "depth": "distance to the image plane, uint16 mm, 0 = no hit"})
 if TOWER:
-    TH, TW = tcam.ZED.height, tcam.ZED.width
-    CAMERA = {**CAMERA, "tower": {"model": tcam.ZED.name, "width": TW, "height": TH, "fx": tcam.ZED.fx, "fy": tcam.ZED.fy,
-                                  "cx": tcam.ZED.cx, "cy": tcam.ZED.cy, "mount_link": tcam.MOUNT_LINK,
-                                  "mount_pos": list(tcam.ZED.mount_pos), "mount_wxyz": list(tcam.ZED.mount_wxyz)}}
+    ZED = tcam.ZED_CABINET if CABINET else tcam.ZED
+    TH, TW = ZED.height, ZED.width
+    CAMERA = {**CAMERA, "tower": {"model": ZED.name, "width": TW, "height": TH, "fx": ZED.fx, "fy": ZED.fy,
+                                  "cx": ZED.cx, "cy": ZED.cy, "mount_link": tcam.MOUNT_LINK,
+                                  "mount_pos": list(ZED.mount_pos), "mount_wxyz": list(ZED.mount_wxyz)}}
 
 
 class Job:
@@ -120,6 +127,7 @@ class Job:
             self.cube_pose = f["state/cube_pose"][()]
             self.target_pose = f["state/target_pose"][()] if TARGET else None
             self.table_pose = f["obs/privileged/table_pose"][0] if "obs/privileged/table_pose" in f else None
+            self.door = f["obs/privileged/door_pos"][:, 0] if CABINET else None
             self.t = f["t"][()][self.rows]
             self.phase = f["expert/phase"][()][self.rows]
             self.seed = int(f.attrs["seed"])
@@ -220,7 +228,7 @@ def main() -> int:
             out[torch.isin(seg, torch.tensor(inst, dtype=seg.dtype, device=seg.device))] = value
         return out.cpu().numpy()
 
-    table = env.scene["table"] if CAM_MODEL is not None else None
+    table = env.scene["table"] if CAM_MODEL is not None and not CABINET else None
     target = env.scene["target"] if TARGET else None
 
     def render(ids: list[int], q: np.ndarray, pose: np.ndarray, target_pose=None) -> tuple[np.ndarray, np.ndarray]:
@@ -229,6 +237,8 @@ def main() -> int:
             tp = torch.as_tensor(np.stack([slots[i].table_pose for i in ids]), dtype=torch.float32, device=dev)
             tp[:, :3] += origins[env_ids]
             table.write_root_pose_to_sim(tp, env_ids=env_ids)
+        if CABINET:
+            place_doors(env, env_ids, [float(slots[i].door[max(slots[i].k, 0)]) for i in ids])
         q = torch.as_tensor(q, dtype=torch.float32, device=dev)
         robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
         pose = torch.as_tensor(pose, dtype=torch.float32, device=dev).clone()
@@ -272,8 +282,13 @@ def main() -> int:
         mask = cube_mask(ids) if args.gt_mask else scene_labels(ids) if MASKS else None
         tower_out = None
         if TOWER and not args.gt_mask:
-            o = tower.data.output
-            tower_out = (o["distance_to_image_plane"][ids, ..., 0].cpu().numpy(), scene_labels(ids, tower),
+            if CABINET:  # rendered larger, the camera's own picture cut out
+                x0, y0 = tcam.centred(ZED)[1]
+                cut = (slice(None), slice(y0, y0 + TH), slice(x0, x0 + TW))
+                o = {k: tower_image(env, k, ZED) for k in ("distance_to_image_plane", "rgb")}
+            else:
+                o, cut = tower.data.output, slice(None)
+            tower_out = (o["distance_to_image_plane"][ids, ..., 0].cpu().numpy(), scene_labels(ids, tower)[cut],
                          o["rgb"][ids, ..., :3].cpu().numpy())
         if args.check:
             rgb2, depth2 = render(ids, q, pose, tpose)

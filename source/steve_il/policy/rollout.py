@@ -185,6 +185,42 @@ class LiftJudge:
                     place_err=float("nan"), yaw_err=float("nan"))
 
 
+class CabinetJudge:
+    """open_door and shelf_pick: over when the task's outcome (``tasks.Task.outcome``) has been a success for
+    ``HOLD_TIME`` (``done``), when the box has fallen (``dropped``), or at ``max_time``; success: still so at the end."""
+
+    HOLD_TIME = 2.0
+
+    def __init__(self, task, scenario, max_time: float):
+        self.task, self.scenario, self.max_time = task, scenario, max_time
+        self.t, self.held, self.max_lift = 0.0, 0.0, 0.0
+        self.t_picked: float | None = None  # when it first was a success
+        self.over: str | None = None
+
+    def update(self, cube_pose, gripper_closed: bool, door, dt: float = pdata.POLICY_DT) -> str | None:
+        self.t += dt
+        r = self.task.outcome(self.scenario, cube_pose, wbc.DONE, door)
+        lift = float(cube_pose[2] - self.scenario.box_pose()[2])
+        self.max_lift = max(self.max_lift, lift)
+        self.held = self.held + dt if r["success"] else 0.0
+        if r["success"] and self.t_picked is None:
+            self.t_picked = self.t
+        if self.held >= self.HOLD_TIME - 1e-9:
+            self.over = "done"
+        elif lift < -0.1:
+            self.over = "dropped"
+        elif self.t >= self.max_time - 1e-9:
+            self.over = "timeout"
+        return self.over
+
+    def result(self, cube_pose, gripper_closed: bool, door) -> dict:
+        r = self.task.outcome(self.scenario, cube_pose, wbc.DONE, door)
+        lift = float(cube_pose[2] - self.scenario.box_pose()[2])
+        return {**r, "door": float(np.asarray(door).reshape(-1)[0]), "lifted": lift, "reason": self.over, "time": self.t,
+                "picked": self.t_picked is not None, "t_picked": self.t_picked, "max_lift": self.max_lift,
+                "place_err": float("nan"), "yaw_err": float("nan")}
+
+
 class StackJudge:
     """Approach and stack: over when the green cube rests squarely on the red one (``approach_stack_scene.stacked``)
     and the gripper has been open for ``RELEASE_TIME`` (``stacked``), when it has fallen ``cube_start_z`` - 10 cm or

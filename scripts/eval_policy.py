@@ -111,12 +111,13 @@ FINAL_STEPS = round(epi.FINAL_SETTLE_TIME / pdata.POLICY_DT)
 TASK = json.loads((args.run / "run.json").read_text())["config"].get("task", "pick_place")
 LIFT_TASK = TASK in ("pick_lift", "approach_pick", "approach_pick_side")  # pick the cube and lift it (success: LiftJudge)
 SEG = "instance_id_segmentation_fast"
+CABINET = TASK in ("open_door", "shelf_pick")  # both cameras, the base stands still
 if TASK == "pick_lift":
     from steve_il.envs import pick_lift_scene as pls  # noqa: E402
     from steve_il.envs.pick_lift_env_cfg import VIDEO_SIZE, VIDEO_VIEWS, place_video_cameras, with_video_cameras  # noqa: E402
 
     CAM_MODEL = wcam.D435I
-elif TASK in ("approach_pick", "approach_pick_side", "approach_stack"):
+elif CABINET or TASK in ("approach_pick", "approach_pick_side", "approach_stack"):
     from steve_il.envs import pick_lift_scene as pls  # noqa: E402
     from steve_il.envs.approach_pick_env_cfg import (  # noqa: E402
         VIDEO_SIZE,
@@ -136,14 +137,21 @@ else:
 
     CAM_MODEL = None
 TASK_DEF = tasks.get(TASK)
-MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0, "approach_pick_side": 45.0}.get(TASK, 60.0)
+MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0, "approach_pick_side": 45.0, "open_door": 40.0, "shelf_pick": 40.0}.get(TASK, 60.0)
 REAL_HOLES = None if args.real_holes is None else torch.as_tensor(np.load(args.real_holes)["holes"]).bool()
 APPROACH = TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # the base drives up: report its closest approach
 STACK = TASK == "approach_stack"
+TWO = CABINET or TASK == "approach_pick_side"  # the tower camera too
 SIDE = TASK == "approach_pick_side"  # the robot's right side to the table, and the tower camera
 if SIDE:
     from steve_il.envs import approach_pick_side_scene as side_scene  # noqa: E402
     from steve_il.envs.approach_pick_side_env_cfg import TOWER_CAM, own_labels, with_tower_camera  # noqa: E402
+
+
+if CABINET:
+    from steve_il.envs.approach_pick_side_env_cfg import TOWER_CAM  # noqa: E402
+    from steve_il.envs.cabinet_env_cfg import own_labels, with_tower_camera  # noqa: E402
+    from steve_il.robots import tower_camera as tcam  # noqa: E402
 
 
 def edge_gap(base) -> float:
@@ -169,14 +177,14 @@ class Evaluator:
     def __init__(self, env):
         self.env, self.dev, self.n = env, env.device, env.num_envs
         self.robot, self.cube, self.cam = env.scene["robot"], env.scene["cube"], env.scene[WRIST_CAM]
-        self.tower = env.scene[TOWER_CAM] if SIDE else None
+        self.tower = env.scene[TOWER_CAM] if TWO else None
         self.q_ids = self.robot.find_joints(list(n.BASE_PLANAR_JOINTS) + list(n.ARM_JOINTS), preserve_order=True)[0]
         self.timing = {"env_step": 0.0, "inference": 0.0, "chunks": 0, "control_steps": 0}
 
     def scene_labels(self, cam=None) -> torch.Tensor:
         """[N, H, W] uint8: ds.MASK_TABLE / ds.MASK_CUBE where the renderer's segmentation has the table / the cube."""
         cam = cam or self.cam
-        if SIDE:  # only the sub-env's own table and cube
+        if TWO:  # only the sub-env's own table and cube (cabinet: box and handle)
             return own_labels(cam, SEG)
         labels = cam.data.info[SEG]["idToLabels"]
         seg = cam.data.output[SEG][..., 0]
@@ -195,7 +203,7 @@ class Evaluator:
         if self.image_mode in pdata.MASK_MODES:
             mask = pdata.center_crop(self.scene_labels(), self.crop, h_axis=-2)
             if args.mask_noise:
-                mask, depth = pdata.mask_noise(mask, depth, target=self.image_mode == "masks_target")
+                mask, depth = pdata.mask_noise(mask, depth, target=self.image_mode in ("masks_target", "masks_cabinet"))
             if REAL_HOLES is not None:
                 pick = torch.randint(len(REAL_HOLES), (self.n,), device=self.dev)
                 holes = pdata.center_crop(REAL_HOLES.to(self.dev)[pick], self.crop, h_axis=-2)
@@ -203,7 +211,7 @@ class Evaluator:
             if args.fill_holes:
                 depth = pdata.fill_depth_holes(mask, depth)
             image = pdata.masks_tensor(self.image_mode, mask, depth)
-            if SIDE:
+            if TWO:
                 image = (image, self.observe_tower())
                 if args.blank:
                     image[("wrist", "tower").index(args.blank)].zero_()
@@ -217,12 +225,15 @@ class Evaluator:
 
     def observe_tower(self) -> torch.Tensor:
         """The tower camera's image [N, 3, h, w] as the policy was trained on it."""
-        depth = pdata.depth_mm_tensor(pdata.center_crop(
-            self.tower.data.output["distance_to_image_plane"][..., 0], self.crop_tower, h_axis=-2))
-        mask = pdata.center_crop(self.scene_labels(self.tower), self.crop_tower, h_axis=-2)
+        depth, mask = self.tower.data.output["distance_to_image_plane"][..., 0], self.scene_labels(self.tower)
+        if CABINET:  # rendered larger, the camera's own picture cut out
+            (x, y), z = tcam.centred(tcam.ZED_CABINET)[1], tcam.ZED_CABINET
+            depth, mask = (v[:, y:y + z.height, x:x + z.width] for v in (depth, mask))
+        depth = pdata.depth_mm_tensor(pdata.center_crop(depth, self.crop_tower, h_axis=-2))
+        mask = pdata.center_crop(mask, self.crop_tower, h_axis=-2)
         if args.mask_noise:
-            mask, depth = pdata.mask_noise(mask, depth, edge=pdata.TOWER_EDGE)
-        return pdata.tower_image_tensor(mask, depth)
+            mask, depth = pdata.mask_noise(mask, depth, edge=pdata.TOWER_EDGE, target=CABINET)
+        return pdata.tower_image_tensor(mask, depth, self.image_mode)
 
     def reset(self, scenarios: list) -> dict:
         obs, _ = self.env.reset()
@@ -242,7 +253,7 @@ class Evaluator:
         self.crop_tower = policy.cfg.crop_tower
         To = policy.cfg.obs_horizon
         N = self.n
-        scen = [TASK_DEF.sample(np.random.default_rng(s)) for s in seeds]
+        scen = [(TASK_DEF.eval_sample or TASK_DEF.sample)(np.random.default_rng(s)) for s in seeds]
         obs = self.reset(scen)
         stage = ["settle"] * len(seeds) + ["idle"] * (N - len(seeds))
         left = [SETTLE_STEPS] * N
@@ -253,8 +264,11 @@ class Evaluator:
         t_stop = [None] * N  # approach: the policy time [s] the base stopped (after it had moved)
         moved = [False] * N  # the arm's joint acceleration [rad/s^2] (norm) every control step while running
         vel_prev = None
-        driver = [rollout.GripperDriver(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0) if LIFT_TASK or STACK else None)
+        driver = [rollout.GripperDriver(pls.cube_prim(*pls.CUBE_REGION_XY, 0.0) if LIFT_TASK or STACK or CABINET else None)
                   for _ in range(N)]
+        if CABINET:  # closing on the box's 3.5 cm
+            for d in driver:
+                d.pre = tasks.BoxGripper(None).pre
         judge: list[rollout.Judge | None] = [None] * N
         hist = [deque(maxlen=To) for _ in range(N)]
         closed = [False] * N
@@ -273,14 +287,14 @@ class Evaluator:
                     arm_hold[i] = arm_q[i]
                 if stage[i] != "run":
                     continue
-                im = tuple(x[i] for x in img) if SIDE else img[i]
+                im = tuple(x[i] for x in img) if TWO else img[i]
                 while len(hist[i]) < To - 1:  # the first step: its observation repeated, as in training
                     hist[i].append((im, low[i]))
                 hist[i].append((im, low[i]))
             need = [i for i in range(N) if stage[i] == "run" and queue[i].empty]
             if need:
                 t0 = time.perf_counter()
-                if SIDE:
+                if TWO:
                     images = tuple(torch.stack([torch.stack([h[0][c] for h in hist[i]]) for i in need]) for c in (0, 1))
                 else:
                     images = torch.stack([torch.stack([h[0] for h in hist[i]]) for i in need])
@@ -288,7 +302,7 @@ class Evaluator:
                 S = args.samples
                 if S > 1:
                     lowdim = lowdim.repeat_interleave(S, 0)
-                    images = (tuple(x.repeat_interleave(S, 0) for x in images) if SIDE
+                    images = (tuple(x.repeat_interleave(S, 0) for x in images) if TWO
                               else images.repeat_interleave(S, 0))
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=lowdim.is_cuda):
                     chunk = policy.sample(images, lowdim, steps=args.flow_steps, generator=gen,
@@ -361,7 +375,8 @@ class Evaluator:
 
             cube = obs["privileged"]["cube_pose"].cpu().numpy().astype(float)
             target = obs["privileged"]["target_pose"].cpu().numpy().astype(float) if STACK else None
-            tgt = (lambda i: (target[i],)) if STACK else (lambda i: ())
+            door = obs["privileged"]["door_pos"].cpu().numpy() if CABINET else None
+            tgt = (lambda i: (target[i],)) if STACK else (lambda i: (door[i],)) if CABINET else (lambda i: ())
             if APPROACH:
                 base = obs["privileged"]["base_pose"].cpu().numpy().astype(float)
                 for i in range(N):
@@ -375,6 +390,7 @@ class Evaluator:
                         queue[i].reset(obs["policy"]["arm_joint_pos"][i].cpu().numpy())
                         judge[i] = (rollout.LiftJudge(cube[i, 2], pls.LIFT_SUCCESS, MAX_TIME) if LIFT_TASK
                                     else rollout.StackJudge(cube[i, 2], MAX_TIME) if STACK
+                                    else rollout.CabinetJudge(TASK_DEF, scen[i], MAX_TIME) if CABINET
                                     else rollout.Judge(cube[i, 2], MAX_TIME))
                 elif stage[i] == "run":
                     if APPROACH and t_stop[i] is None:
@@ -412,7 +428,7 @@ class Evaluator:
         depth = cv2.applyColorMap((depth / wcam.DEPTH_MAX * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
         ww = round(h * rgb.shape[1] / rgb.shape[0])
         wrist = [cv2.resize(np.ascontiguousarray(im), (ww, h), interpolation=cv2.INTER_NEAREST) for im in (rgb, depth)]
-        if SIDE:
+        if TWO:
             top = self.tower.data.output["rgb"][i, ..., :3].cpu().numpy()
             tw = round(h * top.shape[1] / top.shape[0])
             wrist.append(cv2.resize(np.ascontiguousarray(top), (tw, h), interpolation=cv2.INTER_NEAREST))
@@ -430,7 +446,7 @@ def main() -> int:
     run_cfg = json.loads((args.run / "run.json").read_text())["config"]
     data_types = (*wcam.DATA_TYPES, SEG) if run_cfg.get("image_mode") in pdata.MASK_MODES else wcam.DATA_TYPES
     cfg = with_wrist_camera(TASK_DEF.env_cfg(), camera=CAM_MODEL, data_types=data_types)
-    if SIDE:
+    if TWO:
         cfg = with_tower_camera(cfg, data_types=data_types)
     if args.video:
         cfg = with_video_cameras(cfg)

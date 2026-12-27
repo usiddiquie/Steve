@@ -17,7 +17,8 @@ Grounding DINO + SAM 2's (``mask_noise``), and from those on the real robot. ``m
 same with the red cube's mask as well (cube, target, table, depth: 4 channels). ``masks_two`` (approach_pick_side): the
 ``masks`` channels of both cameras, every step, the wrist's 96 x 128 and the tower's 144 x 256 (``Batch.images`` is the
 pair); a camera that does not see the cube has an empty cube mask, and in training one camera is now and then blank
-(``WRIST_BLANK_P``, ``TOWER_BLANK_P``), so that the policy learns to use either.
+(``WRIST_BLANK_P``, ``TOWER_BLANK_P``), so that the policy learns to use either. ``masks_cabinet`` (open_door, shelf_pick):
+both cameras every step as ``masks_two``, the channels the box's mask, the red handle's mask and the depth inside them.
 
 A training sample at step ``j``: observations of steps ``j - OBS_HORIZON + 1 .. j`` (the first repeated at the
 start) and the actions of steps ``j .. j + HORIZON - 1`` (the last repeated past the end); arm targets relative to
@@ -56,8 +57,9 @@ def lowdim_obs(arm_q, gripper, base_pose, odom) -> np.ndarray:
                            np.sin(yaw), np.cos(yaw), np.asarray(odom, np.float32)], axis=-1).astype(np.float32)
 
 
-IMAGE_MODES = {"rgbd": 4, "masks": 3, "masks_target": 4, "masks_two": 3}  # image mode -> channels (per camera)
-MASK_MODES = ("masks", "masks_target", "masks_two")
+IMAGE_MODES = {"rgbd": 4, "masks": 3, "masks_target": 4, "masks_two": 3, "masks_cabinet": 3}  # image mode -> channels (per camera)
+MASK_MODES = ("masks", "masks_target", "masks_two", "masks_cabinet")
+TWO_CAMERAS = ("masks_two", "masks_cabinet")
 
 
 def episode_steps(e: dict) -> dict[str, np.ndarray]:
@@ -144,9 +146,9 @@ def mask_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, target: bool =
     return torch.stack(chans, dim=-3)
 
 
-def tower_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor) -> torch.Tensor:
-    """``mask_image_tensor`` for the tower camera (its depth range)."""
-    return mask_image_tensor(mask, depth_mm, max_depth=tcam.ZED.max_depth)
+def tower_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, image_mode: str = "masks_two") -> torch.Tensor:
+    """``masks_tensor`` for the tower camera (its depth range)."""
+    return masks_tensor(image_mode, mask, depth_mm, max_depth=tcam.ZED.max_depth)
 
 
 FILL_ITERS = 32  # [px] fill_depth_holes reaches this far into a hole
@@ -187,11 +189,14 @@ def fill_depth_holes(mask: torch.Tensor, depth_mm: torch.Tensor, labels=(1,), it
     return out.reshape(shape).to(depth_mm.dtype)
 
 
-def masks_tensor(image_mode: str, mask: torch.Tensor, depth_mm: torch.Tensor) -> torch.Tensor:
+def masks_tensor(image_mode: str, mask: torch.Tensor, depth_mm: torch.Tensor,
+                 max_depth: float = wcam.DEPTH_MAX) -> torch.Tensor:
     """``mask_image_tensor`` for a mask image mode (``MASK_MODES``)."""
     if image_mode not in MASK_MODES:
         raise ValueError(f"{image_mode!r} is not a mask image mode")
-    return mask_image_tensor(mask, depth_mm, target=image_mode == "masks_target")
+    if image_mode == "masks_cabinet":  # the box, the handle, the depth inside them
+        return mask_image_tensor(mask, depth_mm, target=True, max_depth=max_depth)[..., (0, 1, 3), :, :]
+    return mask_image_tensor(mask, depth_mm, target=image_mode == "masks_target", max_depth=max_depth)
 
 
 # What the masks of Grounding DINO + SAM 2 on the real wrist images do that the renderer's do not (per observation
@@ -244,7 +249,11 @@ def mask_noise(mask: torch.Tensor, depth_mm: torch.Tensor, generator: torch.Gene
         for v in (-2, -1, 1, 2):
             sel = px == v
             if sel.any():
-                m[sel] = _grow(m[sel], v)
+                g = _grow(m[sel], v)
+                if v < 0:  # a thin thing (the handle, 1-2 px in the tower camera) does not vanish by shrinking
+                    thin = g.sum((1, 2)) * 3 < m[sel].sum((1, 2))
+                    g[thin] = m[sel][thin]
+                m[sel] = g
         m[rand(N) < miss] = False
         out.append(m)
     table, cube, tgt = out
@@ -372,7 +381,7 @@ class ChunkDataset:
         dev = self.device
         # filled episode by episode: loading never holds the images twice
         masks = image_mode in MASK_MODES
-        self.packed = (PackedFrames(n), PackedFrames(n)) if image_mode == "masks_two" else None  # wrist, tower
+        self.packed = (PackedFrames(n), PackedFrames(n)) if image_mode in TWO_CAMERAS else None  # wrist, tower
         if self.packed is None:
             self.rgb = torch.empty((n, H, W, 3) if not masks else (n, H, W), dtype=torch.uint8, device=dev)  # or the masks
             self.depth = torch.empty((n, H, W), dtype=torch.int16, device=dev)
@@ -491,7 +500,7 @@ class ChunkDataset:
         blanks = blank < WRIST_BLANK_P, (blank >= WRIST_BLANK_P) & (blank < WRIST_BLANK_P + TOWER_BLANK_P)
         images = []
         for frames, crop, gone, edge, to_tensor in zip(
-                self.packed, crops, blanks, ((MASK_EDGE_P, MASK_EDGE_2PX_P), TOWER_EDGE), (mask_image_tensor, tower_image_tensor)):
+                self.packed, crops, blanks, ((MASK_EDGE_P, MASK_EDGE_2PX_P), TOWER_EDGE), (masks_tensor, tower_image_tensor)):
             mask, depth = (x.to(out) for x in frames.get(flat))
             H, W = mask.shape[1:]
             ch, cw = crop_hw(crop)
@@ -505,9 +514,11 @@ class ChunkDataset:
             k = torch.arange(B * To, device=out)[:, None, None]
             mask, depth = mask[k, rows, cols], depth[k, rows, cols].to(torch.int32)
             if jitter:
-                mask, depth = mask_noise(mask, depth, generator=generator if out == self.device else None, edge=edge)
+                mask, depth = mask_noise(mask, depth, generator=generator if out == self.device else None, edge=edge,
+                                         target=self.image_mode == "masks_cabinet")
                 mask[gone.repeat_interleave(To)] = 0
-            images.append(to_tensor(mask, depth).reshape(B, To, 3, ch, cw))
+            x = to_tensor(self.image_mode, mask, depth) if to_tensor is masks_tensor else to_tensor(mask, depth, self.image_mode)
+            images.append(x.reshape(B, To, 3, ch, cw))
         return Batch(tuple(images), lowdim, action)
 
 

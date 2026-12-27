@@ -185,11 +185,12 @@ class FlowMatchingPolicy(nn.Module):
         c = self.cfg
         self.encoder = ImageEncoder(pdata.IMAGE_MODES[c.image_mode], c.num_keypoints, c.image_features)
         # masks_two: the tower camera through an encoder of its own, and per camera whether it sees the cube
-        self.two = c.image_mode == "masks_two"
+        self.two = c.image_mode in pdata.TWO_CAMERAS
         self.encoder_tower = ImageEncoder(pdata.IMAGE_MODES[c.image_mode], c.num_keypoints, c.image_features) if self.two else None
         self.lowdim_norm = pdata.Normalizer(pdata.LOWDIM_DIM)
         self.action_norm = pdata.Normalizer(pdata.ACTION_DIM)
-        cond_dim = c.obs_horizon * ((2 * c.image_features + 2 if self.two else c.image_features) + pdata.LOWDIM_DIM)
+        self.things = 2 if c.image_mode == "masks_cabinet" else 1  # mask channels with a "sees it" flag: the box, the handle
+        cond_dim = c.obs_horizon * ((2 * c.image_features + 2 * self.things if self.two else c.image_features) + pdata.LOWDIM_DIM)
         self.unet = ConditionalUnet1D(pdata.ACTION_DIM, cond_dim, c)
 
     def condition(self, images: torch.Tensor, lowdim: torch.Tensor) -> torch.Tensor:
@@ -199,7 +200,7 @@ class FlowMatchingPolicy(nn.Module):
             B, To = images[0].shape[:2]
             parts = []
             for enc, im in zip((self.encoder, self.encoder_tower), images):
-                seen = (im[:, :, 0] > 0.5).flatten(2).any(-1, keepdim=True).float()  # channel 0: the cube's mask
+                seen = (im[:, :, : self.things] > 0.5).flatten(3).any(-1).float()  # channel 0: the cube's mask
                 parts += [enc(im.flatten(0, 1)).reshape(B, To, -1), 2 * seen - 1]
             return torch.cat([*parts, self.lowdim_norm(lowdim)], dim=-1).flatten(1)
         B, To = images.shape[:2]

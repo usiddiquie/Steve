@@ -125,7 +125,7 @@ def evaluate(policy: FlowMatchingPolicy, data: pdata.ChunkDataset, idx: torch.Te
 def main() -> int:
     torch.manual_seed(args.seed)
     dev = torch.device(args.device)
-    two = json.loads((args.data / "meta.json").read_text()).get("task") == "approach_pick_side"  # packed, unpacked by the CPU
+    two = json.loads((args.data / "meta.json").read_text()).get("task") in ("approach_pick_side", "open_door", "shelf_pick")  # packed, unpacked by the CPU
     data_dev = torch.device(args.data_device or ("cpu" if two else None) or data_device(len(list((args.data / "episodes").glob("seed_*.h5")))))
     torch.backends.cudnn.benchmark = True
     paths = sorted((args.data / "episodes").glob("seed_*.h5"))
@@ -133,14 +133,15 @@ def main() -> int:
     run = args.out / (args.name or datetime.now().strftime("%Y%m%d_%H%M%S"))
     run.mkdir(parents=True, exist_ok=args.resume)
     task = json.loads((args.data / "meta.json").read_text()).get("task", "pick_place")
-    d435i = task in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack")  # the real camera (128 x 96)
+    d435i = task in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack", "open_door", "shelf_pick")  # the real camera (128 x 96)
     crop = args.crop or ([88, 116] if d435i else [116])
     cfg = PolicyConfig(crop=crop[0] if len(crop) == 1 else tuple(crop),
                        color_jitter=args.jitter if args.jitter is not None else d435i,
                        min_depth_mm=round(wcam.D435I.min_depth * 1000) if d435i else 0, task=task,
                        image_mode={"approach_pick": "masks", "approach_stack": "masks_target",
-                                   "approach_pick_side": "masks_two"}.get(task, "rgbd"),
-                       crop_tower=(132, 236) if task == "approach_pick_side" else None)
+                                   "approach_pick_side": "masks_two", "open_door": "masks_cabinet",
+                                   "shelf_pick": "masks_cabinet"}.get(task, "rgbd"),
+                       crop_tower=(132, 236) if two else None)
 
     t0 = time.perf_counter()
     train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode)
