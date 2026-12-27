@@ -31,7 +31,7 @@ Safety (stops at once: the arm's trajectory cancelled, the base at zero):
 * before anything moves, the gap from the base's footprint to the table edge is measured in the wrist camera's depth
   (``table_gap.py``) and must be in ``--min-start-gap`` .. ``--max-start-gap`` (the demos started 0.90-1.10 m away),
   the table turned at most ``--max-start-yaw``. (2026-12-18: started 0.66 m away, the policy drove into the table.)
-* the base stops for good (the arm goes on) once the measured gap minus the distance driven (odometry), less what it
+* the base stops for good (the arm goes on) once the gap left (the measured edge line, the odometry's pose), less what it
   covers in ``--lead`` s at its current speed, is ``--stop-gap`` (with ``--cap``: its speed capped by the gap left
   instead, base_cap.py, and stopped for good ``base_cap.LOCK`` from it); the whole run stops at ``--hard-gap`` or after
   ``--max-drive``; it also stops for good when a laser scanner sees anything within ``--scan-stop`` ahead of the
@@ -43,7 +43,7 @@ Safety (stops at once: the arm's trajectory cancelled, the base at zero):
 (``zed_sender.Camera``; the image sensors' exposure fixed for the run, ``zed_exposure.py``;
 the wrist camera's colour exposure too) and its newest stereo image goes
 along with every frame; the start gap comes from its depth, measured by the server. While the base drives, the server's
-gap of the newest frame is compared with the start gap less the distance driven: more than ``GAP_DISAGREE`` apart, or
+gap of the newest frame is compared with the odometry's at that frame: more than ``GAP_DISAGREE`` apart, or
 closer than ``--hard-gap``, and the base stops for good.
 The real base's laser scanners also safety-stop it close to the table (the policy was trained to stop 22 cm short).
 Run it with someone at the E-stop and the teach pendant's speed slider low for the first runs.
@@ -110,6 +110,7 @@ SIDE_REACH, SIDE_HALF_WIDTH = 0.29, 0.35  # [m] the footprint, seen from the tab
 ZED_EXPOSURE, ZED_GAIN = 496, 102  # raw; on automatic the desk is overexposed and swallows the cube (2026-12-26)
 WRIST_EXPOSURE, WRIST_GAIN = 80, 64  # on automatic the dark carpet makes the desk and the cube's white side burn out
 GAP_DISAGREE = 0.10  # [m]
+TOO_FAR = 0.40  # [m] the base stopped for good farther than this from the table: the arm cannot reach, end the run
 RELEASE_UP = 0.08  # [m] --stack: done once the TCP is this far above where the gripper let go
 MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
 APPROACH_SPEED = np.array([0.25, 0.25, 0.5])  # [m/s, m/s, rad/s] Steve_il approach_pick_scene.APPROACH_SPEED
@@ -176,7 +177,7 @@ lock, send_lock = threading.Lock(), threading.Lock()
 latest = {}  # joints, images (with their arrival time), odom
 # shared with the ROS thread: the chunk the base follows, the base stopped for good, frames, an error to stop on
 S = {'cmd_log': [], 'drive_log': [], 'lock_t': None, 'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
-     'last_rgb': None, 'sock': None, 'goal': None, 'gap': None, 'lock_why': None, 'scan_T': None, 'scan_min': {},
+     'last_rgb': None, 'sock': None, 'goal': None, 'gap': None, 'edge': None, 'poses': {}, 'lock_why': None, 'scan_T': None, 'scan_min': {},
      'spin': True}
 sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
 
@@ -189,9 +190,10 @@ def on_joints(m):
 
 
 def on_odom(m):
-    t, pos = m.twist.twist, m.pose.pose.position
+    t, pos, r = m.twist.twist, m.pose.pose.position, m.pose.pose.orientation
+    yaw = 2 * float(np.arctan2(r.z, r.w))
     with lock:
-        latest['odom'] = (np.array([t.linear.x, t.linear.y, t.angular.z]), np.array([pos.x, pos.y]), time.monotonic())
+        latest['odom'] = (np.array([t.linear.x, t.linear.y, t.angular.z]), np.array([pos.x, pos.y]), time.monotonic(), yaw)
 
 
 def keep(key):
@@ -323,9 +325,28 @@ def lock_base(why):
             print(f'  base stopped for good: {why}', flush=True)
 
 
-def gap_left():
-    """[m] the measured start gap less the distance driven (odometry); None before the measurement."""
-    return None if S['gap'] is None else S['gap'] - driven()
+def pose():
+    """The base's pose (x, y, yaw) in the odometry's frame now; None without odometry."""
+    with lock:
+        odom = latest.get('odom')
+    return None if odom is None or len(odom) < 4 else (*odom[1], odom[3])
+
+
+def gap_left(at=None):
+    """[m] footprint to the measured edge line with the base at the odometry pose ``at`` (default: now); None before the
+    measurement."""
+    at = pose() if at is None else at
+    if S['gap'] is None or (S['edge'] is None or at is None) and not args.dry:
+        return None
+    if S['edge'] is None or at is None:
+        return S['gap']  # --dry without a base
+    dist, yaw, (x0, y0, a0) = S['edge']
+    dx, dy = at[0] - x0, at[1] - y0
+    x, y = np.cos(a0) * dx + np.sin(a0) * dy, -np.sin(a0) * dx + np.cos(a0) * dy  # in base_link at the measurement
+    if args.side:
+        x, y = -y, x  # x to the robot's right, as measured
+    turn = (at[2] - a0 + np.pi) % (2 * np.pi) - np.pi
+    return table_gap.gap_after(dist, yaw, (x, y, turn), REACH, HALF_WIDTH)
 
 
 def base_guard(now):
@@ -335,6 +356,8 @@ def base_guard(now):
     if args.dry or S['gap'] is None or not S['streaming']:
         return
     left = gap_left()
+    if left is None:
+        return fail('no odometry pose: the gap to the table is unknown')
     if left <= args.hard_gap:
         return fail(f'{left:.2f} m from the table (--hard-gap {args.hard_gap})')
     speed = 0.0 if odom is None else float(np.linalg.norm(odom[0][:2]))
@@ -409,6 +432,8 @@ def frame_tick():
             return fail('/odom stopped (is the base running?)')
         odom = (np.zeros(3), np.zeros(2), now)
     S['last_rgb'] = rgb[0]
+    if len(odom) > 3:
+        S['poses'][S['frame']] = (*odom[1], odom[3])  # for check_tower_gap
     image = img_to_np(rgb[0])
     if image.shape[1::-1] != IMAGE:
         image = cv2.resize(image, IMAGE, interpolation=cv2.INTER_AREA)
@@ -433,7 +458,7 @@ def frame_tick():
         if args.side:
             msg['tower_jpeg'].tofile(os.path.join(args.log, f'tower_{i:05d}.jpg'))
         np.savez(os.path.join(args.log, f'frame_{i:05d}.npz'), depth_mm=d, arm_q=msg['arm_q'], gripper_reading=g,
-                 odom=odom[0], odom_xy=odom[1], t=now)
+                 odom=odom[0], odom_xy=odom[1], odom_yaw=odom[3] if len(odom) > 3 else 0.0, t=now)
 
 
 node.create_timer(0.05, cmd_tick)
@@ -654,13 +679,21 @@ def tower_gaps(sock):
     return out
 
 
-def check_tower_gap(measured):
-    """The tower camera's gap while the base drives (a frame some 0.3 s old): it must agree with the odometry's."""
-    left = gap_left()
+def check_tower_gap(measured, frame):
+    """The tower camera's gap in ``frame`` (some 0.3 s old): it must agree with the odometry's of that moment."""
+    left = gap_left(S['poses'].get(frame))
     if left is None or S['base_locked'] or not np.isfinite(measured):
         return
     if measured <= args.hard_gap or abs(measured - left) > GAP_DISAGREE:
         lock_base(f'the tower camera measures {measured:.2f} m to the table, the odometry leaves {left:.2f} m')
+
+
+def stopped_too_far():
+    """Why the run is over although nothing failed: the base stopped for good out of the arm's reach; else None."""
+    left = gap_left()
+    if S['lock_why'] and left is not None and left > TOO_FAR:
+        return f'the base stopped {left:.2f} m from the table, out of reach ({S["lock_why"]})'
+    return None
 
 
 def main():
@@ -719,11 +752,12 @@ def main():
         bad = not (args.min_start_gap <= meas['gap'] <= args.max_start_gap) or abs(np.degrees(meas['yaw'])) > args.max_start_yaw
         if bad and not args.dry:
             sys.exit('start gap or yaw outside the demos\' range: not running')
+        at = pose()
+        # dist from the median gap, so that gap_left() starts at it
+        S['edge'] = None if at is None else (meas['gap'] + table_gap.front_reach(meas['yaw'], REACH, HALF_WIDTH), meas['yaw'], at)
         S['gap'] = meas['gap']
-        drive = min(args.max_drive, meas['gap'] - args.hard_gap)
         print(f'base: stops for good {args.stop_gap:.2f} m from the table (after ~{meas["gap"] - args.stop_gap:.2f} m), '
-              f'run stops at {args.hard_gap:.2f} m or {drive:.2f} m driven; twists x {args.speed_scale}', flush=True)
-        args.max_drive = drive
+              f'run stops at {args.hard_gap:.2f} m or {args.max_drive:.2f} m driven; twists x {args.speed_scale}', flush=True)
     end = time.monotonic() + 3  # both scanners must have reported (2026-12-19: lidar_2 had not yet: run failed)
     while time.monotonic() < end:
         with lock:
@@ -761,7 +795,7 @@ def main():
             if closed or want[0]:
                 twists = np.zeros_like(twists)  # the base stands still for the pick
             if args.side:
-                check_tower_gap(float(ans['tower_gap']))
+                check_tower_gap(float(ans['tower_gap']), int(ans['frames'][-1]))
             err = check(targets, twists, q_now)
             print(f'[{time.monotonic() - t0:5.1f} s] chunk {chunks} (frames {ans["frames"].tolist()}): '
                   f'{float(ans["ms"]):.0f} ms, cube {int(ans["cube_state"])} table {int(ans["table_state"])}, '
@@ -770,7 +804,7 @@ def main():
                   f'{f" ({raised} raised to the floor)" if raised else ""}, closed {want.astype(int).tolist()}',
                   flush=True)
             if args.side:
-                left = gap_left()
+                left = gap_left(S['poses'].get(int(ans['frames'][-1])))
                 print(f'          tower: cube {int(ans["tower_cube_state"])} table {int(ans["tower_table_state"])}, gap '
                       f'{float(ans["tower_gap"]):.2f} m (odometry {-1 if left is None else left:.2f} m)', flush=True)
             if args.log:
@@ -812,8 +846,8 @@ def main():
                         if grip_state['held']:
                             grip_state['z_open'] = tcp_z(joints()[0])
                         print(f'  gripper open (step {open_at} of the chunk)', flush=True)
-                if S['error']:
-                    return S['error']
+                if S['error'] or stopped_too_far():
+                    return S['error'] or stopped_too_far()
                 if driven() > args.max_drive:
                     return f'drove {driven():.2f} m (--max-drive {args.max_drive})'
                 if not args.stack:

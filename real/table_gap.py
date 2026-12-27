@@ -45,6 +45,15 @@ def front_reach(yaw: float, front_x: float = BASE_FRONT_X, half_width: float = B
     return front_x * float(np.cos(yaw)) + half_width * abs(float(np.sin(yaw)))
 
 
+def gap_after(dist: float, yaw: float, moved, front_x: float = BASE_FRONT_X,
+              half_width: float = BASE_HALF_WIDTH) -> float:
+    """[m] footprint to the edge line after the base moved: ``dist``, ``yaw`` as ``measure`` gave them at the start,
+    ``moved`` = (x, y [m], turn [rad]) since then, in the frame measured in. Driving along the table brings the base no
+    closer, turning moves the footprint's corner (2026-12-27: taking the distance driven off instead was 5 cm wrong)."""
+    x, y, turn = moved
+    return dist - (x * float(np.cos(yaw)) - y * float(np.sin(yaw))) - front_reach(yaw + turn, front_x, half_width)
+
+
 def measure(depth_m: np.ndarray, K: np.ndarray, T_cam: np.ndarray, table_z: float,
             front_x: float = BASE_FRONT_X, half_width: float = BASE_HALF_WIDTH) -> dict:
     """{'ok', 'gap' [m] footprint to the edge, 'yaw' [rad] of the edge line, 'dist' [m] base_link to the edge line,
