@@ -22,7 +22,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "real"))
 import table_gap  # noqa: E402  (shared with the robot, which has no steve_il)
 
-from ..collect.dataset import MASK_TABLE
+from ..collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET
 from ..envs.approach_pick_side_scene import SIDE_HALF_WIDTH, SIDE_REACH
 from ..robots import tower_camera as tcam
 from .scene_masks import BOX, CUBE, HANDLE, TABLE, SceneMasker
@@ -136,6 +136,9 @@ class TowerView:
         return out
 
 
+BOX_DEPTH = 0.144  # [m] the Corny box, away from the robot
+
+
 class CabinetView(TowerView):
     """The tower camera turned to the left, for open_door and shelf_pick: the box and the red handle, no table, no gap."""
 
@@ -152,5 +155,33 @@ class CabinetView(TowerView):
     def clean(self, labels: np.ndarray, depth_m: np.ndarray) -> np.ndarray:
         return labels
 
+    def where(self, both: np.ndarray) -> dict[str, np.ndarray]:
+        """``box`` and ``handle``: their centres in base_link [m] from one stereo frame (NaN: not found). For the check
+        before a run and the arm's limits during it."""
+        self.reset()
+        labels, depth, _ = self.step(both)
+        self.reset()
+        return locate(labels, depth)
+
     def gap_from_depth(self, depth_m: np.ndarray, every: int = 2) -> dict:
         return {"ok": False, "why": "the base stands still"}
+
+
+def locate(labels: np.ndarray, depth_mm: np.ndarray, cam=tcam.ZED_CABINET) -> dict[str, np.ndarray]:
+    """The centres in base_link of the box (its front face, seen from the robot's left side, plus half its depth) and of
+    the handle's bar, from the policy's tower image."""
+    v, u = np.mgrid[0:cam.height, 0:cam.width]
+    d = depth_mm / 1000.0
+    p = np.stack([(u - cam.cx) / cam.fx * d, (v - cam.cy) / cam.fy * d, d], -1) @ cam.mount_rotation().T
+    p = p + np.array(cam.mount_pos) + [TOWER_FOOT_X, 0, TOWER_FOOT_Z]
+    out = {}
+    for name, label in (("box", MASK_CUBE), ("handle", MASK_TARGET)):
+        q = p[(labels == label) & (depth_mm > 0)]
+        out[name] = np.full(3, np.nan)
+        if len(q) < 15:
+            continue
+        front = np.percentile(q[:, 1], 15)
+        q = q[np.abs(q[:, 1] - front) < 0.03]
+        z = (q[:, 2].min() + q[:, 2].max()) / 2
+        out[name] = np.array([np.median(q[:, 0]), front + (BOX_DEPTH / 2 if name == "box" else 0.0), z])
+    return out

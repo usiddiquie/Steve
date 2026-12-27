@@ -98,6 +98,9 @@ def serve_approach(conn: socket.socket, session) -> None:
                 m = session.tower.gap(decode_jpeg(msg["tower_jpeg"])[..., ::-1])
                 wire.send(conn, kind="gap", ok=m["ok"], why=m.get("why", ""),
                           **{k: np.float64(m.get(k, np.nan)) for k in ("gap", "yaw", "dist")})
+            elif kind == "where":  # open_door, shelf_pick, before a run: the box and the handle in base_link
+                m = session.tower.where(decode_jpeg(msg["tower_jpeg"])[..., ::-1])
+                wire.send(conn, kind="where", **m)
             elif kind == "act":
                 try:
                     ans = session.act()
