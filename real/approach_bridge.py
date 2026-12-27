@@ -37,7 +37,7 @@ Safety (stops at once: the arm's trajectory cancelled, the base at zero):
   ``--max-drive``; it also stops for good when a laser scanner sees anything within ``--scan-stop`` ahead of the
   footprint (the scanners are low: they see the table's legs, not its top);
 * the policy's twists are scaled by ``--speed-scale`` (direction kept) and held at most ``HOLD`` s after a chunk;
-* /odom, the scanners and the camera must keep coming;
+* /odom, the scanners and the camera must keep coming, and the base must follow /cmd_vel (``NOT_FOLLOWING``);
 * a server error or no answer within ``--server-timeout``; at most ``--max-time`` seconds; Ctrl-C.
 ``--side`` (approach_pick_side): the robot's right side goes to the table. The tower's ZED 2i is read here
 (``zed_sender.Camera``; the image sensors' exposure fixed for the run, ``zed_exposure.py``;
@@ -110,6 +110,7 @@ SIDE_REACH, SIDE_HALF_WIDTH = 0.29, 0.35  # [m] the footprint, seen from the tab
 ZED_EXPOSURE, ZED_GAIN = 496, 102  # raw; on automatic the desk is overexposed and swallows the cube (2026-12-26)
 WRIST_EXPOSURE, WRIST_GAIN = 80, 64  # on automatic the dark carpet makes the desk and the cube's white side burn out
 GAP_DISAGREE = 0.10  # [m]
+NOT_FOLLOWING = 0.15  # [m] sent to the base while it has not moved (2026-12-27: after an E-stop it got no /cmd_vel at all)
 TOO_FAR = 0.40  # [m] the base stopped for good farther than this from the table: the arm cannot reach, end the run
 RELEASE_UP = 0.08  # [m] --stack: done once the TCP is this far above where the gripper let go
 MAX_STEP = 0.2  # [rad] per joint and 0.1 s (the demos' targets: 0.08 at the 99th percentile, at most 0.15)
@@ -177,7 +178,7 @@ lock, send_lock = threading.Lock(), threading.Lock()
 latest = {}  # joints, images (with their arrival time), odom
 # shared with the ROS thread: the chunk the base follows, the base stopped for good, frames, an error to stop on
 S = {'cmd_log': [], 'drive_log': [], 'lock_t': None, 'chunk': None, 'base_locked': False, 'streaming': False, 'frame': 0, 'error': None, 'odom_start': None,
-     'last_rgb': None, 'sock': None, 'goal': None, 'gap': None, 'edge': None, 'poses': {}, 'lock_why': None, 'scan_T': None, 'scan_min': {},
+     'last_rgb': None, 'sock': None, 'goal': None, 'gap': None, 'edge': None, 'poses': {}, 'sent': 0.0, 'lock_why': None, 'scan_T': None, 'scan_min': {},
      'spin': True}
 sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
 
@@ -407,6 +408,9 @@ def cmd_tick():
             v = CAP(v, -1.0 if left is None else left - args.stop_gap)  # no measurement: no driving
         publish_twist(v)
         if S['streaming']:
+            S['sent'] += 0.05 * float(np.hypot(v[0], v[1]))
+            if S['sent'] > NOT_FOLLOWING and driven() < 0.02:
+                fail(f'the base does not follow: {S["sent"]:.2f} m commanded, {driven():.2f} m driven')
             with lock:
                 odom = latest.get('odom')
             S['cmd_log'].append((now, *v, *(odom[0][:3] if odom is not None else (np.nan,) * 3), driven()))
