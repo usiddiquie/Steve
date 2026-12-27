@@ -54,6 +54,10 @@ parser.add_argument("--samples", type=int, default=1,
 parser.add_argument("--cube-threshold", type=float, default=None,
                     help="Grounding DINO score the cube needs (default scene_masks.CUBE's); on the bright table of "
                     "2026-12-19 the cube scored 0.41-0.50 at 1 m, the background ~0.3")
+parser.add_argument("--cube-prompt", default=None,
+                    help="what the detector looks for as the cube in the wrist camera (default scene_masks.CUBE's); "
+                    "2026-12-27, the wrist camera at a fixed exposure: 'a green and white cube.' 0.59 at 1 m and the "
+                    "whole cube, 'a green cube.' 0.42 and at times only its green top")
 parser.add_argument("--target-threshold", type=float, default=None,
                     help="approach_stack: the same for the red cube (default scene_masks.TARGET's); 2026-12-19: "
                     "0.42-0.48 at 1 m")
@@ -138,6 +142,8 @@ def main() -> None:
         from steve_il.policy.serve import ApproachSession
 
         cube = CUBE if args.cube_threshold is None else dataclasses.replace(CUBE, box_threshold=args.cube_threshold)
+        if args.cube_prompt is not None:
+            cube = dataclasses.replace(cube, prompt=args.cube_prompt)
         print(f"cube: {cube.prompt!r}, score >= {cube.box_threshold}", flush=True)
         target = None
         if cfg.image_mode == "masks_target":
