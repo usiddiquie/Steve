@@ -180,7 +180,8 @@ class FakeTower:
     def reset(self):
         self.resets += 1
 
-    def track(self, both):
+    def track(self, both, cube=None):
+        self.cube = cube
         return int(both[0, 0, 0]), {"cube": 2, "table": 1}
 
     def finish(self, i):
@@ -234,6 +235,25 @@ class TestTwoCameras(unittest.TestCase):
         out, _, ok = serve.table_at_height(labels, np.full((H, W), 1700, np.uint16), LOOK_DOWN, 0.7)  # all floor
         self.assertFalse(ok)
         self.assertTrue((out[5:] == 0).all() and (out[:5] == MASK_CUBE).all())
+
+    def test_cube_from_the_wrist_for_the_tower(self):
+        from steve_il.perception import tower_view as tv
+
+        cam = serve.wcam.D435I
+        T = np.array(LOOK_DOWN, float)
+        T[:3, 3] = [0.2, -1.4, 1.5]
+        want = np.array([0.24, -1.45, 0.7 + serve.CUBE_HALF])
+        p = T[:3, :3].T @ (want - T[:3, 3])
+        u, v = int(round(cam.cx + cam.fx * p[0] / p[2])), int(round(cam.cy + cam.fy * p[1] / p[2]))
+        labels = np.zeros((H, W), np.uint8)
+        labels[v - 2:v + 3, u - 2:u + 3] = MASK_CUBE
+        got = serve.cube_on_table(labels, T, 0.7)
+        self.assertLess(np.abs(got - want).max(), 0.005)
+        labels[:3, u] = MASK_CUBE  # cut off by the image's edge
+        self.assertIsNone(serve.cube_on_table(labels, T, 0.7))
+        x0, y0, x1, y1 = tv.cube_box(want)
+        self.assertTrue(20 < x1 - x0 < 60 and 20 < y1 - y0 < 60)
+        self.assertIsNone(tv.cube_box([3.0, -1.4, 0.7]))
 
     def test_needs_the_tower(self):
         policy = FakePolicy()

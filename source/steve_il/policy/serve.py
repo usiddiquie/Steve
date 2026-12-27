@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from steve_il.collect.dataset import MASK_TABLE
+from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE
 from steve_il.envs import approach_pick_scene as aps
 from steve_il.robots import base_limits as lim
 from steve_il.robots import gripper as grip
@@ -72,6 +72,23 @@ def table_at_height(labels: np.ndarray, depth_mm: np.ndarray, cam_T: np.ndarray,
     out[off] = 0
     depth[known & (np.abs(z - table_z) > TABLE_DEPTH_BAND)] = 0
     return out, depth, True
+
+
+CUBE_HALF = 0.025  # [m]
+OPEN_MAX = 0.1  # [rad] gripper reading: open, so the cube (if tracked) stands on the table
+
+
+def cube_on_table(labels: np.ndarray, cam_T: np.ndarray, table_z: float, cam=wcam.D435I) -> np.ndarray | None:
+    """The cube's centre [3] in base_link from the wrist camera's labels [h, w], the cube standing on the table; None if
+    it is not wholly in view (or tiny)."""
+    v, u = np.nonzero(labels == MASK_CUBE)
+    if len(u) < 10 or u.min() == 0 or v.min() == 0 or u.max() == cam.width - 1 or v.max() == cam.height - 1:
+        return None
+    T = np.asarray(cam_T, np.float64)
+    ray = T[:3, :3] @ [(u.mean() - cam.cx) / cam.fx, (v.mean() - cam.cy) / cam.fy, 1.0]
+    if ray[2] > -0.1:
+        return None
+    return T[:3, 3] + ray * (table_z + CUBE_HALF - T[2, 3]) / ray[2]
 
 
 def decode_jpeg(data: np.ndarray) -> np.ndarray:
@@ -143,7 +160,10 @@ class ApproachSession:
         t0 = time.perf_counter()
         _, f.labels, f.states = self.masker.step(self.decode(f.jpeg))
         if self.two:
-            f.tower, f.tower_states = self.tower.track(self.decode(f.tower_jpeg)[..., ::-1])  # RGB -> BGR
+            cube = None  # for the tower camera's tracker, should its detector not find it (white side, white desk)
+            if f.states["cube"] and f.gripper_reading < OPEN_MAX:
+                cube = cube_on_table(f.labels, f.cam_T, self.tower.table_z)
+            f.tower, f.tower_states = self.tower.track(self.decode(f.tower_jpeg)[..., ::-1], cube)  # RGB -> BGR
             f.tower_jpeg = None
             f.labels, f.depth_mm, on_table = table_at_height(f.labels, f.depth_mm, f.cam_T, self.tower.table_z)
             if not on_table:

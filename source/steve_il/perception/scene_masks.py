@@ -68,14 +68,19 @@ class SceneMasker:
         for t, _ in self.trackers.values():
             t.reset()
 
-    def step(self, rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
-        """uint8 RGB [H, W, 3] -> (labels at full resolution, labels at ``size``, tracker states)."""
+    def step(self, rgb: np.ndarray, hints: dict[str, list[float]] | None = None,
+             ) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+        """uint8 RGB [H, W, 3] -> (labels at full resolution, labels at ``size``, tracker states). ``hints``: tracker
+        -> the box (x0, y0, x1, y1) where its object must be, from elsewhere; used while the detector does not find it."""
         trackers = {k: t for k, (t, _) in self.trackers.items()}
         searching = [k for k, t in trackers.items() if t.searching]
         detections = {}
         if searching:
             found = self.detector([rgb] * len(searching), prompts=[trackers[k].cfg.prompt for k in searching])
             detections = dict(zip(searching, found))
+            for k in searching:
+                if k in (hints or {}) and not trackers[k].will_segment(detections[k], rgb.shape):
+                    detections[k] = (1.0, list(hints[k]))
         encoded = None
         if any(t.will_segment(detections.get(k), rgb.shape) for k, t in trackers.items()):
             encoded = self.segmenter.encode([rgb])[0]  # once for all trackers

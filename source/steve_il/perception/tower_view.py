@@ -56,6 +56,21 @@ def _front_from_camera() -> np.ndarray:
 
 
 FRONT_FROM_CAMERA = _front_from_camera()
+VIEW_CAM = tcam.cropped(tcam.ZED_LEFT, *tcam.VIEW)  # the images SAM 2 gets
+CUBE_HALF = 0.025  # [m]
+CORNERS = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+BOX_MARGIN = 4  # [px] around the cube's box in VIEW_CAM (the two cameras agree to 1 cm; 25 px cube at the start)
+
+
+def cube_box(centre) -> list[float] | None:
+    """The box (x0, y0, x1, y1) in ``VIEW_CAM`` of the cube with its centre at this base_link point; None if it is not
+    wholly in view."""
+    c = np.asarray(centre, float) - [TOWER_FOOT_X, 0, TOWER_FOOT_Z]
+    p = np.array([VIEW_CAM.project(c + CUBE_HALF * np.array(s)) for s in CORNERS])
+    if p[:, 2].min() < 0.2:
+        return None
+    x0, y0, x1, y1 = *(p[:, :2].min(0) - BOX_MARGIN), *(p[:, :2].max(0) + BOX_MARGIN)
+    return [x0, y0, x1, y1] if x0 >= 0 and y0 >= 0 and x1 < VIEW_CAM.width and y1 < VIEW_CAM.height else None
 
 
 class TowerView:
@@ -76,11 +91,13 @@ class TowerView:
     def reset(self) -> None:
         self.masker.reset()
 
-    def track(self, both: np.ndarray) -> tuple[tuple, dict]:
-        """The masks only (every frame, in order): what ``finish`` needs, and the tracker states."""
+    def track(self, both: np.ndarray, cube=None) -> tuple[tuple, dict]:
+        """The masks only (every frame, in order): what ``finish`` needs, and the tracker states. ``cube``: its centre in
+        base_link as the wrist camera sees it, or None: where to look if the detector does not find it."""
         left, right = self.rectifier(both)
         x, y, w, h = tcam.VIEW
-        _, labels, states = self.masker.step(left[y:y + h, x:x + w, ::-1].copy())
+        box = None if cube is None else cube_box(cube)
+        _, labels, states = self.masker.step(left[y:y + h, x:x + w, ::-1].copy(), None if box is None else {"cube": box})
         return (left, right, labels), states
 
     def finish(self, tracked: tuple) -> tuple[np.ndarray, np.ndarray, dict]:
