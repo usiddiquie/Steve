@@ -111,7 +111,7 @@ def serve_approach(conn: socket.socket, session) -> None:
                       f"red {int(ans['target_state'])}, "
                       f"twist {np.round(ans['twist'][0], 3).tolist()}, closed {ans['closed'].astype(int).tolist()}, "
                       f"{int(ans['skipped'])} frames skipped so far"
-                      + (f"; tower: cube {int(ans['tower_cube_state'])} table {int(ans['tower_table_state'])}, gap "
+                      + (f"; tower: red {int(ans['tower_target_state'])}, cube {int(ans['tower_cube_state'])} table {int(ans['tower_table_state'])}, gap "
                          f"{float(ans['tower_gap']):.2f} m" if "tower_gap" in ans else ""), flush=True)
             else:
                 raise ValueError(f"unknown message kind {kind!r}")
@@ -123,19 +123,34 @@ def main() -> None:
     ckpt = torch.load(args.run / f"ckpt_{args.ckpt:06d}.pt", map_location=dev, weights_only=True)
     policy = FlowMatchingPolicy.from_checkpoint(ckpt).to(dev).eval()
     cfg = policy.cfg
-    if cfg.task not in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack"):
+    if cfg.task not in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack", "open_door", "shelf_pick"):
         raise SystemExit(f"{args.run}: a {cfg.task} policy")
     gen = torch.Generator(device=dev).manual_seed(args.seed)
     print(f"policy {args.run.name} step {args.ckpt}: {cfg.task}, {cfg.image_mode}, crop {cfg.crop}, obs "
           f"{cfg.obs_horizon}, executes {cfg.n_action_steps} of {cfg.horizon}", flush=True)
     h, w = pdata.crop_hw(cfg.crop)  # warm-up (the first call takes ~1 s)
     blank = torch.zeros(1, cfg.obs_horizon, pdata.IMAGE_MODES[cfg.image_mode], h, w, device=dev)
-    if cfg.image_mode == "masks_two":
+    if cfg.image_mode in pdata.TWO_CAMERAS:
         blank = (blank, torch.zeros(1, cfg.obs_horizon, 3, *pdata.crop_hw(cfg.crop_tower), device=dev))
     policy.sample(blank,
                   torch.zeros(1, cfg.obs_horizon, pdata.LOWDIM_DIM, device=dev), generator=gen)
     session = None
-    if cfg.task in ("approach_pick", "approach_pick_side", "approach_stack"):
+    if cfg.image_mode == "masks_cabinet":
+        import dataclasses
+
+        from steve_il.perception.scene_masks import BOX, HANDLE, SceneMasker
+        from steve_il.perception.tower_view import CabinetView
+        from steve_il.policy.serve import ApproachSession
+
+        over = {k: v for k, v in (("prompt", args.cube_prompt), ("box_threshold", args.cube_threshold)) if v is not None}
+        masker = SceneMasker.load(str(dev), cube=dataclasses.replace(BOX, **over), table=None, target=HANDLE)
+        tower = CabinetView.load(masker.detector, masker.segmenter)
+        for _ in range(3):  # the first depth images are slow
+            tower.stereo(*tower.rectifier(np.zeros((720, 2560, 3), np.uint8)))
+        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples,
+                                  tower=tower)
+        print("Grounding DINO + SAM 2 loaded: box and red handle, both cameras", flush=True)
+    elif cfg.task in ("approach_pick", "approach_pick_side", "approach_stack"):
         import dataclasses
 
         from steve_il.perception.scene_masks import CUBE, TARGET, SceneMasker

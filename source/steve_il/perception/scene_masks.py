@@ -26,6 +26,10 @@ CUBE = TrackerConfig(prompt="a green cube.", max_area_frac=0.3, min_area=10)
 TABLE = TrackerConfig(prompt="a white table.", box_threshold=0.35, max_area_frac=1.01, min_area=400)
 # the red cube (approach_stack): as the green one. Not tried on real images yet (no red cube on 2026-12-15)
 TARGET = TrackerConfig(prompt="a red cube.", max_area_frac=0.3, min_area=10)
+# the cabinet (open_door, shelf_pick): on the ZED's pictures of 2026-12-27 the box on the shelf 0.61-0.68, the handle
+# 0.47-0.48 (three exposures). The wrist camera sees both much larger (box up to ~25 %)
+BOX = TrackerConfig(prompt="a small yellow box.", box_threshold=0.42, max_area_frac=0.4, min_area=30)
+HANDLE = TrackerConfig(prompt="a red handle.", box_threshold=0.40, max_area_frac=0.15, min_area=30)
 SAME_OBJECT = 0.5  # the red cube's mask overlapping the green one's by more than this fraction of it: the same cube
 
 
@@ -47,14 +51,14 @@ def downscale_labels(labels: np.ndarray, size: tuple[int, int] = POLICY_SIZE) ->
 class SceneMasker:
     """``reset`` at the start of an episode, then ``step(rgb)`` on every frame (10 Hz), in order."""
 
-    def __init__(self, detector, segmenter, cube: TrackerConfig = CUBE, table: TrackerConfig = TABLE,
+    def __init__(self, detector, segmenter, cube: TrackerConfig = CUBE, table: TrackerConfig | None = TABLE,
                  size: tuple[int, int] = POLICY_SIZE, target: TrackerConfig | None = None):
         self.detector, self.segmenter, self.size = detector, segmenter, size
         self.cube = ObjectTracker(PromptedDetector(detector, cube.prompt), segmenter, cube)
-        self.table = ObjectTracker(PromptedDetector(detector, table.prompt), segmenter, table)
+        self.table = ObjectTracker(PromptedDetector(detector, table.prompt), segmenter, table) if table else None
         self.target = ObjectTracker(PromptedDetector(detector, target.prompt), segmenter, target) if target else None
         # drawn in this order: later ones in front
-        self.trackers = {"table": (self.table, MASK_TABLE)}
+        self.trackers = {"table": (self.table, MASK_TABLE)} if self.table is not None else {}
         if self.target is not None:
             self.trackers["target"] = (self.target, MASK_TARGET)
         self.trackers["cube"] = (self.cube, MASK_CUBE)

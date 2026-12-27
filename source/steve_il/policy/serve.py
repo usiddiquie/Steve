@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE
+from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET
 from steve_il.envs import approach_pick_scene as aps
 from steve_il.robots import base_limits as lim
 from steve_il.robots import gripper as grip
@@ -123,7 +123,8 @@ class ApproachSession:
     def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
                  flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True, samples: int = 1,
                  tower=None):
-        self.two = policy.cfg.image_mode == "masks_two"
+        self.two = policy.cfg.image_mode in pdata.TWO_CAMERAS
+        self.cabinet = policy.cfg.image_mode == "masks_cabinet"  # box and handle, no table, the base stands still
         if self.two != (tower is not None):
             raise ValueError(f"a {policy.cfg.image_mode} policy {'needs a' if self.two else 'has no'} tower camera")
         self.tower = tower
@@ -161,11 +162,13 @@ class ApproachSession:
         _, f.labels, f.states = self.masker.step(self.decode(f.jpeg))
         if self.two:
             cube = None  # for the tower camera's tracker, should its detector not find it (white side, white desk)
-            if f.states["cube"] and f.gripper_reading < OPEN_MAX:
+            if not self.cabinet and f.states["cube"] and f.gripper_reading < OPEN_MAX:
                 cube = cube_on_table(f.labels, f.cam_T, self.tower.table_z)
             f.tower, f.tower_states = self.tower.track(self.decode(f.tower_jpeg)[..., ::-1], cube)  # RGB -> BGR
             f.tower_jpeg = None
-            f.labels, f.depth_mm, on_table = table_at_height(f.labels, f.depth_mm, f.cam_T, self.tower.table_z)
+            on_table = True
+            if not self.cabinet:
+                f.labels, f.depth_mm, on_table = table_at_height(f.labels, f.depth_mm, f.cam_T, self.tower.table_z)
             if not on_table:
                 self.masker.table.reset()  # search again
                 f.states = {**f.states, "table": 0}
@@ -187,7 +190,7 @@ class ApproachSession:
             depth = torch.where(depth < cfg.min_depth_mm, torch.zeros_like(depth), depth)
         mask, depth = pdata.center_crop(mask, cfg.crop, h_axis=-2), pdata.center_crop(depth, cfg.crop, h_axis=-2)
         if self.fill_holes:  # the D435i's stereo shadow along the gripper (pdata.fill_depth_holes)
-            depth = pdata.fill_depth_holes(mask, depth)
+            depth = pdata.fill_depth_holes(mask, depth, labels=(MASK_CUBE, MASK_TARGET) if self.cabinet else (MASK_TABLE,))
         images = pdata.masks_tensor(cfg.image_mode, mask, depth)[None]
         if self.two:
             for f in frames:
@@ -196,7 +199,7 @@ class ApproachSession:
             mask, depth = (torch.as_tensor(np.stack([f.tower_seen[k] for f in frames]).astype(np.int32), device=self.dev)
                            for k in (0, 1))
             mask, depth = (pdata.center_crop(x, cfg.crop_tower, h_axis=-2) for x in (mask, depth))
-            images = (images, pdata.tower_image_tensor(mask, depth)[None])
+            images = (images, pdata.tower_image_tensor(mask, depth, cfg.image_mode)[None])
         arm_q = np.stack([f.arm_q for f in frames]).astype(np.float32)
         finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)
         low = pdata.lowdim_obs(arm_q, finger, np.zeros((len(frames), 3), np.float32),
@@ -226,11 +229,12 @@ class ApproachSession:
                      "tower_labels": np.stack([f.tower_seen[0] for f in frames]),
                      "tower_depth_mm": np.stack([f.tower_seen[1] for f in frames]),
                      "tower_cube_state": np.int64(last.tower_states["cube"]),
-                     "tower_table_state": np.int64(last.tower_states["table"])}
+                     "tower_table_state": np.int64(last.tower_states.get("table", -1)),
+                     "tower_target_state": np.int64(last.tower_states.get("target", -1))}
         return {**extra, "arm": chunk[:, pdata.ARM].astype(np.float64), "closed": chunk[:, pdata.GRIPPER] > 0.5,
                 "twist": base_twist(chunk[:, pdata.BASE]), "frames": np.array([f.index for f in frames]),
                 "labels": np.stack([f.labels for f in frames]),
-                "cube_state": np.int64(last.states["cube"]), "table_state": np.int64(last.states["table"]),
+                "cube_state": np.int64(last.states["cube"]), "table_state": np.int64(last.states.get("table", -1)),
                 "target_state": np.int64(last.states.get("target", -1)),
                 "skipped": np.int64(self.skipped), "mask_ms": np.float64(self.mask_ms),
                 "ms": np.float64((time.perf_counter() - t0) * 1000)}

@@ -255,6 +255,47 @@ class TestTwoCameras(unittest.TestCase):
         self.assertTrue(20 < x1 - x0 < 60 and 20 < y1 - y0 < 60)
         self.assertIsNone(tv.cube_box([3.0, -1.4, 0.7]))
 
+    def test_a_cabinet_session(self):
+        """masks_cabinet: the box and the handle reach the policy from both cameras; no table, no gap."""
+        from steve_il.collect.dataset import MASK_TARGET
+        from steve_il.policy import data as pdata
+
+        policy = FakePolicy()
+        policy.cfg.image_mode, policy.cfg.crop, policy.cfg.crop_tower = "masks_cabinet", (88, 116), (132, 236)
+        wrist, tower = np.zeros((H, W), np.uint8), np.zeros((144, 256), np.uint8)
+        wrist[40:50, 60:70], wrist[20:60, 30:33] = MASK_CUBE, MASK_TARGET
+        tower[60:80, 100:110], tower[40:70, 130] = MASK_CUBE, MASK_TARGET
+
+        class Masker:
+            def reset(self):
+                pass
+
+            def step(self, rgb, hints=None):
+                return None, wrist, {"cube": 2, "target": 2}
+
+        class Tower:
+            table_z = None
+
+            def reset(self):
+                pass
+
+            def track(self, both, cube=None):
+                return (), {"cube": 2, "target": 1}
+
+            def finish(self, tracked):
+                return tower, np.full(tower.shape, 1500, np.uint16), {"ok": False}
+
+        s = serve.ApproachSession(policy, Masker(), "cpu", decode=lambda x: np.zeros((4, 4, 3), np.uint8), tower=Tower())
+        s.add_frame(dict(index=0, depth_mm=np.full((H, W), 600, np.uint16), arm_q=np.zeros(6), gripper_reading=0.0,
+                         odom=np.zeros(3), jpeg=0, tower_jpeg=0, cam_T=np.eye(4)))
+        s.mask_newest()
+        (w, t), _, _ = s.observation()
+        self.assertEqual((w.shape[1:], t.shape[1:]), ((2, 3, 88, 116), (2, 3, 132, 236)))
+        self.assertEqual([int(x) for x in w[0, 1, :2].sum((1, 2))], [100, 120])
+        self.assertEqual([int(x) for x in t[0, 1, :2].sum((1, 2))], [200, 30])
+        self.assertAlmostEqual(float(t[0, 1, 2].max()), 0.5, places=5)
+        self.assertEqual(pdata.IMAGE_MODES["masks_cabinet"], w.shape[2])
+
     def test_needs_the_tower(self):
         policy = FakePolicy()
         policy.cfg.image_mode = "masks_two"

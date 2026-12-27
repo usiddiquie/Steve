@@ -25,7 +25,7 @@ import table_gap  # noqa: E402  (shared with the robot, which has no steve_il)
 from ..collect.dataset import MASK_TABLE
 from ..envs.approach_pick_side_scene import SIDE_HALF_WIDTH, SIDE_REACH
 from ..robots import tower_camera as tcam
-from .scene_masks import CUBE, TABLE, SceneMasker
+from .scene_masks import BOX, CUBE, HANDLE, TABLE, SceneMasker
 
 SIZE = (tcam.WIDTH, tcam.HEIGHT)
 TABLE_BAND = 0.05  # [m] table labels at most this far from the table top's height
@@ -76,6 +76,8 @@ def cube_box(centre) -> list[float] | None:
 class TowerView:
     """``reset`` at the start of a run, then ``step`` on every frame, in order."""
 
+    VIEW = tcam.VIEW  # the part of the rectified left image the policy sees
+
     def __init__(self, rectifier, stereo, masker: SceneMasker, table_z: float):
         self.rectifier, self.stereo, self.masker, self.table_z = rectifier, stereo, masker, table_z
 
@@ -95,7 +97,7 @@ class TowerView:
         """The masks only (every frame, in order): what ``finish`` needs, and the tracker states. ``cube``: its centre in
         base_link as the wrist camera sees it, or None: where to look if the detector does not find it."""
         left, right = self.rectifier(both)
-        x, y, w, h = tcam.VIEW
+        x, y, w, h = self.VIEW
         box = None if cube is None else cube_box(cube)
         _, labels, states = self.masker.step(left[y:y + h, x:x + w, ::-1].copy(), None if box is None else {"cube": box})
         return (left, right, labels), states
@@ -104,7 +106,7 @@ class TowerView:
         """The depth (the slow part, only for the frames the policy looks at) -> labels, depth [mm], ``gap``."""
         left, right, labels = tracked
         depth = self.stereo(left, right)
-        x, y, w, h = tcam.VIEW
+        x, y, w, h = self.VIEW
         k = w // tcam.WIDTH
         small = depth[y:y + h, x:x + w][k // 2::k, k // 2::k]  # the middle pixel of each 3 x 3, as the renderer samples
         return (self.clean(labels, small), np.clip(small * 1000, 0, 65534).round().astype(np.uint16),
@@ -132,3 +134,23 @@ class TowerView:
         out = labels.copy()
         out[(labels == MASK_TABLE) & off] = 0
         return out
+
+
+class CabinetView(TowerView):
+    """The tower camera turned to the left, for open_door and shelf_pick: the box and the red handle, no table, no gap."""
+
+    VIEW = tcam.LEFT_VIEW
+
+    @classmethod
+    def load(cls, detector, segmenter, scale: float = 0.5) -> CabinetView:
+        from .zed_depth import Rectifier, StereoDepth
+
+        rect = Rectifier()
+        return cls(rect, StereoDepth(rect, scale=scale),
+                   SceneMasker(detector, segmenter, cube=BOX, table=None, target=HANDLE, size=SIZE), None)
+
+    def clean(self, labels: np.ndarray, depth_m: np.ndarray) -> np.ndarray:
+        return labels
+
+    def gap_from_depth(self, depth_m: np.ndarray, every: int = 2) -> dict:
+        return {"ok": False, "why": "the base stands still"}
