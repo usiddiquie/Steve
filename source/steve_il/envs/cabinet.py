@@ -39,7 +39,8 @@ HANDLE_WIDTH = 0.012  # [m] of the bar along x (ZED)
 HANDLE_INSET = 0.03  # [m] the bar's middle from the door's outer edge (ZED)
 
 DOOR_MASS = 5.3  # [kg] chipboard, 0.6 x 0.7 x 0.018 m at 700 kg/m3
-DOOR_FRICTION = 8.0  # [N] GUESS until the user has measured the force with a scale
+# Measured by the user on 2026-12-27 with a scale on the handle: about 450 g until the door starts to move, then 300-odd
+DOOR_STATIC_FRICTION, DOOR_FRICTION = 4.4, 3.4  # [N] to start the door, to keep it sliding (for the joint's actuator)
 
 INNER = WIDTH / 2 - BOARD  # x of the side panels' inner faces
 RED, STEEL, WOOD = "0.7 0.05 0.04 1", "0.6 0.6 0.62 1", "0.80 0.72 0.58 1"
@@ -116,7 +117,7 @@ def urdf() -> str:
         lo, hi = (-TRAVEL, 0.0) if right else (0.0, TRAVEL)
         out.append(f'  <joint name="{side}_door_joint" type="prismatic">\n    <parent link="cabinet"/><child link="{side}_door"/>\n'
                    f'    <origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="1 0 0"/>\n    <limit lower="{lo}" upper="{hi}" effort="200" velocity="2"/>\n'
-                   f'  </joint>\n')  # no friction here: PhysX does not take the URDF's as newtons; DOOR_FRICTION goes into the actuator
+                   f'  </joint>\n')  # no friction here: PhysX does not take the URDF's as newtons; the actuator gets it
     return "".join(out) + "</robot>\n"
 
 
