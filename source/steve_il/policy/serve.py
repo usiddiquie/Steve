@@ -134,7 +134,9 @@ class ApproachSession:
         self.samples = samples  # chunks sampled per act; the one that carries on the last runs (rollout.pick_sample)
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, reference=None) -> None:
+        """``reference``: what ``where`` measured before the run, for a policy that is told (``PolicyConfig.reference``)."""
+        self.reference = None if reference is None else np.asarray(reference, np.float32)
         self.masker.reset()
         if self.two:
             self.tower.reset()
@@ -204,6 +206,10 @@ class ApproachSession:
         finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)
         low = pdata.lowdim_obs(arm_q, finger, np.zeros((len(frames), 3), np.float32),
                                np.stack([f.odom for f in frames]).astype(np.float32))
+        if cfg.reference:
+            if self.reference is None or self.reference.shape != (pdata.REFERENCE,) or not np.isfinite(self.reference).all():
+                raise RuntimeError("this policy needs the measured start position (reference)")
+            low = np.concatenate([low, np.tile(self.reference, (len(low), 1))], axis=1)
         return images, torch.as_tensor(low, device=self.dev)[None], frames
 
     def act(self) -> dict:

@@ -89,7 +89,7 @@ def serve_approach(conn: socket.socket, session) -> None:
         for msg in batch:
             kind = str(msg["kind"])
             if kind == "reset":
-                session.reset()
+                session.reset(msg.get("reference"))
                 wire.send(conn, kind="ready")
                 print("reset", flush=True)
             elif kind == "frame":
@@ -136,7 +136,7 @@ def main() -> None:
     if cfg.image_mode in pdata.TWO_CAMERAS:
         blank = (blank, torch.zeros(1, cfg.obs_horizon, 3, *pdata.crop_hw(cfg.crop_tower), device=dev))
     policy.sample(blank,
-                  torch.zeros(1, cfg.obs_horizon, pdata.LOWDIM_DIM, device=dev), generator=gen)
+                  torch.zeros(1, cfg.obs_horizon, policy.lowdim_dim, device=dev), generator=gen)
     session = None
     if cfg.image_mode == "masks_cabinet":
         import dataclasses

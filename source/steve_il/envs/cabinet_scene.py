@@ -47,6 +47,8 @@ class CabinetScenario:
     arm_start: tuple[float, ...]
     door: float  # [m] the right door's joint
     box_xy_yaw: tuple[float, float, float]  # the box's centre and heading
+    start_closed: bool = False  # the gripper is closed from the start (beside the handle: opening, it would grab the bar)
+    disturb_seed: int = 0  # of the arm's disturbance in a demonstration (cabinet_expert.Disturbance; 0: none)
 
     def box_pose(self) -> np.ndarray:
         x, y, yaw = self.box_xy_yaw
@@ -55,6 +57,16 @@ class CabinetScenario:
     def cube_prim(self) -> Prim:
         """The box, under the name the pipeline uses for the thing to pick."""
         return Prim("corny_box", "box", BOX_SIZE, self.box_pose())
+
+
+def reference(task: str, base_start, box_xy) -> np.ndarray:
+    """What the policy is told at the start (``policy.data.REFERENCE``), from the true poses: x and y in base_link of the
+    point of the closed door's face behind the handle (``open_door``) or of the box's centre (``shelf_pick``), and the
+    heading of the cabinet's front in base_link. On the robot ``perception.tower_view.CabinetView.where`` measures them."""
+    x, y = (cab.handle_x(True), 0.0) if task == "open_door" else box_xy[:2]
+    bx, by, yaw = base_start
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([c * (x - bx) + s * (y - by), -s * (x - bx) + c * (y - by), -yaw])
 
 
 def base_y(gap: float, yaw: float = 0.0, half_length: float = 0.35) -> float:

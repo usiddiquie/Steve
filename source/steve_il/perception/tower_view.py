@@ -156,24 +156,61 @@ class CabinetView(TowerView):
         return labels
 
     def where(self, both: np.ndarray) -> dict[str, np.ndarray]:
-        """``box`` and ``handle``: their centres in base_link [m] from one stereo frame (NaN: not found). For the check
-        before a run and the arm's limits during it."""
+        """``box`` and ``handle``: their centres in base_link [m] from one stereo frame (NaN: not found), and ``front``: the
+        cabinet's front (``cabinet_front``). For the check before a run, the arm's limits during it and the policy's
+        reference."""
         self.reset()
         labels, depth, _ = self.step(both)
         self.reset()
-        return locate(labels, depth)
+        out = locate(labels, depth)
+        return {**out, "front": cabinet_front(depth, out["handle"])}
 
     def gap_from_depth(self, depth_m: np.ndarray, every: int = 2) -> dict:
         return {"ok": False, "why": "the base stands still"}
 
 
-def locate(labels: np.ndarray, depth_mm: np.ndarray, cam=tcam.ZED_CABINET) -> dict[str, np.ndarray]:
-    """The centres in base_link of the box (its front face, seen from the robot's left side, plus half its depth) and of
-    the handle's bar, from the policy's tower image."""
+def points(depth_mm: np.ndarray, cam=tcam.ZED_CABINET) -> np.ndarray:
+    """[H, W, 3] in base_link from the policy's tower image."""
     v, u = np.mgrid[0:cam.height, 0:cam.width]
     d = depth_mm / 1000.0
     p = np.stack([(u - cam.cx) / cam.fx * d, (v - cam.cy) / cam.fy * d, d], -1) @ cam.mount_rotation().T
-    p = p + np.array(cam.mount_pos) + [TOWER_FOOT_X, 0, TOWER_FOOT_Z]
+    return p + np.array(cam.mount_pos) + [TOWER_FOOT_X, 0, TOWER_FOOT_Z]
+
+
+FRONT_Z, FRONT_LEFT, FRONT_RIGHT = (0.25, 0.88), 1.2, 0.05  # [m] the doors' faces: height, and x around the handle
+FRONT_FIT, FRONT_MIN = 0.008, 0.4  # [m] from the plane; so much of the points near the handle's distance must be on it
+
+
+def cabinet_front(depth_mm: np.ndarray, handle: np.ndarray, cam=tcam.ZED_CABINET) -> np.ndarray:
+    """The door's face from the depth: its y in base_link [m] at the handle's x, and its heading [rad]; NaN if there is no
+    such plane. On three exposures of 2026-12-27 it was the same to 1 mm and 0.1 degrees."""
+    none = np.full(2, np.nan)
+    if not np.isfinite(handle).all():
+        return none
+    p = points(depth_mm, cam)[depth_mm > 0]
+    x, y = p[:, 0] - handle[0], p[:, 1] - handle[1]
+    p = np.stack([x, y], 1)[(np.abs(y - 0.03) < 0.12) & (p[:, 2] > FRONT_Z[0]) & (p[:, 2] < FRONT_Z[1])
+                            & (x > -FRONT_LEFT) & (x < FRONT_RIGHT)]
+    if len(p) < 200:
+        return none
+    rng, best = np.random.default_rng(0), None
+    for _ in range(300):
+        a, b = p[rng.integers(len(p), size=2)]
+        if abs(a[0] - b[0]) < 0.2 or abs(b[1] - a[1]) > 0.2 * abs(b[0] - a[0]):
+            continue
+        on = np.abs(p[:, 1] - a[1] - (b[1] - a[1]) / (b[0] - a[0]) * (p[:, 0] - a[0])) < FRONT_FIT
+        if best is None or on.sum() > best.sum():
+            best = on
+    if best is None or best.mean() < FRONT_MIN:
+        return none
+    k, y0 = np.polyfit(*p[best].T, 1)
+    return np.array([handle[1] + y0, np.arctan(k)])
+
+
+def locate(labels: np.ndarray, depth_mm: np.ndarray, cam=tcam.ZED_CABINET) -> dict[str, np.ndarray]:
+    """The centres in base_link of the box (its front face, seen from the robot's left side, plus half its depth) and of
+    the handle's bar, from the policy's tower image."""
+    p = points(depth_mm, cam)
     out = {}
     for name, label in (("box", MASK_CUBE), ("handle", MASK_TARGET)):
         q = p[(labels == label) & (depth_mm > 0)]

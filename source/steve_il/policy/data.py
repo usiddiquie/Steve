@@ -45,6 +45,8 @@ N_ACTION_STEPS = 8  # of which it executes (eval)
 POLICY_DT = ds.RENDER_PERIOD / 30.0  # [s]
 LOWDIM = ("arm_q", 6), ("gripper", 1), ("base_xy", 2), ("base_yaw_sin_cos", 2), ("odom_twist", 3)
 LOWDIM_DIM = sum(d for _, d in LOWDIM)
+REFERENCE = 3  # open_door, shelf_pick (``PolicyConfig.reference``): after LOWDIM, ``cabinet_scene.reference``, the same all episode
+REFERENCE_NOISE = (0.008, 0.008, 0.01)  # [m], [m], [rad] (standard deviation): measured from the tower camera's picture
 BASE, ARM, GRIPPER = slice(0, 3), slice(3, 9), 9
 ACTION_DIM = 10
 
@@ -89,6 +91,13 @@ def episode_steps(e: dict) -> dict[str, np.ndarray]:
                 arm_q=obs["arm_joint_pos"],
                 lowdim=lowdim_obs(obs["arm_joint_pos"], obs["gripper_pos"], obs["base_pose"], obs["base_odom_vel"]),
                 action=action)
+
+
+def episode_reference(e: dict, task: str) -> np.ndarray:
+    """``cabinet_scene.reference`` of an episode (``dataset.read_episode``)."""
+    from steve_il.envs import cabinet_scene as cs
+
+    return cs.reference(task, e["attrs"]["scenario/base_start"], e["attrs"]["scenario/box_xy_yaw"]).astype(np.float32)
 
 
 def chunk_indices(T: int, obs_horizon: int = OBS_HORIZON, horizon: int = HORIZON) -> tuple[np.ndarray, np.ndarray]:
@@ -366,10 +375,12 @@ class ChunkDataset:
     so training needs no data loader (100 episodes: ~2.4 GB)."""
 
     def __init__(self, paths: list[Path], device: str | torch.device = "cpu", obs_horizon: int = OBS_HORIZON,
-                 horizon: int = HORIZON, min_depth_mm: int = 0, image_mode: str = "rgbd"):
+                 horizon: int = HORIZON, min_depth_mm: int = 0, image_mode: str = "rgbd",
+                 reference: str | None = None):
         """``min_depth_mm``: nearer depth becomes "no hit" (0), as the real camera gives none there (the D435i:
         155 mm; the renderer sees everything, the fingers included). ``image_mode``: ``rgbd`` keeps the RGB, ``masks``
-        the scene masks instead (``render/wrist_mask``)."""
+        the scene masks instead (``render/wrist_mask``). ``reference``: the task whose ``episode_reference`` is added to
+        the low-dimensional state."""
         if image_mode not in IMAGE_MODES:
             raise ValueError(f"image_mode {image_mode!r}: one of {list(IMAGE_MODES)}")
         self.image_mode = image_mode
@@ -385,7 +396,8 @@ class ChunkDataset:
         if self.packed is None:
             self.rgb = torch.empty((n, H, W, 3) if not masks else (n, H, W), dtype=torch.uint8, device=dev)  # or the masks
             self.depth = torch.empty((n, H, W), dtype=torch.int16, device=dev)
-        self.lowdim = torch.empty((n, LOWDIM_DIM), device=dev)
+        self.reference = reference
+        self.lowdim = torch.empty((n, LOWDIM_DIM + (REFERENCE if reference else 0)), device=dev)
         self.arm_q = torch.empty((n, 6), device=dev)
         self.action = torch.empty((n, ACTION_DIM), device=dev)
         self.obs_idx = torch.empty((n, obs_horizon), dtype=torch.long, device=dev)
@@ -393,7 +405,10 @@ class ChunkDataset:
         self.episode = torch.empty(n, dtype=torch.long, device=dev)
         start = 0
         for k, (p, T) in enumerate(zip(self.paths, lengths)):
-            s = episode_steps(ds.read_episode(p))
+            e = ds.read_episode(p)
+            s = episode_steps(e)
+            if reference:
+                s["lowdim"] = np.concatenate([s["lowdim"], np.tile(episode_reference(e, reference), (T, 1))], axis=1)
             if len(s["action"]) != T:
                 raise ValueError(f"{p}: {len(s['action'])} steps, expected {T}")
             if s["depth_mm"].max() > 32767:  # stored as int16 (torch has no uint16 arithmetic)
@@ -495,6 +510,10 @@ class ChunkDataset:
         B, To = o.shape
         out = torch.device(device) if device is not None else self.device
         lowdim, action = self.lowdim[o].to(out), self.relative_actions(idx).to(out)
+        if self.reference and jitter:  # one error per sample
+            off = torch.randn(B, REFERENCE, device=self.device, generator=generator).to(out)
+            lowdim = lowdim.clone()
+            lowdim[..., -REFERENCE:] += (off * torch.tensor(REFERENCE_NOISE, device=out))[:, None]
         flat = o.flatten().cpu().numpy()
         blank = torch.rand(B, device=self.device, generator=generator).to(out) if jitter else torch.ones(B, device=out)
         blanks = blank < WRIST_BLANK_P, (blank >= WRIST_BLANK_P) & (blank < WRIST_BLANK_P + TOWER_BLANK_P)

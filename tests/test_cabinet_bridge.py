@@ -36,7 +36,7 @@ def in_base(sc, p):
 def demonstration(name, seed):
     task = tasks.get(name)
     sc = task.eval_sample(np.random.default_rng(seed))
-    qs, _, _ = ce.plan(*task.expert_reset_args(sc, sc.cube_prim(), sc.base_start, sc.arm_start, 1.0))
+    qs, _, _ = ce.plan(*task.expert_reset_args(sc, sc.cube_prim(), sc.base_start, sc.arm_start, 1.0)[:3])
     ref = ([cab.handle_x(True) + sc.door, -0.028, (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2] if name == "open_door"
            else sc.box_pose()[:3])
     return sc, np.array(qs)[2::3], in_base(sc, ref)
@@ -47,7 +47,7 @@ class TestLimits(unittest.TestCase):
         for name in cb.TASKS:
             for seed in range(100, 112):
                 sc, q, ref = demonstration(name, seed)
-                self.assertIsNone(cb.placement_problem(cb.TASKS[name], ref))
+                self.assertIsNone(cb.placement_problem(cb.TASKS[name], ref, np.array([ref[1], 0.02])))
                 lim = cb.Limits(cb.TASKS[name], SimChain(), ref)
                 now = np.array(sc.arm_start)
                 for k in range(0, len(q) - 8, 8):
@@ -75,10 +75,21 @@ class TestLimits(unittest.TestCase):
 
     def test_placement(self):
         t = cb.TASKS["open_door"]
-        self.assertIn("not found", cb.placement_problem(t, np.full(3, np.nan)))
-        why = cb.placement_problem(t, np.array([-0.147, 1.056, 0.787]))  # where the robot stood on 2026-12-27
+        self.assertIn("not found", cb.placement_problem(t, np.full(3, np.nan), np.zeros(2)))
+        why = cb.placement_problem(t, np.array([-0.147, 1.056, 0.787]), np.array([1.082, -0.007]))  # where the robot stood on 2026-12-27
         self.assertIn("backwards", why)
         self.assertIn("towards the cabinet", why)
+        ok = np.array([0.45, 0.78, 0.78])
+        self.assertIn("front was not found", cb.placement_problem(t, ok, np.full(2, np.nan)))
+        self.assertIn("to the left", cb.placement_problem(t, ok, np.array([0.8, np.radians(6)])))
+
+    def test_the_policy_is_told_what_it_was_trained_with(self):
+        for name in cb.TASKS:
+            sc, _, ref = demonstration(name, 4)
+            want = cs.reference(name, sc.base_start, sc.box_xy_yaw)
+            face = cs.reference("open_door", sc.base_start, sc.box_xy_yaw)
+            got = cb.reference(cb.TASKS[name], ref, np.array([face[1], -sc.base_start[2]]))
+            np.testing.assert_allclose(got, want, atol=0.012)  # the door starts up to 1 cm open
 
 
 class TestNoBase(unittest.TestCase):

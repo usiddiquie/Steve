@@ -31,6 +31,7 @@ class PolicyConfig:
     task: str = "pick_place"
     image_mode: str = "rgbd"  # data.IMAGE_MODES: rgbd (4 channels) or masks (3)
     crop_tower: tuple[int, int] | None = None  # masks_two: the tower camera's crop (h, w)
+    reference: bool = False  # the state ends with ``data.REFERENCE``: where the handle or the box was at the start
     num_keypoints: int = 32  # spatial softmax
     image_features: int = 64
     down_dims: tuple[int, ...] = (128, 256, 512)
@@ -187,10 +188,11 @@ class FlowMatchingPolicy(nn.Module):
         # masks_two: the tower camera through an encoder of its own, and per camera whether it sees the cube
         self.two = c.image_mode in pdata.TWO_CAMERAS
         self.encoder_tower = ImageEncoder(pdata.IMAGE_MODES[c.image_mode], c.num_keypoints, c.image_features) if self.two else None
-        self.lowdim_norm = pdata.Normalizer(pdata.LOWDIM_DIM)
+        self.lowdim_dim = pdata.LOWDIM_DIM + (pdata.REFERENCE if c.reference else 0)
+        self.lowdim_norm = pdata.Normalizer(self.lowdim_dim)
         self.action_norm = pdata.Normalizer(pdata.ACTION_DIM)
         self.things = 2 if c.image_mode == "masks_cabinet" else 1  # mask channels with a "sees it" flag: the box, the handle
-        cond_dim = c.obs_horizon * ((2 * c.image_features + 2 * self.things if self.two else c.image_features) + pdata.LOWDIM_DIM)
+        cond_dim = c.obs_horizon * ((2 * c.image_features + 2 * self.things if self.two else c.image_features) + self.lowdim_dim)
         self.unet = ConditionalUnet1D(pdata.ACTION_DIM, cond_dim, c)
 
     def condition(self, images: torch.Tensor, lowdim: torch.Tensor) -> torch.Tensor:

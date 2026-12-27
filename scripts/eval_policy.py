@@ -79,6 +79,8 @@ parser.add_argument("--fill-holes", action="store_true",
                          "policy server does on the robot")
 parser.add_argument("--blank", choices=("wrist", "tower"), default=None,
                     help="approach_pick_side: this camera sees nothing at all (the policy must do with the other)")
+parser.add_argument("--reference-noise", type=float, default=1.0,
+                    help="open_door, shelf_pick: the error of the measured start position (data.REFERENCE_NOISE) times this")
 parser.add_argument("--trace", action="store_true",
                     help="write each episode's base pose, arm joints, arm targets and door (10 Hz) to an .npz beside the results")
 AppLauncher.add_app_launcher_args(parser)
@@ -223,7 +225,10 @@ class Evaluator:
         zeros = np.zeros((self.n, 3), np.float32)  # pick_lift: the base stands still, no base observations
         low = pdata.lowdim_obs(p["arm_joint_pos"], p["gripper_pos"], p.get("base_pose", zeros),
                                p.get("base_odom_vel", zeros))
-        return image, torch.as_tensor(low, device=self.dev), p["arm_joint_pos"].astype(float)
+        low = torch.as_tensor(low, device=self.dev)
+        if self.reference is not None:
+            low = torch.cat([low, self.reference], 1)
+        return image, low, p["arm_joint_pos"].astype(float)
 
     def observe_tower(self) -> torch.Tensor:
         """The tower camera's image [N, 3, h, w] as the policy was trained on it."""
@@ -257,6 +262,14 @@ class Evaluator:
         N = self.n
         scen = [(TASK_DEF.eval_sample or TASK_DEF.sample)(np.random.default_rng(s)) for s in seeds]
         obs = self.reset(scen)
+        self.reference = None
+        if policy.cfg.reference:  # as measured before a run on the robot: one error per episode
+            from steve_il.envs import cabinet_scene as cs
+
+            ref = [cs.reference(TASK, sc.base_start, sc.box_xy_yaw)
+                   + args.reference_noise * np.random.default_rng([s, 1]).normal(0, pdata.REFERENCE_NOISE)
+                   for s, sc in zip(seeds, scen)]
+            self.reference = torch.tensor(np.array(ref + ref[:1] * (N - len(ref))), dtype=torch.float32, device=self.dev)
         stage = ["settle"] * len(seeds) + ["idle"] * (N - len(seeds))
         left = [SETTLE_STEPS] * N
         smooth = (args.v_max, args.a_max) if args.smooth else None
@@ -526,6 +539,7 @@ def main() -> int:
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
             f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
             f"{f'_blank{args.blank}' if args.blank else ''}"
+            f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
             f"{f'_samples{args.samples}' if args.samples > 1 else ''}{'_mean' if args.reduce == 'mean' else ''}"

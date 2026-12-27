@@ -56,6 +56,7 @@ ARM_REST = np.array([-3.1402, -1.5698, -1.5703, -4.7300, -1.5667, -3.0655])  # S
 START_TOL = 0.04  # [rad] (the demonstrations: 0.03)
 JOINT_MARGIN = 0.08  # [rad] beyond the demonstrations' range
 TCP_MARGIN = np.array([0.03, 0.015, 0.03])  # [m] base_link; y is into the cabinet
+YAW_MAX = np.radians(4.0)  # the demonstrations: 3 degrees
 REF_MARGIN = np.array([0.02, 0.02, 0.03])  # [m]
 
 # From the 2000 demonstrations of data/<task>_v1 (2026-12-27; the 0.5 / 99.5 percentiles of each one's extremes): joints
@@ -115,10 +116,22 @@ class Limits:
         return self.problem(targets)
 
 
-def placement_problem(task, found):
-    """Why the robot does not stand as in the demonstrations (``found``: the reference point in base_link), or None."""
+def reference(task, found, front):
+    """What the policy is told (Steve_il ``cabinet_scene.reference``): the door's face behind the handle, or the box's
+    centre, and the heading of the cabinet's front; base_link."""
+    return np.array([found[0], front[0] if task.ref == 'handle' else found[1], front[1]])
+
+
+def placement_problem(task, found, front):
+    """Why the robot does not stand as in the demonstrations, or None. ``found``: the reference point in base_link;
+    ``front``: y of the cabinet's front [m] and its heading [rad]."""
     if not np.isfinite(found).all():
         return f'the {task.ref} was not found'
+    if not np.isfinite(front).all():
+        return "the cabinet's front was not found"
+    if abs(front[1]) > YAW_MAX:
+        return (f'turn the robot {np.degrees(abs(front[1])):.0f} degrees to the {"left" if front[1] > 0 else "right"} '
+                '(its left side is not parallel to the cabinet)')
     lo, hi = np.array(task.ref_lo) - REF_MARGIN, np.array(task.ref_hi) + REF_MARGIN
     names = ('forwards', 'backwards'), ('towards the cabinet', 'away from the cabinet'), ('up', 'down')
     why = []
@@ -324,7 +337,7 @@ def run(args):  # noqa: C901
     atexit.register(tower.close)
     sock = socket.create_connection(('127.0.0.1', args.port), timeout=args.server_timeout)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    seen, last, end = [], None, time.monotonic() + 15
+    seen, fronts, last, end = [], [], None, time.monotonic() + 15
     while len(seen) < WHERE_FRAMES and time.monotonic() < end:
         jpeg = tower.get()
         if jpeg is None or jpeg is last:
@@ -334,6 +347,7 @@ def run(args):  # noqa: C901
         if str(a['kind']) != 'where':
             sys.exit(f'server: {a.get("message", a["kind"])}')
         seen.append([a['handle'], a['box']])
+        fronts.append(a['front'])
     if len(seen) < WHERE_FRAMES:
         sys.exit('no tower camera images: not running')
     seen = np.array(seen, dtype=float)  # [frames, handle | box, 3]
@@ -342,7 +356,11 @@ def run(args):  # noqa: C901
         ok = np.isfinite(seen[:, k]).all(axis=1)
         where[name] = np.median(seen[ok, k], axis=0) if ok.sum() * 2 > len(ok) else np.full(3, np.nan)
         print(f'{name}: seen in {ok.sum()} of {len(ok)} frames, base_link {np.round(where[name], 3).tolist()}', flush=True)
-    why = placement_problem(task, where[task.ref])
+    fronts = np.array(fronts, dtype=float)
+    ok = np.isfinite(fronts).all(axis=1)
+    front = np.median(fronts[ok], axis=0) if ok.sum() * 2 > len(ok) else np.full(2, np.nan)
+    print(f'cabinet front: y {front[0]:.3f} m at the handle, turned {np.degrees(front[1]):.1f} deg', flush=True)
+    why = placement_problem(task, where[task.ref], front)
     print(f'{args.task}: the robot stands ' + ('as in the demonstrations' if why is None else f'WRONG: {why}'), flush=True)
     if args.where or (why and moving):
         sys.exit(0 if args.where else 'not running')
@@ -352,7 +370,7 @@ def run(args):  # noqa: C901
         sys.exit(f'start pose: {why}: not running')
     if args.log:
         os.makedirs(args.log, exist_ok=True)
-    if str(ask(kind='reset')['kind']) != 'ready':
+    if str(ask(kind='reset', reference=reference(task, where[task.ref], front))['kind']) != 'ready':
         sys.exit('server not ready')
 
     def execute(targets, q_now, stop_when):

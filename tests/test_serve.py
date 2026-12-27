@@ -31,6 +31,7 @@ class Cfg:
     crop: tuple = (88, 120)
     min_depth_mm: int = 155
     image_mode: str = "masks"
+    reference: bool = False
 
 
 class FakePolicy:
@@ -295,6 +296,16 @@ class TestTwoCameras(unittest.TestCase):
         self.assertEqual([int(x) for x in t[0, 1, :2].sum((1, 2))], [200, 30])
         self.assertAlmostEqual(float(t[0, 1, 2].max()), 0.5, places=5)
         self.assertEqual(pdata.IMAGE_MODES["masks_cabinet"], w.shape[2])
+        policy.cfg.reference = True  # a policy that is told where the handle was at the start
+        with self.assertRaises(RuntimeError):
+            s.observation()
+        s.reset(np.array([0.4, 0.8, 0.02]))
+        s.add_frame(dict(index=0, depth_mm=np.full((H, W), 600, np.uint16), arm_q=np.zeros(6), gripper_reading=0.0,
+                         odom=np.zeros(3), jpeg=0, tower_jpeg=0, cam_T=np.eye(4)))
+        s.mask_newest()
+        low = s.observation()[1]
+        self.assertEqual(low.shape, (1, 2, pdata.LOWDIM_DIM + 3))
+        np.testing.assert_allclose(low[0, :, -3:], [[0.4, 0.8, 0.02]] * 2, atol=1e-6)
 
     def test_needs_the_tower(self):
         policy = FakePolicy()
