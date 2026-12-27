@@ -47,14 +47,16 @@ def base_twist(action_base: np.ndarray, max_speed=aps.APPROACH_SPEED) -> np.ndar
     return t / np.maximum(1.0, over.max(axis=-1, keepdims=True))
 
 
-TABLE_BAND = 0.06  # [m] table labels of the wrist camera at most this far from the table top's height
+TABLE_BAND = 0.30  # [m] table labels of the wrist camera at most this far from the table top's height (the floor: 0.72)
+TABLE_DEPTH_BAND = 0.06  # [m] farther from it (glare on the desk, 2026-12-27: up to 16 cm): the depth is not used
 TABLE_KEEP = 0.3  # less of the labels than this at that height: the tracker is on something else (the floor)
 
 
 def table_at_height(labels: np.ndarray, depth_mm: np.ndarray, cam_T: np.ndarray, table_z: float,
-                    cam=wcam.D435I) -> tuple[np.ndarray, bool]:
-    """The wrist camera's labels [h, w] with "table" only at the table top's height, and whether the table's tracker is
-    on the table. ``cam_T``: base_link <- colour optical frame. On 2026-12-26, no table in view, the detector took the
+                    cam=wcam.D435I) -> tuple[np.ndarray, np.ndarray, bool]:
+    """The wrist camera's labels [h, w] with "table" only near the table top's height, the depth without the table's
+    wrong readings (0: filled from around them, ``pdata.fill_depth_holes``), and whether the table's tracker is on the
+    table. ``cam_T``: base_link <- colour optical frame. On 2026-12-26, no table in view, the detector took the
     carpet for "a white table." and SAM 2 tracked it. Pixels without depth keep their label (close up there is none)."""
     table = labels == MASK_TABLE
     v, u = np.mgrid[0:cam.height, 0:cam.width]
@@ -63,12 +65,13 @@ def table_at_height(labels: np.ndarray, depth_mm: np.ndarray, cam_T: np.ndarray,
     z = p @ np.asarray(cam_T)[2, :3] + np.asarray(cam_T)[2, 3]
     known = table & (d > 0)
     off = known & (np.abs(z - table_z) > TABLE_BAND)
-    out = labels.copy()
+    out, depth = labels.copy(), np.array(depth_mm)
     if known.sum() >= 30 and off.sum() > (1 - TABLE_KEEP) * known.sum():
         out[table] = 0
-        return out, False
+        return out, depth, False
     out[off] = 0
-    return out, True
+    depth[known & (np.abs(z - table_z) > TABLE_DEPTH_BAND)] = 0
+    return out, depth, True
 
 
 def decode_jpeg(data: np.ndarray) -> np.ndarray:
@@ -142,7 +145,7 @@ class ApproachSession:
         if self.two:
             f.tower, f.tower_states = self.tower.track(self.decode(f.tower_jpeg)[..., ::-1])  # RGB -> BGR
             f.tower_jpeg = None
-            f.labels, on_table = table_at_height(f.labels, f.depth_mm, f.cam_T, self.tower.table_z)
+            f.labels, f.depth_mm, on_table = table_at_height(f.labels, f.depth_mm, f.cam_T, self.tower.table_z)
             if not on_table:
                 self.masker.table.reset()  # search again
                 f.states = {**f.states, "table": 0}

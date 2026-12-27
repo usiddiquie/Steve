@@ -226,10 +226,12 @@ class TestTwoCameras(unittest.TestCase):
         depth = np.full((H, W), 1000, np.uint16)  # 0.7 m high
         depth[-20:] = 1700  # the floor
         depth[-25:-20] = 0
-        out, ok = serve.table_at_height(labels, depth, LOOK_DOWN, 0.7)
+        depth[-35:-30] = 1120  # glare: 12 cm too deep
+        out, d, ok = serve.table_at_height(labels, depth, LOOK_DOWN, 0.7)
         self.assertTrue(ok)
         self.assertTrue((out[-20:] == 0).all() and (out[5:-20] == MASK_TABLE).all() and (out[:5] == MASK_CUBE).all())
-        out, ok = serve.table_at_height(labels, np.full((H, W), 1700, np.uint16), LOOK_DOWN, 0.7)  # all floor
+        self.assertTrue((d[-35:-30] == 0).all() and (d[:-35] == 1000).all() and (depth[-35:-30] == 1120).all())
+        out, _, ok = serve.table_at_height(labels, np.full((H, W), 1700, np.uint16), LOOK_DOWN, 0.7)  # all floor
         self.assertFalse(ok)
         self.assertTrue((out[5:] == 0).all() and (out[:5] == MASK_CUBE).all())
 
