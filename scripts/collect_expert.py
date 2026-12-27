@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
 from isaaclab.app import AppLauncher  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-parser.add_argument("--task", default="pick_place", choices=["pick_place", "pick_lift", "approach_pick", "approach_pick_side", "approach_stack"])
+parser.add_argument("--task", default="pick_place", choices=["pick_place", "pick_lift", "approach_pick", "approach_pick_side", "approach_stack",
+                             "open_door", "shelf_pick"])
 parser.add_argument("--out", type=Path, default=None, help="default: data/pick_place_v1, data/pick_lift_v1")
 parser.add_argument("--episodes", type=int, default=100, help="successful episodes wanted in --out")
 parser.add_argument("--envs", type=int, default=64, help="sub-envs (one expert each)")
@@ -46,7 +47,6 @@ from steve_il.collect import dataset as ds  # noqa: E402
 from steve_il.collect import tasks  # noqa: E402
 from steve_il.collect.parallel import PHASES, ParallelExpertRunner  # noqa: E402
 from steve_il.envs.steve_env_cfg import ARM, BASE, GRIPPER  # noqa: E402
-from steve_il.planning.client import ExpertPool  # noqa: E402
 from steve_il.robots import base_limits as lim  # noqa: E402
 
 
@@ -97,7 +97,7 @@ def main() -> int:
     cfg.scene.num_envs = args.envs
     cfg.seed = args.seed
     env = ManagerBasedRLEnv(cfg)
-    with ExpertPool(args.envs, args.servers, mps=not args.no_mps, client_cls=task.client_cls()) as pool:
+    with task.pool(args.envs, args.servers, mps=not args.no_mps) as pool:
         runner = ParallelExpertRunner(env, pool, seeds, record=True, task=task)
         write_meta(root, runner, task)
         start = last_report = time.perf_counter()

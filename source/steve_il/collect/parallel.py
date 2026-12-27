@@ -148,7 +148,7 @@ class ParallelExpertRunner:
             for i in starting:
                 s = self.slots[i]
                 prim = self.task.cube_prim(cube[i])
-                s.schedule = epi.GripperSchedule(prim)
+                s.schedule = self.task.schedule(prim)
                 requests[i] = self.task.expert_reset_args(s.scenario, prim, base[i], arm[i], s.schedule.close_time)
                 s.stage, s.phase = EXPERT, wbc.DRIVE if self.task.drives else wbc.APPROACH
                 s.phase_start = {s.phase: 0.0}
@@ -249,6 +249,10 @@ class ParallelExpertRunner:
             target = self.obs["privileged"]["target_pose"][i].cpu().numpy().astype(float)
             r["final"]["state/target_pose"] = target.astype(np.float32)
             r.update(self.task.outcome(s.scenario, cube, s.phase, target))
+        elif self.task.outcome_obs:
+            extra = self.obs["privileged"][self.task.outcome_obs][i].cpu().numpy().astype(np.float32)
+            r["final"][f"state/{self.task.outcome_obs}"] = extra
+            r.update(self.task.outcome(s.scenario, cube, s.phase, extra))
         else:
             r.update(self.task.outcome(s.scenario, cube, s.phase))
         r["status"] = "success" if r["success"] else "fail"

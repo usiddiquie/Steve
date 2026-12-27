@@ -26,11 +26,16 @@ from steve_il.robots import tower_camera as tcam
 
 CABINET_USD = PROJECT_ROOT / "assets" / "cabinet" / "usd" / "cabinet.usd"
 DOOR_JOINT = "right_door_joint"
+# with fewer solver steps the light gripper links give way under a few newtons and the fingers bend around the handle
+# (at 16, the robot's default, the 4 N door stays shut; 2026-12-27)
+SOLVER_STEPS = 128
 BOX = ObjectSpec("corny_box", "box", cs.BOX_SIZE, cs.BOX_COLOR, mass=0.2)
 
 CABINET_CFG = ArticulationCfg(
     prim_path="{ENV_REGEX_NS}/cabinet",
-    spawn=sim_utils.UsdFileCfg(usd_path=str(CABINET_USD), activate_contact_sensors=False),
+    spawn=sim_utils.UsdFileCfg(usd_path=str(CABINET_USD), activate_contact_sensors=False,
+                               articulation_props=sim_utils.ArticulationRootPropertiesCfg(
+                                   solver_position_iteration_count=SOLVER_STEPS)),
     init_state=ArticulationCfg.InitialStateCfg(),
     actuators={"doors": ImplicitActuatorCfg(joint_names_expr=[".*_door_joint"], stiffness=0.0, damping=1.0,
                                             friction=cab.DOOR_STATIC_FRICTION, dynamic_friction=cab.DOOR_FRICTION)},
@@ -89,6 +94,10 @@ class CabinetEnvCfg(SteveEnvCfg):
         super().__post_init__()
         self.episode_length_s = 600.0  # the scripted expert must not be cut by the time-out
         self.viewer.eye, self.viewer.lookat = (1.6, -2.2, 1.9), (0.1, 0.0, 0.7)
+        self.scene.robot = self.scene.robot.copy()
+        self.scene.robot.spawn = self.scene.robot.spawn.copy()
+        self.scene.robot.spawn.articulation_props = self.scene.robot.spawn.articulation_props.replace(
+            solver_position_iteration_count=SOLVER_STEPS)
         self.actions.base.response = None  # ideal base: a zero twist holds it still
 
 
@@ -104,6 +113,26 @@ def tower_image(env, key: str, camera=tcam.ZED_CABINET) -> torch.Tensor:
     """[N, H, W, C] of the tower camera's output ``key``, as ``camera`` sees it."""
     x, y = tcam.centred(camera)[1]
     return env.scene["tower_cam"].data.output[key][:, y:y + camera.height, x:x + camera.width]
+
+
+def own_labels(cam, seg_name: str, env_ids=None) -> torch.Tensor:
+    """[N, H, W] uint8 per env: ``dataset.MASK_CUBE`` where the renderer's segmentation has that env's own box,
+    ``dataset.MASK_TARGET`` where it has the right door's red handle."""
+    import re
+
+    from steve_il.collect import dataset as ds
+
+    seg = cam.data.output[seg_name][..., 0]
+    ids = list(range(len(seg))) if env_ids is None else list(env_ids)
+    seg = seg[ids]
+    out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
+    row = {e: k for k, e in enumerate(ids)}
+    for i, path in cam.data.info[seg_name]["idToLabels"].items():
+        m = re.search(r"/env_(\d+)/(cube|cabinet/right_door/visuals/mesh_[1-9])", str(path))  # mesh_0: the door itself
+        if m and int(m[1]) in row:
+            k = row[int(m[1])]
+            out[k][seg[k] == int(i)] = ds.MASK_CUBE if m[2] == "cube" else ds.MASK_TARGET
+    return out
 
 
 def place_doors(env, env_ids: torch.Tensor, right: list[float]) -> None:

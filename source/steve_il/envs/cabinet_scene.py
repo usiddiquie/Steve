@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from steve_il.envs import cabinet as cab
+from steve_il.planning.world import Prim
 
 SIDE_REACH = 0.29  # [m] base_link to the footprint's left edge (the scanners)
 ARM_X = 0.205  # [m] the arm's base in base_link's x
@@ -36,6 +37,8 @@ BOX_SIDE_CLEARANCE = 0.13  # [m] the box's centre to the open door's edge and to
 DOOR_OPEN = (-cab.TRAVEL, -cab.TRAVEL + 0.03)  # [m] the door's joint in shelf_pick
 DOOR_CLOSED = (-0.01, 0.0)  # ... at the start of open_door
 DOOR_SUCCESS = -0.45  # [m] open_door has succeeded from here on
+LIFT_SUCCESS, OUT_SUCCESS = 0.03, -0.06  # [m] shelf_pick: the box this far up, its centre's y before the cabinet
+TILT_SUCCESS = float(np.radians(20.0))
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,10 @@ class CabinetScenario:
     def box_pose(self) -> np.ndarray:
         x, y, yaw = self.box_xy_yaw
         return np.array([x, y, cab.SHELF_TOP + BOX_SIZE[2] / 2 + 0.001, np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)])
+
+    def cube_prim(self) -> Prim:
+        """The box, under the name the pipeline uses for the thing to pick."""
+        return Prim("corny_box", "box", BOX_SIZE, self.box_pose())
 
 
 def base_y(gap: float, yaw: float = 0.0, half_length: float = 0.35) -> float:

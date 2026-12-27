@@ -17,6 +17,7 @@ numpy only, apart from ``Task.env_cfg`` and ``Task.place_scene`` (Isaac Lab, imp
 from __future__ import annotations
 
 from collections.abc import Callable
+import dataclasses
 from dataclasses import dataclass
 
 import numpy as np
@@ -43,11 +44,24 @@ class Task:
     detector_prompt: str = "a red cube."  # the object detector's text prompt (perception.tracker)
     has_target: bool = False  # a second object, the scene entity "target": its pose goes to the expert and the outcome
     drives: bool = False  # the expert starts by driving up to the table (phase "drive")
+    schedule: Callable = epi.GripperSchedule  # cube prim -> the gripper's schedule (``command``, ``close_time``)
+    eval_sample: Callable | None = None  # the evaluation's scenarios (default: ``sample``)
+    outcome_obs: str | None = None  # a privileged observation term given to ``outcome`` as its last argument
 
     def client_cls(self):
         from steve_il.planning import client
 
         return getattr(client, self.client)
+
+    def pool(self, envs: int, servers: int, mps: bool = True):
+        """The experts of ``envs`` sub-envs: cuRobo servers, or this process for the scripted cabinet experts."""
+        if self.client == "CabinetPool":
+            from steve_il.planning.cabinet_expert import CabinetPool
+
+            return CabinetPool()
+        from steve_il.planning.client import ExpertPool
+
+        return ExpertPool(envs, servers, mps=mps, client_cls=self.client_cls())
 
     def env_cfg(self):
         import importlib
@@ -194,9 +208,115 @@ def _approach_stack() -> Task:
     )
 
 
+# -- the cabinet (the robot's left side, the base stands still) --------------------------------------------------
+MID_START_P = 0.4  # of the demonstrations start on the way to the cabinet, off the line (``cabinet_expert.mid_start``)
+
+
+class ClosedGripper:
+    """open_door: the fingers stay closed."""
+
+    close_time = 0.0
+
+    def __init__(self, _prim):
+        pass
+
+    def command(self, phase: str, dt: float) -> float:
+        from steve_il.robots.gripper import GRIP_TARGET
+
+        return GRIP_TARGET
+
+
+class BoxGripper(epi.GripperSchedule):
+    """shelf_pick: as ``GripperSchedule`` for the box's thin side, and held to the end."""
+
+    def __init__(self, _prim):
+        from steve_il.envs import cabinet_scene as cs
+        from steve_il.robots import gripper
+
+        self.pre = gripper.finger_angle_for_width(cs.BOX_SIZE[0]) - gripper.GRIP_PRE_CLOSE
+        self.close_time = epi.FAST_CLOSE + (gripper.GRIP_TARGET - self.pre) / gripper.GRIP_CLOSE_RATE + epi.CLOSED_HOLD
+        self._t_closing = None
+
+    def command(self, phase: str, dt: float) -> float:
+        from steve_il.robots.gripper import GRIP_TARGET
+
+        return GRIP_TARGET if phase == wbc.DONE else super().command(phase, dt)
+
+
+def _box_prim(pose) -> Prim:
+    from steve_il.envs import cabinet_scene as cs
+
+    return Prim("corny_box", "box", cs.BOX_SIZE, np.asarray(pose, dtype=float))
+
+
+def _cabinet_place_scene(env, env_ids, scenarios) -> None:
+    from steve_il.envs.cabinet_env_cfg import place_doors
+
+    place_doors(env, env_ids, [sc.door for sc in scenarios])
+
+
+def open_door_outcome(scenario, box_pose, phase: str, door) -> dict:
+    from steve_il.envs import cabinet_scene as cs
+
+    b = np.asarray(box_pose, dtype=float)
+    moved = float(np.linalg.norm(b[:3] - scenario.box_pose()[:3]))
+    door = float(np.asarray(door).reshape(-1)[0])
+    return dict(door=door, box_moved=moved,
+                success=bool(phase == wbc.DONE and door <= cs.DOOR_SUCCESS and moved < 0.01))
+
+
+def shelf_pick_outcome(scenario, box_pose, phase: str, door) -> dict:
+    """``success``: the box is out of the cabinet, in the gripper and upright, and the door has not been pushed."""
+    from steve_il.envs import cabinet_scene as cs
+
+    b = np.asarray(box_pose, dtype=float)
+    lifted = float(b[2] - scenario.box_pose()[2])
+    door_moved = abs(float(np.asarray(door).reshape(-1)[0]) - scenario.door)
+    tilt = float(geo.quat_tilt(b[3:]))
+    return dict(lifted=lifted, out=float(-b[1]), tilt=tilt, door_moved=door_moved,
+                success=bool(phase == wbc.DONE and lifted > cs.LIFT_SUCCESS and b[1] < cs.OUT_SUCCESS
+                             and tilt < cs.TILT_SUCCESS and door_moved < 0.01))
+
+
+def _cabinet_task(name: str, sample: str, moves, outcome, schedule, info: dict, prompt: str) -> Task:
+    from steve_il.envs import cabinet_scene as cs
+
+    def with_mid_starts(rng):
+        from steve_il.planning import cabinet_expert as ce
+
+        sc = getattr(cs, sample)(rng)
+        if rng.random() >= MID_START_P:
+            return sc
+        first = moves(sc, sc.cube_prim(), 1.0)
+        return dataclasses.replace(sc, arm_start=tuple(ce.mid_start(first, sc.base_start, sc.arm_start, rng)))
+
+    return Task(name=name, sample=with_mid_starts, eval_sample=getattr(cs, sample), cube_prim=_box_prim,
+                expert_reset_args=lambda sc, box, base, arm, close_time: (moves(sc, box, close_time), base, arm),
+                outcome=outcome, client="CabinetPool", env_cfg_name="steve_il.envs.cabinet_env_cfg:CabinetEnvCfg",
+                success_info=info, place_scene=_cabinet_place_scene, fixed_base=True, detector_prompt=prompt,
+                schedule=schedule, outcome_obs="door_pos")
+
+
+def _open_door() -> Task:
+    from steve_il.envs import cabinet_scene as cs
+    from steve_il.planning import cabinet_expert as ce
+
+    return _cabinet_task("open_door", "sample_open_door", lambda sc, box, close: ce.open_door_moves(sc.door),
+                         open_door_outcome, ClosedGripper, {"door": cs.DOOR_SUCCESS}, "a red handle.")
+
+
+def _shelf_pick() -> Task:
+    from steve_il.envs import cabinet_scene as cs
+    from steve_il.planning import cabinet_expert as ce
+
+    return _cabinet_task("shelf_pick", "sample_shelf_pick", lambda sc, box, close: ce.shelf_pick_moves(box.pose, close),
+                         shelf_pick_outcome, BoxGripper, {"lifted": cs.LIFT_SUCCESS, "y": cs.OUT_SUCCESS},
+                         "a small yellow box.")
+
+
 TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift, "approach_pick": _approach_pick,
          "approach_pick_side": _approach_pick_side,
-         "approach_stack": _approach_stack}
+         "approach_stack": _approach_stack, "open_door": _open_door, "shelf_pick": _shelf_pick}
 
 
 def get(name: str) -> Task:
