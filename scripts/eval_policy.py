@@ -79,6 +79,8 @@ parser.add_argument("--fill-holes", action="store_true",
                          "policy server does on the robot")
 parser.add_argument("--blank", choices=("wrist", "tower"), default=None,
                     help="approach_pick_side: this camera sees nothing at all (the policy must do with the other)")
+parser.add_argument("--trace", action="store_true",
+                    help="write each episode's base pose, arm joints, arm targets and door (10 Hz) to an .npz beside the results")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -279,6 +281,7 @@ class Evaluator:
         capper = [base_cap.BaseCap(pdata.POLICY_DT) for _ in range(N)]  # --base-cap
         twist_fifo = deque([np.zeros((N, 3))] * round(args.base_delay / pdata.POLICY_DT))  # --base-delay
         results: dict[int, dict] = {}
+        self.trace = {s: [] for s in seeds}
         gen = torch.Generator(device=self.dev).manual_seed(0)
         while any(s in ("settle", "run", "final") for s in stage):
             img, low, arm_q = self.observe(obs)
@@ -382,6 +385,11 @@ class Evaluator:
                 for i in range(N):
                     if stage[i] in ("run", "final"):
                         min_gap[i] = min(min_gap[i], edge_gap(base[i]))
+            if args.trace:
+                b, q = (obs["privileged"]["base_pose"].cpu().numpy(), obs["policy"]["arm_joint_pos"].cpu().numpy())
+                for i, s in enumerate(seeds):
+                    if stage[i] == "run":
+                        self.trace[s].append(np.r_[b[i], q[i], arm[i, -1], door[i].reshape(-1)[:1] if CABINET else np.nan])
             for i in range(N):
                 if stage[i] == "settle":
                     left[i] -= 1
@@ -463,7 +471,7 @@ def main() -> int:
         ckpt = torch.load(path, map_location=env.device, weights_only=True)
         policy = FlowMatchingPolicy.from_checkpoint(ckpt).to(env.device).eval()
         start, t_before = time.perf_counter(), dict(ev.timing)
-        results = []
+        results, traces = [], {}
         for w0 in range(0, len(seeds), ev.n):
             wave = seeds[w0:w0 + ev.n]
             writers = {}
@@ -477,6 +485,7 @@ def main() -> int:
                     writers[i] = imageio.get_writer(vdir / name, fps=round(1 / rollout.CONTROL_DT), macro_block_size=1)
             try:
                 results += ev.run_wave(policy, wave, writers)
+                traces.update({str(s): np.array(t) for s, t in ev.trace.items()})
             finally:
                 for w in writers.values():
                     w.close()
@@ -511,7 +520,7 @@ def main() -> int:
                                                 "n": len(pas)}
                 print(f"pick after the base stopped: median {np.median(pas):.1f} s, p90 {np.percentile(pas, 90):.1f} s "
                       f"({len(pas)} picked)", flush=True)
-        (out_dir / f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}"
+        out = out_dir / (f"{path.stem}_seeds{seeds[0]}-{seeds[-1]}{'_noise' if args.mask_noise else ''}"
             f"{f'_speed{args.speed_scale:g}' if args.speed_scale != 1 else ''}"
             f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}"
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
@@ -521,8 +530,10 @@ def main() -> int:
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
             f"{f'_samples{args.samples}' if args.samples > 1 else ''}{'_mean' if args.reduce == 'mean' else ''}"
             f"{f'_noise{args.noise_scale:g}' if args.noise_scale != 1 else ''}{f'_exec{args.n_exec}' if args.n_exec else ''}"
-            f"{f'_smooth{args.v_max:g}-{args.a_max:g}' if args.smooth else ''}.json").write_text(
-            json.dumps({"summary": summary, "episodes": results}, indent=1))
+            f"{f'_smooth{args.v_max:g}-{args.a_max:g}' if args.smooth else ''}.json")
+        out.write_text(json.dumps({"summary": summary, "episodes": results}, indent=1))
+        if args.trace:
+            np.savez(out.with_suffix(".npz"), **traces)
         summaries.append(summary)
         print(f"EVAL {path.name}: success {len(ok)}/{len(results)}, picked {summary['picked']}/{len(results)}, "
               f"ends {summary['reasons']}, successes median {summary['time_success_median'] or float('nan'):.1f} s and "
