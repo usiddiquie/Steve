@@ -31,6 +31,7 @@ class Cfg:
     crop: tuple = (88, 120)
     min_depth_mm: int = 155
     image_mode: str = "masks"
+    task: str = "approach_pick"
     reference: bool = False
     cabinet_depth = False
     joints_only = False
@@ -270,19 +271,22 @@ class TestTwoCameras(unittest.TestCase):
         tower[60:80, 100:110], tower[40:70, 130] = MASK_CUBE, MASK_TARGET
 
         class Masker:
+            trackers = {}
+
             def reset(self):
                 pass
 
-            def step(self, rgb, hints=None):
+            def step(self, rgb, hints=None, search=None):
                 return None, wrist, {"cube": 2, "target": 2}
 
         class Tower:
             table_z = None
+            masker = Masker()
 
             def reset(self):
                 pass
 
-            def track(self, both, cube=None):
+            def track(self, both, cube=None, search=None):
                 return (), {"cube": 2, "target": 1}
 
             def finish(self, tracked):

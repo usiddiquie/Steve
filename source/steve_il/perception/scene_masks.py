@@ -51,6 +51,34 @@ def downscale_labels(labels: np.ndarray, size: tuple[int, int] = POLICY_SIZE) ->
     return out
 
 
+class SearchTurns:
+    """Which searching trackers of several cameras may use the detector on this frame. A detection takes ~100 ms, a frame
+    with every object tracked ~70 ms (both cameras, RTX 4080 SUPER), and an object out of sight is searched for all the time
+    (the box behind the closed door): all of them on every frame took 260 ms, the 10 Hz images came three times faster.
+    So all on the first frame, then one tracker on every ``EVERY``-th frame, in turns; ``first``, the tracker the task
+    needs most, gets twice as many."""
+
+    EVERY = 3
+
+    def __init__(self, first: str | None = None):
+        self.first = first
+        self.reset()
+
+    def reset(self) -> None:
+        self.frame, self.last = -1, {}  # (camera, tracker) -> the frame it was last looked for
+
+    def __call__(self, maskers: dict[str, SceneMasker]) -> dict[str, set[str]]:
+        """Camera -> its trackers that may search on this frame. Call once a frame."""
+        self.frame += 1
+        waiting = [(c, k) for c, m in maskers.items() for k, (t, _) in m.trackers.items() if t.searching]
+        if self.frame and self.frame % self.EVERY:
+            waiting = []
+        elif self.frame and waiting:
+            waiting = [max(waiting, key=lambda w: (self.frame - self.last.get(w, 0)) * (2 if w[1] == self.first else 1))]
+        self.last.update(dict.fromkeys(waiting, self.frame))
+        return {c: {k for d, k in waiting if d == c} for c in maskers}
+
+
 class SceneMasker:
     """``reset`` at the start of an episode, then ``step(rgb)`` on every frame (10 Hz), in order."""
 
@@ -76,11 +104,12 @@ class SceneMasker:
             t.reset()
 
     def step(self, rgb: np.ndarray, hints: dict[str, list[float]] | None = None,
-             ) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+             search: set[str] | None = None) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
         """uint8 RGB [H, W, 3] -> (labels at full resolution, labels at ``size``, tracker states). ``hints``: tracker
-        -> the box (x0, y0, x1, y1) where its object must be, from elsewhere; used while the detector does not find it."""
+        -> the box (x0, y0, x1, y1) where its object must be, from elsewhere; used while the detector does not find it.
+        ``search``: the trackers that may use the detector on this frame (None: all; ``SearchTurns``)."""
         trackers = {k: t for k, (t, _) in self.trackers.items()}
-        searching = [k for k, t in trackers.items() if t.searching]
+        searching = [k for k, t in trackers.items() if t.searching and (search is None or k in search)]
         detections = {}
         if searching:
             found = self.detector([rgb] * len(searching), prompts=[trackers[k].cfg.prompt for k in searching])

@@ -93,13 +93,15 @@ class TowerView:
     def reset(self) -> None:
         self.masker.reset()
 
-    def track(self, both: np.ndarray, cube=None) -> tuple[tuple, dict]:
+    def track(self, both: np.ndarray, cube=None, search: set[str] | None = None) -> tuple[tuple, dict]:
         """The masks only (every frame, in order): what ``finish`` needs, and the tracker states. ``cube``: its centre in
-        base_link as the wrist camera sees it, or None: where to look if the detector does not find it."""
+        base_link as the wrist camera sees it, or None: where to look if the detector does not find it. ``search``: see
+        ``SceneMasker.step``."""
         left, right = self.rectifier(both)
         x, y, w, h = self.VIEW
         box = None if cube is None else cube_box(cube)
-        _, labels, states = self.masker.step(left[y:y + h, x:x + w, ::-1].copy(), None if box is None else {"cube": box})
+        _, labels, states = self.masker.step(left[y:y + h, x:x + w, ::-1].copy(), None if box is None else {"cube": box},
+                                             search)
         return (left, right, labels), states
 
     def finish(self, tracked: tuple) -> tuple[np.ndarray, np.ndarray, dict]:

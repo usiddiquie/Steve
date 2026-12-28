@@ -31,6 +31,7 @@ import torch
 
 from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET
 from steve_il.envs import approach_pick_scene as aps
+from steve_il.perception.scene_masks import SearchTurns
 from steve_il.robots import base_limits as lim
 from steve_il.robots import gripper as grip
 from steve_il.robots import wrist_camera as wcam
@@ -131,6 +132,7 @@ class ApproachSession:
         self.policy, self.masker, self.dev = policy, masker, device
         self.fill_holes = fill_holes  # depth holes inside the masks filled (pdata.fill_depth_holes)
         self.gen, self.flow_steps, self.decode = generator, flow_steps, decode
+        self.turns = SearchTurns({"open_door": "target", "shelf_pick": "cube"}.get(policy.cfg.task))  # the cabinet tasks'
         self.samples = samples  # chunks sampled per act; the one that carries on the last runs (rollout.pick_sample)
         self.reset()
 
@@ -138,6 +140,7 @@ class ApproachSession:
         """``reference``: what ``where`` measured before the run, for a policy that is told (``PolicyConfig.reference``)."""
         self.reference = None if reference is None else np.asarray(reference, np.float32)
         self.masker.reset()
+        self.turns.reset()
         if self.two:
             self.tower.reset()
         self.waiting: list[Frame] = []  # received, not masked yet (oldest first)
@@ -161,12 +164,15 @@ class ApproachSession:
         f, self.skipped = self.waiting[-1], self.skipped + len(self.waiting) - 1
         self.waiting = []
         t0 = time.perf_counter()
-        _, f.labels, f.states = self.masker.step(self.decode(f.jpeg))
+        turns = self.turns({"wrist": self.masker, "tower": self.tower.masker}) if self.cabinet else {}
+        _, f.labels, f.states = (self.masker.step(self.decode(f.jpeg), search=turns["wrist"]) if turns
+                                 else self.masker.step(self.decode(f.jpeg)))
         if self.two:
             cube = None  # for the tower camera's tracker, should its detector not find it (white side, white desk)
             if not self.cabinet and f.states["cube"] and f.gripper_reading < OPEN_MAX:
                 cube = cube_on_table(f.labels, f.cam_T, self.tower.table_z)
-            f.tower, f.tower_states = self.tower.track(self.decode(f.tower_jpeg)[..., ::-1], cube)  # RGB -> BGR
+            f.tower, f.tower_states = self.tower.track(self.decode(f.tower_jpeg)[..., ::-1], cube,
+                                                        **({"search": turns["tower"]} if turns else {}))  # RGB -> BGR
             f.tower_jpeg = None
             on_table = True
             if not self.cabinet:

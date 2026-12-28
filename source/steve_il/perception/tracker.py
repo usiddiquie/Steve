@@ -184,6 +184,8 @@ class ObjectTracker:
         return not self.searching or self._starts(detection, image_shape)
 
     def _starts(self, detection: tuple[float, list[float]], image_shape: tuple[int, ...]) -> bool:
+        if detection is None:  # not looked for on this frame (scene_masks.SearchTurns)
+            return False
         score, (x0, y0, x1, y1) = detection
         return score >= self.cfg.box_threshold and (x1 - x0) * (y1 - y0) <= self._max_area(image_shape)
 
@@ -192,8 +194,8 @@ class ObjectTracker:
 
     def step_with(self, image: np.ndarray, detection: tuple[float, list[float]] | None,
                   encoded=None) -> tuple[np.ndarray, int]:
-        """``detection``: the detector's (score, box) for this image, needed when ``searching``; ``encoded``: the
-        image's ``Segmenter.encode``, if done already."""
+        """``detection``: the detector's (score, box) for this image when ``searching`` (None: it did not look, no
+        mask); ``encoded``: the image's ``Segmenter.encode``, if done already."""
         empty = np.zeros(image.shape[:2], bool)
         state = TRACKED
         if self.searching:

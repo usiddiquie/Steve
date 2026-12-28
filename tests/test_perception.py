@@ -240,6 +240,29 @@ class TestSceneMasker(unittest.TestCase):
         m.reset()
         self.assertTrue(m.cube.searching and m.table.searching)
 
+    def test_searches_take_turns(self):
+        (wrist, det, _), (tower, det2, _) = self.make(target=True), self.make(target=True)
+        turns, seen = sm.SearchTurns(first="target"), []
+        nothing, all_three = scene(0.1, 0.1, 0.1), {"table", "target", "cube"}
+        for i in range(31):
+            pick = turns({"wrist": wrist, "tower": tower})
+            if i == 0:
+                self.assertEqual(pick, {"wrist": all_three, "tower": all_three})
+            seen.append([(c, k) for c, ks in pick.items() for k in ks])
+            for c, m in (("wrist", wrist), ("tower", tower)):
+                _, _, states = m.step(nothing, search=pick[c])
+                self.assertEqual(set(states.values()), {tr.SEARCHING})
+        later = [s for s in seen[1:] if s]
+        self.assertEqual([len(s) for s in seen[1:]], [0, 0, 1] * 10)  # one search on every third frame
+        self.assertEqual(len(det.calls) + len(det2.calls), 2 + 10)
+        count = {w: sum(s == [w] for s in later) for w in ((c, k) for c in ("wrist", "tower") for k in all_three)}
+        self.assertTrue(all(count.values()))  # nobody is left out
+        self.assertGreater(min(count[c, "target"] for c in ("wrist", "tower")), max(count[c, "cube"] for c in ("wrist", "tower")))
+        wrist.step(scene(0.9, 0.5, 0.8), search={"cube"})  # only what was looked for is found
+        self.assertEqual([wrist.cube.searching, wrist.target.searching], [False, True])
+        turns.reset()
+        self.assertEqual(turns({"wrist": wrist, "tower": tower})["wrist"], {"table", "target"})
+
     def test_nothing_found_no_sam(self):
         m, det, seg = self.make()
         full, small, states = m.step(scene(0.1, 0.1))
