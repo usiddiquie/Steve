@@ -78,6 +78,7 @@ class TestLimits(unittest.TestCase):
         why = cb.placement_problem(t, np.array([-0.147, 1.056, 0.787]), np.array([1.082, -0.007]))  # where the robot stood on 2026-12-27
         self.assertIn("backwards", why)
         self.assertIn("towards the cabinet", why)
+        self.assertIn("close the door", why)  # it was open
         ok = np.array([0.45, 0.78, 0.78])
         self.assertIn("front was not found", cb.placement_problem(t, ok, np.full(2, np.nan)))
         self.assertIn("to the left", cb.placement_problem(t, ok, np.array([0.8, np.radians(2.5)])))

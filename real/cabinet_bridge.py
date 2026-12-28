@@ -145,7 +145,9 @@ def placement_problem(task, found, front):
             why.append(f'move the robot {100 * ((task.ref_lo[k] + task.ref_hi[k]) / 2 - found[k]):.0f} cm {names[k][1]}')
     if why and not lo[2] <= found[2] <= hi[2]:
         return f'the {task.ref} is measured at height {found[2]:.2f} m, expected {task.ref_lo[2]:.2f} m'
-    return '; '.join(why) or None
+    if why and task.ref == 'handle' and found[0] < lo[0] - 0.15:  # an open door's handle is up to 0.49 m further back
+        why.insert(0, 'close the door and measure again, or')
+    return '; '.join(why).replace('or;', 'or') or None
 
 
 def main():
