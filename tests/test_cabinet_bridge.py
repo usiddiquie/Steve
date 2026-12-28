@@ -81,9 +81,9 @@ class TestLimits(unittest.TestCase):
         self.assertIn("close the door", why)  # it was open
         ok = np.array([0.45, 0.78, 0.78])
         self.assertIn("front was not found", cb.placement_problem(t, ok, np.full(2, np.nan)))
-        self.assertIn("to the left", cb.placement_problem(t, ok, np.array([0.8, np.radians(2.5)])))
-        self.assertIsNone(cb.placement_problem(t, ok, np.array([0.8, np.radians(-1.5)])))
-        for x, way in ((0.335, "backwards"), (0.56, "forwards")):  # at the ends of the demonstrations' range
+        self.assertIn("to the left", cb.placement_problem(t, ok, np.array([0.8, np.radians(3)])))
+        self.assertIsNone(cb.placement_problem(t, ok, np.array([0.8, np.radians(-2)])))
+        for x, way in ((0.37, "backwards"), (0.56, "forwards")):  # at the ends of the demonstrations' range
             self.assertIn(way, cb.placement_problem(t, np.array([x, 0.78, 0.78]), np.array([0.8, 0.0])))
 
     def test_the_policy_is_told_what_it_was_trained_with(self):

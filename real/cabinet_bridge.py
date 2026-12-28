@@ -56,18 +56,18 @@ ARM_REST = np.array([-3.1402, -1.5698, -1.5703, -4.7300, -1.5667, -3.0655])  # S
 START_TOL = 0.04  # [rad] (the demonstrations: 0.03)
 JOINT_MARGIN = 0.08  # [rad] beyond the demonstrations' range
 TCP_MARGIN = np.array([0.03, 0.015, 0.03])  # [m] base_link; y is into the cabinet
-# where the robot may stand: well inside the demonstrations. open_door_v2 failed 3 of 50 simulated runs, all with the robot
-# turned by 2.2 .. 2.7 degrees (demonstrations: 3), all three near an end of the range in x
-YAW_MAX = np.radians(2.0)
+# where the robot may stand: inside the demonstrations (3 degrees; ``ref_lo`` / ``ref_hi``). open_door_v2 in 450 simulated runs:
+# the closed handle at base_link x < 0.37 m 11 of 24 (stops 1 .. 5 cm short), further on 424 of 426, at any angle up to 3 degrees
+YAW_MAX = np.radians(2.5)
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
 # From every second demonstration of data/<task>_v2 (2026-12-28; the 0.5 / 99.5 percentiles of each one's extremes): joints
 # [rad]; ``tcp``: gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
-# in base_link [m]
+# in base_link [m] (open_door's x from 0.400, not the demonstrations' 0.328: see above)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
 TASKS = {
     'open_door': Task('handle', [-3.687, -2.587, -2.289, -4.759, -2.102, -3.454], [-2.199, -1.456, -1.323, -1.789, -0.624, -2.710],
-                      [-0.459, -0.558, -0.024], [0.071, 0.014, 0.329], [0.328, 0.715, 0.780], [0.566, 0.857, 0.780]),
+                      [-0.459, -0.558, -0.024], [0.071, 0.014, 0.329], [0.400, 0.715, 0.780], [0.566, 0.857, 0.780]),
     'shelf_pick': Task('box', [-3.241, -3.170, -2.247, -4.759, -1.807, -3.249], [-2.498, -1.478, -0.392, -1.586, -0.783, -2.720],
                        [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
 }
