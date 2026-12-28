@@ -38,6 +38,9 @@ TIP = 0.033  # [m] the closed fingertips reach this far past ``TCP_OFFSET`` (the
 TIP_HALF = 0.016  # ... and are this wide to each side (along the closing axis)
 FRONT = 0.10  # [m] the waypoints before the cabinet: the fingertips this far from the door / the box
 DOOR_TIP_Y = -0.012  # [m] the fingertips while pushing: between the door's face (0) and the handle's bar (-0.026)
+# [rad] the hand turned towards the handle while it pushes: pointing straight at the door, the wrist camera comes within
+# 1.4 .. 3.8 cm of the forearm (meshes, 2026-12-29; it must stay 3 cm off: the real one was once pushed round); so 5.5 cm
+DOOR_YAW = -float(np.radians(20.0))
 DOOR_SIDE = 0.025  # [m] air between the fingers and the bar before they push
 DOOR_Z = (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2
 DOOR_END = -cab.TRAVEL + 0.004  # [m] the door's joint where the push ends (just before the stop)
@@ -71,8 +74,15 @@ class Move:
 
 
 def contact_x(door: float) -> float:
-    """The TCP's world x with the closed fingers touching the handle's bar from the right."""
-    return cab.handle_x(True) + door + cab.HANDLE_WIDTH / 2 + TIP_HALF
+    """The fingertips' world x with the closed fingers touching the handle's bar from the right."""
+    bar = cab.HANDLE_OUT + DOOR_TIP_Y  # from the tips back to the bar's outer face
+    return cab.handle_x(True) + door + cab.HANDLE_WIDTH / 2 + TIP_HALF / np.cos(DOOR_YAW) - bar * np.tan(DOOR_YAW)
+
+
+def tip_pose(x: float, y: float) -> np.ndarray:
+    """The TCP with the fingertips at x, y (world) in the handle's middle, the hand as it pushes."""
+    r = hand_rotation(DOOR_YAW)
+    return pose(np.array([x, y, DOOR_Z]) - r[:, 2] * TIP, DOOR_YAW)
 
 
 OUTSIDE = -cab.HANDLE_OUT - 0.002  # [m] world y: the fingertips in front of the bar, not beside it
@@ -82,22 +92,20 @@ AT_END = 0.006  # [m] the door this close to ``DOOR_END``: pushed far enough
 
 def open_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
     """``door``: the joint's position now; ``tcp``: where the hand is now [4, 4] (world; None: in free space)."""
-    x, end = contact_x(door), contact_x(DOOR_END)
-    tcp_y = DOOR_TIP_Y - TIP
-    push = Move(pose((end, tcp_y, DOOR_Z)), wbc.CARRY, 0.10, 0.3, blend=0.08)
-    back = [Move(pose((end + 0.02, tcp_y, DOOR_Z)), wbc.RETREAT, SLOW),
-            Move(pose((end + 0.02, tcp_y - FRONT, DOOR_Z)), wbc.RETREAT)]
-    beside = Move(pose((x + DOOR_SIDE, tcp_y, DOOR_Z)), wbc.APPROACH, SLOW)
+    x, end, y = contact_x(door), contact_x(DOOR_END), DOOR_TIP_Y
+    push = Move(tip_pose(end, y), wbc.CARRY, 0.10, 0.3, blend=0.08)
+    back = [Move(tip_pose(end + 0.02, y), wbc.RETREAT, SLOW), Move(tip_pose(end + 0.02, y - FRONT), wbc.RETREAT)]
+    beside = Move(tip_pose(x + DOOR_SIDE, y), wbc.APPROACH, SLOW)
     tip = None if tcp is None else tcp[:3, 3] + tcp[:3, 2] * TIP
     if tip is None or tip[1] < NEAR:
-        return [Move(pose((x + DOOR_SIDE, tcp_y - FRONT, DOOR_Z)), wbc.APPROACH), beside, push, *back]
+        return [Move(tip_pose(x + DOOR_SIDE, y - FRONT), wbc.APPROACH), beside, push, *back]
     if tip[1] < OUTSIDE:  # in front of the bar: around it
-        around = Move(pose((x + DOOR_SIDE, tip[1] - TIP, DOOR_Z)), wbc.APPROACH, SLOW)
+        around = Move(tip_pose(x + DOOR_SIDE, tip[1]), wbc.APPROACH, SLOW)
         return [around, beside, push, *back]
     return back if door <= DOOR_END + AT_END else [push, *back]
 
 
-def shelf_pick_moves(box_pose, close_time: float, tcp: np.ndarray | None = None) -> list[Move]:
+def shelf_pick_moves(box_pose, close_time: float, tcp: np.ndarray | None = None, out_y: float = OUT_Y) -> list[Move]:
     """``tcp``: where the hand is now [4, 4] (world): already in front of the box it goes on from there."""
     b = np.asarray(box_pose, dtype=float)
     yaw = geo.quat_to_yaw(b[3:])
@@ -105,11 +113,39 @@ def shelf_pick_moves(box_pose, close_time: float, tcp: np.ndarray | None = None)
     grasp = b[:3] + into * (GRASP_DEPTH - cs.BOX_SIZE[1] / 2) + [0, 0, GRASP_Z]
     front = grasp - into * (GRASP_DEPTH + TIP + FRONT)
     up = grasp + [0, 0, LIFT]
-    out = np.array([up[0], OUT_Y, up[2]])
+    out = np.array([up[0], out_y, up[2]])
     near = tcp is not None and tcp[:3, 3] @ into > front @ into + 0.005
     return [*([] if near else [Move(pose(front, yaw), wbc.APPROACH)]), Move(pose(grasp, yaw), wbc.APPROACH, SLOW),
             Move(pose(grasp, yaw), wbc.CLOSING, hold=close_time), Move(pose(up, yaw), wbc.LIFT, SLOW),
             Move(pose(out, yaw), wbc.LIFT, 0.10)]
+
+
+# [m] cabinet_full: the TCP's world y while the box goes up in front of the cabinet: its far side 3.5 cm from the top's edge (and
+# the hand 3 cm and more from the robot's own body)
+CARRY_Y = -0.134
+OVER_TOP = 0.06  # [m] the box above the top on its way there
+OPEN_TIME = 0.7  # [s] the fingers let go
+
+
+def place_moves(box_pose) -> list[Move]:
+    """From ``shelf_pick_moves``' end: up in front of the cabinet, over its top, down, let go, back."""
+    x = float(box_pose[0])
+    y = -cab.TOP_OVERHANG + cs.TOP_BEHIND_EDGE + GRASP_DEPTH
+    z = cab.TOP + cs.BOX_SIZE[2] / 2 + GRASP_Z + 0.003
+    down = pose((x, y, z))
+    return [Move(pose((x, CARRY_Y, z + OVER_TOP)), wbc.CARRY), Move(pose((x, y, z + OVER_TOP)), wbc.CARRY, 0.10),
+            Move(down, wbc.PLACE, 0.05), Move(down, wbc.OPENING, hold=OPEN_TIME),
+            Move(pose((x, CARRY_Y - 0.02, z)), wbc.RETREAT, 0.10, hold=1.5)]
+
+
+def cabinet_full_moves(door: float, box_pose, close_time: float, tcp: np.ndarray | None = None, picking: bool = False) -> list[Move]:
+    """Open the door, let the fingers open in front of it, take the box, put it on top. ``picking``: the door is open and
+    the hand (``tcp``) on its way to the box."""
+    moves = []
+    if not picking:
+        moves = open_door_moves(door, tcp)
+        moves.append(Move(moves[-1].goal, wbc.OPENING, hold=OPEN_TIME))
+    return [*moves, *shelf_pick_moves(box_pose, close_time, tcp if picking else None, CARRY_Y), *place_moves(box_pose)]
 
 
 def _between(a: np.ndarray, b: np.ndarray, s: float) -> np.ndarray:
@@ -240,7 +276,7 @@ def door_start(kind: str, door: float, base_xy_yaw, arm_q, rng: np.random.Genera
     turn = rng.uniform(-START_TURN, START_TURN, 3)
     k = np.linalg.norm(turn)
     t = np.eye(4)
-    t[:3, :3] = arm_ik._about(turn / k, k) @ hand_rotation()
+    t[:3, :3] = arm_ik._about(turn / k, k) @ hand_rotation(DOOR_YAW)
     t[:3, 3] = np.array([contact_x(door) + x, y, DOOR_Z + rng.uniform(-0.025, 0.025)]) - t[:3, 2] * TIP
     return start_at(t, base_xy_yaw, arm_q, open_door_moves(door)[0].goal)
 
@@ -293,6 +329,60 @@ def _pose7(t: np.ndarray) -> np.ndarray:
     return np.array([*t[:3, 3], *geo.quat_from_matrix(t[:3, :3])])
 
 
+CALM = (wbc.CLOSING, wbc.LIFT, wbc.PLACE, wbc.OPENING)  # phases without a disturbance: the box is taken or let go
+
+
+def _loud(phases: list[str]) -> np.ndarray:
+    """Per step 0 in the ``CALM`` phases, 1 at least 0.5 s away from them, linear between."""
+    calm = np.flatnonzero(np.isin(phases, CALM))
+    if not len(calm):
+        return np.ones(len(phases))
+    k = np.arange(len(phases))
+    i = np.searchsorted(calm, k)
+    d = np.minimum(np.abs(calm[np.minimum(i, len(calm) - 1)] - k), np.abs(calm[np.maximum(i - 1, 0)] - k))
+    return np.clip(d * DT / 0.5, 0, 1)
+
+
+class BaseDrive:
+    """The base to a pose, from its measured pose: straight there and turning evenly on the way, slower towards the end;
+    ``done`` once it has stood still within ``TOL`` for ``STILL`` s."""
+
+    TOL = (0.008, np.radians(0.5))  # [m], [rad] stops within this ...
+    AGAIN = (0.015, np.radians(1.0))  # ... and drives on if it is farther off than this once it stands
+    GAIN, SLOWEST = 0.8, (0.03, 0.03)  # [1/s], [m/s] [rad/s]
+    ACC = 0.4  # [m/s^2] at the start
+    STILL = 0.6  # [s]
+
+    def __init__(self, stop):
+        self.stop = np.asarray(stop, dtype=float)
+        self.still, self.v = 0.0, 0.0
+        self.done = False
+
+    def __call__(self, base) -> np.ndarray:
+        """Body twist [m/s, m/s, rad/s] for the next control step."""
+        d = self.stop - np.asarray(base, dtype=float)
+        d[2] = (d[2] + np.pi) % (2 * np.pi) - np.pi
+        way, turn = float(np.hypot(d[0], d[1])), abs(float(d[2]))
+        lim = self.AGAIN if self.still > 0 else self.TOL
+        if way < lim[0] and turn < lim[1]:
+            self.still += DT
+            self.v = 0.0
+            self.done = self.still >= self.STILL
+            return np.zeros(3)
+        self.still = 0.0
+        out = np.zeros(3)
+        c, s = np.cos(base[2]), np.sin(base[2])
+        if way >= self.TOL[0]:
+            self.v = min(self.v + self.ACC * DT, float(np.clip(self.GAIN * way, self.SLOWEST[0], cs.DRIVE_SPEED[1])))
+            wx, wy = self.v * d[:2] / way
+            out[:] = c * wx + s * wy, -s * wx + c * wy, d[2] * max(self.v / way, self.GAIN)
+        else:
+            out[2] = self.GAIN * d[2]
+        if turn >= self.TOL[1]:
+            out[2] = np.sign(d[2]) * float(np.clip(abs(out[2]), self.SLOWEST[1], cs.DRIVE_SPEED[2]))
+        return out
+
+
 class CabinetPool:
     """``client.ExpertPool``'s interface: ``reset({env: (moves, base_xy_yaw, arm_q[, disturbance's seed])})``, ``act({env: (base, arm, cube)})``."""
 
@@ -302,7 +392,7 @@ class CabinetPool:
         self._plans: dict[int, tuple] = {}
         self._step: dict[int, int] = {}
         self._disturb: dict[int, Disturbance] = {}
-        self._calm: dict[int, int] = {}  # the step from which nothing is disturbed: the gripper closes on the box
+        self._size: dict[int, np.ndarray] = {}  # per step, how much of the disturbance (``_loud``)
         self.failed: list[int] = []
 
     def reset(self, requests: dict[int, tuple]) -> dict:
@@ -311,8 +401,7 @@ class CabinetPool:
             self._disturb[i] = Disturbance(*seed or (0,))
             try:
                 self._plans[i], self._step[i] = plan(moves, base, arm), 0
-                phases = self._plans[i][1]
-                self._calm[i] = phases.index(wbc.CLOSING) if wbc.CLOSING in phases else 10**9
+                self._size[i] = _loud(self._plans[i][1])
             except IkError as e:
                 print(f"[CabinetPool] env {i}: {e}", flush=True)
                 self.failed.append(i)
@@ -321,7 +410,6 @@ class CabinetPool:
     def act(self, requests: dict[int, tuple]) -> dict[int, PickCommand]:
         self.failed = []
         out = {}
-        fade = round(0.5 / DT)
         for i, (base, arm, *_) in requests.items():
             qs, phases, goals = self._plans[i]
             k = self._step[i]
@@ -329,7 +417,7 @@ class CabinetPool:
             tcp = arm_ik.fk(arm)
             tcp = geo.base_to_world(_pose7(tcp), base)
             j = min(k, len(qs) - 1)
-            size = float(np.clip((self._calm[i] - k) / fade, 0, 1))
+            size = float(self._size[i][j])
             out[i] = PickCommand(qs[j], np.zeros(3), phases[j] if k < len(qs) else wbc.DONE, _pose7(goals[j]), tcp,
                                  arm_offset=size * self._disturb[i](qs[j], base[2], k * DT))
         return out
@@ -342,3 +430,51 @@ class CabinetPool:
 
     def __exit__(self, *exc) -> None:
         pass
+
+
+def picking(sc) -> bool:
+    """The cabinet_full scenario starts with the door open and the hand free for the box."""
+    return sc.door <= cs.DOOR_OPEN[1] and not sc.drive and not sc.start_closed
+
+
+class CabinetFullPool(CabinetPool):
+    """cabinet_full: ``reset({env: (scenario, box pose, base_xy_yaw, arm_q, close_time)})``: the base drives (``BaseDrive``)
+    if the scenario says so, then the arm's plan from where the base stands."""
+
+    def __init__(self, *_args, **_kwargs):
+        super().__init__()
+        self._drives: dict[int, tuple] = {}  # env -> (BaseDrive, request)
+
+    @staticmethod
+    def _request(sc, box, base, arm, close) -> tuple:
+        return cabinet_full_moves(sc.door, box, close, tcp_in_world(base, arm), picking(sc)), base, arm, sc.disturb_seed
+
+    def reset(self, requests: dict[int, tuple]) -> dict:
+        now = {}
+        for i, (sc, box, base, arm, close) in requests.items():
+            self._drives.pop(i, None)
+            if sc.drive:
+                self._drives[i] = BaseDrive(sc.stop), (sc, box, close)
+            else:
+                now[i] = self._request(sc, box, base, arm, close)
+        return super().reset(now)
+
+    def act(self, requests: dict[int, tuple]) -> dict[int, PickCommand]:
+        out, arms, failed = {}, {}, []
+        for i, (base, arm, *rest) in requests.items():
+            if i in self._drives:
+                drive, (sc, box, close) = self._drives[i]
+                twist = drive(base)
+                if not drive.done:
+                    tcp = _pose7(tcp_in_world(base, arm))
+                    out[i] = PickCommand(np.asarray(sc.arm_start, dtype=float), twist, wbc.DRIVE, tcp, tcp)
+                    continue
+                del self._drives[i]
+                super().reset({i: self._request(sc, box, base, arm, close)})
+                if self.failed:
+                    failed.append(i)
+                    continue
+            arms[i] = (base, arm, *rest)
+        out.update(super().act(arms))
+        self.failed = failed
+        return out

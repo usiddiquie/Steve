@@ -186,7 +186,7 @@ class LiftJudge:
 
 
 class CabinetJudge:
-    """open_door and shelf_pick: over when the task's outcome (``tasks.Task.outcome``) has been a success for
+    """open_door, shelf_pick, cabinet_full: over when the task's outcome (``tasks.Task.outcome``) has been a success for
     ``HOLD_TIME`` (``done``), when the box has fallen (``dropped``), or at ``max_time``; success: still so at the end."""
 
     HOLD_TIME = 2.0
@@ -197,9 +197,13 @@ class CabinetJudge:
         self.t_picked: float | None = None  # when it first was a success
         self.over: str | None = None
 
+    def _outcome(self, cube_pose, gripper_closed: bool, door) -> dict:
+        r = self.task.outcome(self.scenario, cube_pose, wbc.DONE, door)
+        return {**r, "success": r["success"] and not (self.task.lets_go and gripper_closed)}
+
     def update(self, cube_pose, gripper_closed: bool, door, dt: float = pdata.POLICY_DT) -> str | None:
         self.t += dt
-        r = self.task.outcome(self.scenario, cube_pose, wbc.DONE, door)
+        r = self._outcome(cube_pose, gripper_closed, door)
         lift = float(cube_pose[2] - self.scenario.box_pose()[2])
         self.max_lift = max(self.max_lift, lift)
         self.held = self.held + dt if r["success"] else 0.0
@@ -214,7 +218,7 @@ class CabinetJudge:
         return self.over
 
     def result(self, cube_pose, gripper_closed: bool, door) -> dict:
-        r = self.task.outcome(self.scenario, cube_pose, wbc.DONE, door)
+        r = self._outcome(cube_pose, gripper_closed, door)
         lift = float(cube_pose[2] - self.scenario.box_pose()[2])
         return {**r, "door": float(np.asarray(door).reshape(-1)[0]), "lifted": lift, "reason": self.over, "time": self.t,
                 "picked": self.t_picked is not None, "t_picked": self.t_picked, "max_lift": self.max_lift,

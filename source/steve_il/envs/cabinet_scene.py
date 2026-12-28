@@ -37,6 +37,18 @@ BOX_SIDE_CLEARANCE = 0.13  # [m] the box's centre to the open door's edge and to
 DOOR_OPEN = (-cab.TRAVEL, -cab.TRAVEL + 0.03)  # [m] the door's joint in shelf_pick
 DOOR_CLOSED = (-0.01, 0.0)  # ... at the start of open_door
 DOOR_SUCCESS = -0.45  # [m] open_door has succeeded from here on
+# cabinet_full: drive up, open the door, take the box, put it on top (one standing place for all of it: IK 2026-12-28, the
+# gap 0.40 .. 0.53 m; closer than 0.47 the hand comes within 3 cm of the robot's own body when it pulls the box out)
+STOP_GAP = 0.50  # [m]
+STOP_X = cab.handle_x(True) - cab.TRAVEL / 2 - ARM_X  # [m] base_link's x: the arm in front of the middle of the handle's way
+START_GAP, START_X, START_YAW = (0.75, 1.15), 0.25, float(np.radians(10.0))  # [m], [m] +- from STOP_X, [rad] +-
+NEAR_GAP, NEAR_X, NEAR_YAW = (0.40, 0.75), 0.12, float(np.radians(5.0))  # starts near the stop: the end of the drive
+OFF_GAP, OFF_X, OFF_YAW = 0.03, 0.05, float(np.radians(2.5))  # +- of the stop: demonstrations that start with the arm at work
+DRIVE_SPEED = (0.25, 0.25, 0.3)  # [m/s, m/s, rad/s]
+TOP_BEHIND_EDGE = 0.05  # [m] the box's front face behind the top board's front edge
+TOP_Y, TOP_X_MARGIN = (0.05, 0.22), 0.05  # [m] success: the box's centre on the top
+TOP_REST = 0.012  # [m] ... its height within this of standing there
+TOP_TILT = float(np.radians(8.0))
 LIFT_SUCCESS, OUT_SUCCESS = 0.03, -0.06  # [m] shelf_pick: the box this far up, its centre's y before the cabinet
 TILT_SUCCESS = float(np.radians(20.0))
 
@@ -49,6 +61,8 @@ class CabinetScenario:
     box_xy_yaw: tuple[float, float, float]  # the box's centre and heading
     start_closed: bool = False  # the gripper is closed from the start (beside the handle: opening, it would grab the bar)
     disturb_seed: int = 0  # of the arm's disturbance in a demonstration (cabinet_expert.Disturbance; 0: none)
+    drive: bool = False  # cabinet_full: the base first drives to ``stop``
+    stop: tuple[float, float, float] = (STOP_X, -STOP_GAP - SIDE_REACH, 0.0)
 
     def box_pose(self) -> np.ndarray:
         x, y, yaw = self.box_xy_yaw
@@ -100,3 +114,21 @@ def sample_shelf_pick(rng: np.random.Generator) -> CabinetScenario:
     box = _box(rng)
     base, arm = _start(rng, (box[0] - 0.10, box[0] + 0.10))
     return CabinetScenario(base, arm, float(rng.uniform(*DOOR_OPEN)), box)
+
+
+def gap(base_xy_yaw) -> float:
+    """The footprint's distance to the right door's face (``base_y``'s inverse)."""
+    x, y, yaw = (float(v) for v in base_xy_yaw)
+    return -y + base_y(0.0, yaw)
+
+
+def sample_cabinet_full(rng: np.random.Generator, near: bool = False, stage: str = "drive") -> CabinetScenario:
+    """``drive``: from ``START_GAP`` away (``near``: at the end of the drive), the door closed; ``door``: at the stop, a
+    little off it, the door closed; ``pick``: the same, the door open."""
+    gaps, dx, dyaw = ((NEAR_GAP, NEAR_X, NEAR_YAW) if near else (START_GAP, START_X, START_YAW)) if stage == "drive" else (
+        (STOP_GAP - OFF_GAP, STOP_GAP + OFF_GAP), OFF_X, OFF_YAW)
+    yaw = float(rng.uniform(-dyaw, dyaw))
+    base = (STOP_X + float(rng.uniform(-dx, dx)), base_y(float(rng.uniform(*gaps)), yaw), yaw)
+    arm = np.asarray(ARM_REST) + rng.uniform(-ARM_START_NOISE, ARM_START_NOISE, 6)
+    door = float(rng.uniform(*(DOOR_OPEN if stage == "pick" else DOOR_CLOSED)))
+    return CabinetScenario(base, tuple(float(q) for q in arm), door, _box(rng), drive=stage != "pick")

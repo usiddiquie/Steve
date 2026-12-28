@@ -32,7 +32,8 @@ class PolicyConfig:
     image_mode: str = "rgbd"  # data.IMAGE_MODES: rgbd (4 channels) or masks (3)
     crop_tower: tuple[int, int] | None = None  # masks_two: the tower camera's crop (h, w)
     reference: bool = False  # the state ends with ``data.REFERENCE``: where the handle or the box was at the start
-    cabinet_depth: bool = False  # masks_cabinet: the tower camera's depth of the whole cabinet, not only of box and handle
+    cabinet_depth: bool | tuple[float, float] = False  # masks_cabinet: the tower camera's depth of the whole cabinet, not only of
+    # box and handle; from ``data.CABINET_DEPTH`` or this near and far distance [m]
     joints_only: bool = False  # the state is the arm joints and the gripper (data.JOINTS_DIM): no base pose, no odometry
     num_keypoints: int = 32  # spatial softmax
     image_features: int = 64
@@ -53,6 +54,8 @@ class PolicyConfig:
             d["crop"] = tuple(d["crop"])
         if d.get("crop_tower") is not None:
             d["crop_tower"] = tuple(d["crop_tower"])
+        if isinstance(d.get("cabinet_depth"), list):
+            d["cabinet_depth"] = tuple(d["cabinet_depth"])
         return cls(**d)
 
 

@@ -8,6 +8,8 @@
   ``pick_lift`` (``envs.approach_pick_*``, the ``approach_pick`` expert).
 * ``approach_pick_side``: approach_pick with the robot's right side to the table, where the tower's ZED 2i looks
   (``envs.approach_pick_side_*``; the policy sees both cameras).
+* ``open_door``, ``shelf_pick``: the cabinet on the robot's left, the base standing still (``envs.cabinet_*``, the
+  ``cabinet_expert``); ``cabinet_full``: drive up to it, open its door, take the box out and put it on top.
 * ``approach_stack``: as approach_pick, with a second (red-top) cube on the table, the target: pick the green cube
   and put it on the red one (``envs.approach_stack_*``, the ``approach_stack`` expert).
 
@@ -46,6 +48,8 @@ class Task:
     drives: bool = False  # the expert starts by driving up to the table (phase "drive")
     schedule: Callable = epi.GripperSchedule  # cube prim -> the gripper's schedule (``command``, ``close_time``)
     eval_sample: Callable | None = None  # the evaluation's scenarios (default: ``sample``)
+    max_time: float = epi.MAX_TIME  # [s] of expert time per episode
+    lets_go: bool = False  # a policy has succeeded only with the gripper open (rollout.CabinetJudge)
     outcome_obs: str | None = None  # a privileged observation term given to ``outcome`` as its last argument
 
     def client_cls(self):
@@ -55,10 +59,10 @@ class Task:
 
     def pool(self, envs: int, servers: int, mps: bool = True):
         """The experts of ``envs`` sub-envs: cuRobo servers, or this process for the scripted cabinet experts."""
-        if self.client == "CabinetPool":
-            from steve_il.planning.cabinet_expert import CabinetPool
+        if self.client in ("CabinetPool", "CabinetFullPool"):
+            from steve_il.planning import cabinet_expert
 
-            return CabinetPool()
+            return getattr(cabinet_expert, self.client)()
         from steve_il.planning.client import ExpertPool
 
         return ExpertPool(envs, servers, mps=mps, client_cls=self.client_cls())
@@ -349,9 +353,90 @@ def _shelf_pick() -> Task:
                          "a small yellow box.")
 
 
+class FullGripper(BoxGripper):
+    """cabinet_full: closed to open the door, open to take the box, closed around it, open to let go."""
+
+    closed = True
+
+    def start(self, scenario) -> None:
+        from steve_il.planning import cabinet_expert as ce
+
+        self.closed = not ce.picking(scenario)
+
+    def command(self, phase: str, dt: float) -> float:
+        from steve_il.robots.gripper import GRIP_OPEN, GRIP_TARGET
+
+        if phase == wbc.CLOSING:
+            self.closed = True
+            return super().command(phase, dt)
+        if phase == wbc.OPENING:
+            self.closed = False
+        return GRIP_TARGET if self.closed else GRIP_OPEN
+
+
+def cabinet_full_outcome(scenario, box_pose, phase: str, door) -> dict:
+    """``success``: the box stands on the cabinet's top near its front edge, the door is open."""
+    from steve_il.envs import cabinet as cab
+    from steve_il.envs import cabinet_scene as cs
+
+    b = np.asarray(box_pose, dtype=float)
+    door = float(np.asarray(door).reshape(-1)[0])
+    high, tilt = float(b[2] - cab.TOP - cs.BOX_SIZE[2] / 2), float(geo.quat_tilt(b[3:]))
+    on_top = (abs(high) < cs.TOP_REST and tilt < cs.TOP_TILT and cs.TOP_Y[0] < b[1] < cs.TOP_Y[1]
+              and abs(b[0]) < cab.WIDTH / 2 - cs.TOP_X_MARGIN)
+    return dict(door=door, above_top=high, tilt=tilt, box_x=float(b[0]), box_y=float(b[1]), lifted=float(b[2] - scenario.box_pose()[2]),
+                success=bool(phase == wbc.DONE and on_top and door <= cs.DOOR_SUCCESS))
+
+
+# where the cabinet_full demonstrations start: away from the cabinet / at the end of the drive; with the door ajar at the stop;
+# with the arm at work (as ``DOOR_STARTS``, ``BOX_STARTS``) and the base a little off the stop
+FULL_STARTS = {"drive": 0.34, "near": 0.14, "ajar": 0.05, "way": 0.07, "push": 0.10, "slipped": 0.05, "end": 0.04,
+               "pick_rest": 0.05, "pick_way": 0.08, "pick_near": 0.08}
+
+
+def _cabinet_full_starts(rng):
+    from steve_il.envs import cabinet as cab
+    from steve_il.envs import cabinet_scene as cs
+    from steve_il.planning import cabinet_expert as ce
+
+    kind = str(rng.choice(list(FULL_STARTS), p=list(FULL_STARTS.values())))
+    stage = "drive" if kind in ("drive", "near") else "pick" if kind.startswith("pick") else "door"
+    sc = cs.sample_cabinet_full(rng, near=kind == "near", stage=stage)
+    door, arm = sc.door, None
+    if kind in ("ajar", "push", "slipped"):
+        door = float(rng.uniform(-cab.TRAVEL + 0.03, 0.0))
+    elif kind == "end":
+        door = float(rng.uniform(-cab.TRAVEL, ce.DOOR_END + ce.AT_END - 0.002))
+    if kind == "way":
+        arm = ce.mid_start(ce.open_door_moves(door), sc.base_start, sc.arm_start, rng)
+    elif kind in ("push", "slipped", "end"):
+        arm = ce.door_start(kind, door, sc.base_start, sc.arm_start, rng)
+    elif kind == "pick_way":
+        arm = ce.mid_start(ce.shelf_pick_moves(sc.box_pose(), 1.0), sc.base_start, sc.arm_start, rng)
+    elif kind == "pick_near":
+        arm = ce.box_start(sc.box_pose(), sc.base_start, sc.arm_start, rng)
+    seed = int(rng.integers(1, 2**31)) if rng.random() < DISTURB_P else 0
+    return dataclasses.replace(
+        sc, door=door, disturb_seed=seed, arm_start=sc.arm_start if arm is None else tuple(arm),
+        drive=stage == "drive" or stage == "door" and arm is None,  # the arm at rest and the door not open: to the stop first
+        start_closed=arm is not None and kind in ("push", "slipped", "end"))
+
+
+def _cabinet_full() -> Task:
+    from steve_il.envs import cabinet_scene as cs
+
+    base = _cabinet_task("cabinet_full", _cabinet_full_starts, "sample_cabinet_full",
+                         lambda sc, box, base, arm, close: (sc, box.pose, base, arm, close), cabinet_full_outcome, FullGripper,
+                         {"door": cs.DOOR_SUCCESS, "box_y": list(cs.TOP_Y), "above_top": cs.TOP_REST, "stop_gap": cs.STOP_GAP},
+                         "a small yellow box.")
+    return dataclasses.replace(base, client="CabinetFullPool", env_cfg_name="steve_il.envs.cabinet_env_cfg:CabinetFullEnvCfg",
+                               fixed_base=False, drives=True, max_base_speed=cs.DRIVE_SPEED, max_time=100.0, lets_go=True)
+
+
 TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift, "approach_pick": _approach_pick,
          "approach_pick_side": _approach_pick_side,
-         "approach_stack": _approach_stack, "open_door": _open_door, "shelf_pick": _shelf_pick}
+         "approach_stack": _approach_stack, "open_door": _open_door, "shelf_pick": _shelf_pick,
+         "cabinet_full": _cabinet_full}
 
 
 def get(name: str) -> Task:

@@ -81,6 +81,8 @@ parser.add_argument("--blank", choices=("wrist", "tower"), default=None,
                     help="approach_pick_side: this camera sees nothing at all (the policy must do with the other)")
 parser.add_argument("--reference-noise", type=float, default=1.0,
                     help="open_door, shelf_pick: the error of the measured start position (data.REFERENCE_NOISE) times this")
+parser.add_argument("--start", choices=("drive", "door", "pick"), default="drive",
+                    help="cabinet_full: away from the cabinet, or at the stop with the door closed / open")
 parser.add_argument("--frame-gap", type=int, default=1,
                     help="steps between the two frames the policy sees (the robot's server skips frames when it is behind)")
 parser.add_argument("--sight-delay", type=int, default=0,
@@ -119,7 +121,8 @@ FINAL_STEPS = round(epi.FINAL_SETTLE_TIME / pdata.POLICY_DT)
 TASK = json.loads((args.run / "run.json").read_text())["config"].get("task", "pick_place")
 LIFT_TASK = TASK in ("pick_lift", "approach_pick", "approach_pick_side")  # pick the cube and lift it (success: LiftJudge)
 SEG = "instance_id_segmentation_fast"
-CABINET = TASK in ("open_door", "shelf_pick")  # both cameras, the base stands still
+FULL = TASK == "cabinet_full"  # ... after driving up to it
+CABINET = FULL or TASK in ("open_door", "shelf_pick")  # both cameras, the base stands still
 if TASK == "pick_lift":
     from steve_il.envs import pick_lift_scene as pls  # noqa: E402
     from steve_il.envs.pick_lift_env_cfg import VIDEO_SIZE, VIDEO_VIEWS, place_video_cameras, with_video_cameras  # noqa: E402
@@ -145,7 +148,7 @@ else:
 
     CAM_MODEL = None
 TASK_DEF = tasks.get(TASK)
-MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0, "approach_pick_side": 45.0, "open_door": 40.0, "shelf_pick": 40.0}.get(TASK, 60.0)
+MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0, "approach_pick_side": 45.0, "open_door": 40.0, "shelf_pick": 40.0, "cabinet_full": 110.0}.get(TASK, 60.0)
 REAL_HOLES = None if args.real_holes is None else torch.as_tensor(np.load(args.real_holes)["holes"]).bool()
 APPROACH = TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # the base drives up: report its closest approach
 STACK = TASK == "approach_stack"
@@ -159,7 +162,11 @@ if SIDE:
 if CABINET:
     from steve_il.envs.approach_pick_side_env_cfg import TOWER_CAM  # noqa: E402
     from steve_il.envs.cabinet_env_cfg import own_labels, with_tower_camera  # noqa: E402
+    from steve_il.envs import cabinet_scene as cabs  # noqa: E402
     from steve_il.robots import tower_camera as tcam  # noqa: E402
+
+    ZED = tcam.cabinet_camera(TASK)
+BASE_REST = 0.015  # [m/s], [rad/s] cabinet_full: a slower twist is none (as the bridge; the demonstrations' slowest is 0.03)
 
 
 def edge_gap(base) -> float:
@@ -254,12 +261,12 @@ class Evaluator:
         """The tower camera's image [N, 3, h, w] as the policy was trained on it."""
         depth, mask = self.tower.data.output["distance_to_image_plane"][..., 0], self.scene_labels(self.tower)
         if CABINET:  # rendered larger, the camera's own picture cut out
-            (x, y), z = tcam.centred(tcam.ZED_CABINET)[1], tcam.ZED_CABINET
+            (x, y), z = tcam.centred(ZED)[1], ZED
             depth, mask = (v[:, y:y + z.height, x:x + z.width] for v in (depth, mask))
         if args.sight_delay and CABINET:
             mask = self.late(mask, "tower", ds.MASK_TABLE if self.cabinet_depth else 0)
         if args.mask_noise and self.cabinet_depth:
-            mask = pdata.cabinet_mask_noise(mask, pdata.depth_mm_tensor(depth), self.cabinet_draws)
+            mask = pdata.cabinet_mask_noise(mask, pdata.depth_mm_tensor(depth), self.cabinet_draws, ZED)
         depth = pdata.depth_mm_tensor(pdata.center_crop(depth, self.crop_tower, h_axis=-2))
         mask = pdata.center_crop(mask, self.crop_tower, h_axis=-2)
         if args.mask_noise:
@@ -288,7 +295,8 @@ class Evaluator:
         To, gap = policy.cfg.obs_horizon, args.frame_gap
         N = self.n
         self.in_view = {}
-        scen = [(TASK_DEF.eval_sample or TASK_DEF.sample)(np.random.default_rng(s)) for s in seeds]
+        kw = {"stage": args.start} if FULL else {}
+        scen = [(TASK_DEF.eval_sample or TASK_DEF.sample)(np.random.default_rng(s), **kw) for s in seeds]
         obs = self.reset(scen)
         self.reference = None
         if policy.cfg.reference:  # as measured before a run on the robot: one error per episode
@@ -377,6 +385,9 @@ class Evaluator:
             if TASK_DEF.max_base_speed is not None:  # the base's speed limit, as in the collection (and on the robot)
                 over = np.abs(twist * BASE_SCALE) / np.asarray(TASK_DEF.max_base_speed)
                 twist = twist / np.maximum(1.0, over.max(axis=1, keepdims=True))
+            if FULL:
+                v = np.abs(twist * BASE_SCALE)
+                twist[(np.hypot(v[:, 0], v[:, 1]) < BASE_REST) & (v[:, 2] < BASE_REST)] = 0.0
             if APPROACH:
                 twist = twist * args.speed_scale
                 if args.base_stop is not None:
@@ -421,16 +432,17 @@ class Evaluator:
             target = obs["privileged"]["target_pose"].cpu().numpy().astype(float) if STACK else None
             door = obs["privileged"]["door_pos"].cpu().numpy() if CABINET else None
             tgt = (lambda i: (target[i],)) if STACK else (lambda i: (door[i],)) if CABINET else (lambda i: ())
-            if APPROACH:
+            if APPROACH or FULL:
                 base = obs["privileged"]["base_pose"].cpu().numpy().astype(float)
                 for i in range(N):
                     if stage[i] in ("run", "final"):
-                        min_gap[i] = min(min_gap[i], edge_gap(base[i]))
+                        min_gap[i] = min(min_gap[i], cabs.gap(base[i]) if FULL else edge_gap(base[i]))
             if args.trace:
                 b, q = (obs["privileged"]["base_pose"].cpu().numpy(), obs["policy"]["arm_joint_pos"].cpu().numpy())
                 for i, s in enumerate(seeds):
                     if stage[i] == "run":
-                        self.trace[s].append(np.r_[b[i], q[i], arm[i, -1], door[i].reshape(-1)[:1] if CABINET else np.nan])
+                        self.trace[s].append(np.r_[b[i], q[i], arm[i, -1], door[i].reshape(-1)[:1] if CABINET else np.nan,
+                                                   *((cube[i], closed[i], twist[i] * BASE_SCALE) if FULL else ())])
             for i in range(N):
                 if stage[i] == "settle":
                     left[i] -= 1
@@ -457,6 +469,10 @@ class Evaluator:
                                           **judge[i].result(cube[i], closed[i], *tgt(i)))
                         a = np.array(acc[i] or [0.0])
                         results[i]["arm_acc_p95"], results[i]["arm_acc_max"] = float(np.percentile(a, 95)), float(a.max())
+                        if FULL:
+                            b = base[i]
+                            results[i].update(min_gap=float(min_gap[i]), end_gap=float(cabs.gap(b)), end_x=float(b[0] - cabs.STOP_X),
+                                              end_yaw=float(b[2]))
                         if APPROACH:
                             results[i]["min_gap"] = float(min_gap[i])
                             results[i]["t_base_stop"] = t_stop[i]
@@ -496,7 +512,7 @@ def main() -> int:
     data_types = (*wcam.DATA_TYPES, SEG) if run_cfg.get("image_mode") in pdata.MASK_MODES else wcam.DATA_TYPES
     cfg = with_wrist_camera(TASK_DEF.env_cfg(), camera=CAM_MODEL, data_types=data_types)
     if TWO:
-        cfg = with_tower_camera(cfg, data_types=data_types)
+        cfg = with_tower_camera(cfg, data_types=data_types, **({"camera": ZED} if CABINET else {}))
     if args.video:
         cfg = with_video_cameras(cfg)
     cfg.scene.num_envs = min(args.envs, args.episodes)
@@ -549,6 +565,10 @@ def main() -> int:
             "sampling_ms_per_chunk": 1000 * t["inference"] / max(1, t["chunks"]),
             "wall_s": wall, "flow_steps": args.flow_steps or policy.cfg.flow_steps,
         }
+        if FULL:
+            print(f"base: closest to the door {min(r['min_gap'] for r in results):.3f} m, ends " + ", ".join(
+                f"{k} {np.min(v):.3f} .. {np.max(v):.3f}" for k, v in ((k, [r[k] for r in results]) for k in ("end_gap", "end_x", "end_yaw"))),
+                flush=True)
         if APPROACH:
             gaps = [r["min_gap"] for r in results]
             summary["min_gap_cm"] = {"min": 100 * min(gaps), "median": 100 * float(np.median(gaps)),
@@ -567,7 +587,7 @@ def main() -> int:
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
             f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
             f"{f'_gap{args.frame_gap}' if args.frame_gap != 1 else ''}{f'_sight{args.sight_delay}' if args.sight_delay else ''}"
-            f"{f'_blank{args.blank}' if args.blank else ''}"
+            f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}"
             f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"

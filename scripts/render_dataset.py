@@ -26,6 +26,9 @@ earlier state, a lag, would differ); the RGB difference is the renderer's accumu
 ``--video K``: MP4s of the first K episodes rendered (wrist RGB | depth 0-2 m [| approach_pick: table
 mask blue, cube mask green, approach_stack: red cube mask red], 10 fps) in logs/videos/.
 
+cabinet_full: as open_door, the tower camera's masks with the whole cabinet at once (``render/tower_mask_cabinet``), and only
+the kept rows rendered (masks and depth do not accumulate; its RGB is only for looking).
+
 ``--gt-mask``: instead, the cube's true mask in episodes that have images: the renderer's instance segmentation at
 the kept rows only (no settling: segmentation and depth do not accumulate over frames) -> ``render/wrist_mask_gt``
 (``collect.dataset.add_render_arrays``), to measure the detector + SAM 2 masks against. The depth is rendered again
@@ -56,6 +59,8 @@ parser.add_argument("--gt-mask", action="store_true", help="render the cube's tr
 parser.add_argument("--cabinet-mask", action="store_true",
                     help="open_door, shelf_pick, already rendered: add the tower camera's masks with the whole cabinet\n"
                     "(render/tower_mask_cabinet), kept rows only as --gt-mask, compared with the stored masks and depth")
+parser.add_argument("--fast", action="store_true",
+                    help="open_door, shelf_pick: as cabinet_full, only the kept rows, the tower masks with the whole cabinet at once")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -72,11 +77,13 @@ from steve_il.envs.pick_place_env_cfg import WRIST_CAM, PickPlaceEnvCfg, with_wr
 from steve_il.robots import wrist_camera as wcam  # noqa: E402
 
 TASK = json.loads((args.data / ds.META).read_text()).get("task", "pick_place")
-CABINET = TASK in ("open_door", "shelf_pick")  # labels: the box MASK_CUBE, the red handle MASK_TARGET; the doors replayed
+FULL = TASK == "cabinet_full"  # labels with the whole cabinet at once, only the kept rows rendered (nobody needs its RGB)
+FAST = FULL or args.fast
+CABINET = FULL or TASK in ("open_door", "shelf_pick")  # labels: the box MASK_CUBE, the red handle MASK_TARGET; the doors replayed
 TOWER = TASK == "approach_pick_side" or CABINET  # also the tower camera: render/tower_mask, render/tower_depth_mm
 MASKS = CABINET or TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # table and cube (and target) masks in the main pass
-if args.cabinet_mask and not CABINET:
-    raise SystemExit("--cabinet-mask is for open_door and shelf_pick")
+if args.cabinet_mask and (FULL or not CABINET) or args.fast and not CABINET:
+    raise SystemExit("--cabinet-mask and --fast are for open_door and shelf_pick")
 TARGET = TASK == "approach_stack"  # the red cube, replayed from state/target_pose
 if CABINET or TASK in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack"):
     if TASK == "pick_lift":
@@ -113,7 +120,7 @@ CAMERA = ({"width": wcam.WIDTH, "height": wcam.HEIGHT, "hfov_deg": wcam.HFOV_DEG
            "mount_pos": list(CAM_MODEL.mount_pos), "mount_wxyz": list(CAM_MODEL.mount_wxyz), "clip": list(CAM_MODEL.clip),
            "depth": "distance to the image plane, uint16 mm, 0 = no hit"})
 if TOWER:
-    ZED = tcam.ZED_CABINET if CABINET else tcam.ZED
+    ZED = tcam.cabinet_camera(TASK) if CABINET else tcam.ZED
     TH, TW = ZED.height, ZED.width
     CAMERA = {**CAMERA, "tower": {"model": ZED.name, "width": TW, "height": TH, "fx": ZED.fx, "fy": ZED.fy,
                                   "cx": ZED.cx, "cy": ZED.cy, "mount_link": tcam.MOUNT_LINK,
@@ -139,7 +146,7 @@ class Job:
             self.depth_stored = f["render/wrist_depth_mm"][()] if gt_mask else None
             self.tower_stored = (f["render/tower_mask"][()], f["render/tower_depth_mm"][()]) if args.cabinet_mask else None
         # row being rendered (negative: settling on row 0); --gt-mask: only the kept rows, no settling
-        self.k, self.step = (0, ds.RENDER_PERIOD) if gt_mask or args.cabinet_mask else (-SETTLE_RENDERS, 1)
+        self.k, self.step = (0, ds.RENDER_PERIOD) if gt_mask or args.cabinet_mask or FAST else (-SETTLE_RENDERS, 1)
         self.rgb = np.zeros((len(self.rows), H, W, 3), np.uint8)
         self.depth = np.zeros((len(self.rows), H, W), np.uint16)
         self.mask = np.zeros((len(self.rows), H, W), np.uint8)
@@ -180,7 +187,7 @@ def write_video(job: Job, phases: list[str]) -> Path:
 def main() -> int:
     root = args.data
     meta = json.loads((root / ds.META).read_text())
-    render_meta = {"period": ds.RENDER_PERIOD, "every_row_rendered": True, "settle_renders": SETTLE_RENDERS,
+    render_meta = {"period": ds.RENDER_PERIOD, "every_row_rendered": not FAST, "settle_renders": 0 if FAST else SETTLE_RENDERS,
                    "camera": {**CAMERA, "tiled": not args.no_tiled}}
     if (root / ds.RENDER).exists():
         if json.loads((root / ds.RENDER).read_text()) != json.loads(json.dumps(render_meta)):
@@ -206,7 +213,7 @@ def main() -> int:
     data_types = (*wcam.DATA_TYPES, SEG) if args.gt_mask or MASKS else wcam.DATA_TYPES
     cfg = with_wrist_camera(EnvCfg(), tiled=not args.no_tiled, data_types=data_types, camera=CAM_MODEL)
     if TOWER:
-        cfg = with_tower_camera(cfg, tiled=not args.no_tiled, data_types=data_types)
+        cfg = with_tower_camera(cfg, tiled=not args.no_tiled, data_types=data_types, **({"camera": ZED} if CABINET else {}))
     cfg.scene.num_envs = min(args.envs, len(todo))
     env = ManagerBasedRLEnv(cfg)
     env.reset()
@@ -227,7 +234,7 @@ def main() -> int:
     def scene_labels(ids: list[int], cam=cam) -> np.ndarray:
         """Per pixel: ds.MASK_TABLE where the table is, ds.MASK_CUBE where the cube is, else 0 (uint8)."""
         if TOWER:  # only the sub-env's own table and cube
-            kw = {"cabinet": True} if args.cabinet_mask and cam is tower else {}
+            kw = {"cabinet": True} if (args.cabinet_mask or FAST) and cam is tower else {}
             return own_labels(cam, SEG, ids, **kw).cpu().numpy()
         labels = cam.data.info[SEG]["idToLabels"]
         seg = cam.data.output[SEG][ids, ..., 0]
@@ -339,7 +346,7 @@ def main() -> int:
                         "source": f"renderer {SEG}: {ds.MASK_TABLE} */cabinet, {ds.MASK_CUBE} */cube, {ds.MASK_TARGET} its red handle"})
                 else:
                     ds.write_render(job.path, job.rows, job.rgb, job.depth, extra={
-                        ds.TOWER_MASK: job.tower_mask, ds.TOWER_DEPTH: job.tower_depth} if TOWER else None)
+                        ds.TOWER_CABINET if FAST else ds.TOWER_MASK: job.tower_mask, ds.TOWER_DEPTH: job.tower_depth} if TOWER else None)
                     if MASKS:
                         ds.add_render_arrays(job.path, {ds.MASK: job.mask}, attrs={
                             "source": f"renderer {SEG}: {ds.MASK_TABLE} prims under */table, {ds.MASK_CUBE} */cube"

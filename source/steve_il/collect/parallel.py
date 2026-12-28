@@ -68,10 +68,11 @@ class Slot:
 
 
 class ParallelExpertRunner:
-    def __init__(self, env, pool, next_seed: Callable[[], int | None], max_time: float = epi.MAX_TIME,
+    def __init__(self, env, pool, next_seed: Callable[[], int | None], max_time: float | None = None,
                  record: bool = False, task: tasks.Task | None = None):
-        self.env, self.pool, self.next_seed, self.max_time, self.record = env, pool, next_seed, max_time, record
+        self.env, self.pool, self.next_seed, self.record = env, pool, next_seed, record
         self.task = task or tasks.get("pick_place")
+        self.max_time = max_time or self.task.max_time
         self.n = env.num_envs
         self.dt = env.step_dt
         self.device = env.device
@@ -157,6 +158,8 @@ class ParallelExpertRunner:
                 s = self.slots[i]
                 prim = self.task.cube_prim(cube[i])
                 s.schedule = self.task.schedule(prim)
+                if hasattr(s.schedule, "start"):
+                    s.schedule.start(s.scenario)
                 requests[i] = self.task.expert_reset_args(s.scenario, prim, base[i], arm[i], s.schedule.close_time)
                 s.stage, s.phase = EXPERT, wbc.DRIVE if self.task.drives else wbc.APPROACH
                 s.phase_start = {s.phase: 0.0}

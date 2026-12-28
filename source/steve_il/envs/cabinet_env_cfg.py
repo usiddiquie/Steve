@@ -22,6 +22,7 @@ from steve_il.envs.steve_env_cfg import SteveEnvCfg, SteveSceneCfg
 from steve_il.envs.whole_body_pick_env_cfg import _spawn_cfg
 from steve_il.envs.whole_body_scene import ObjectSpec
 from steve_il.robots import steve_names as n
+from steve_il.robots.base_response import BaseResponseCfg
 from steve_il.robots import tower_camera as tcam
 
 CABINET_USD = PROJECT_ROOT / "assets" / "cabinet" / "usd" / "cabinet.usd"
@@ -99,6 +100,26 @@ class CabinetEnvCfg(SteveEnvCfg):
         self.scene.robot.spawn.articulation_props = self.scene.robot.spawn.articulation_props.replace(
             solver_position_iteration_count=SOLVER_STEPS)
         self.actions.base.response = None  # ideal base: a zero twist holds it still
+
+
+@configclass
+class CabinetFullObservationsCfg(CabinetObservationsCfg):
+    @configclass
+    class PrivilegedCfg(CabinetObservationsCfg.PrivilegedCfg):
+        base_vel = ObsTerm(func=mdp.base_velocity_body)  # body frame, true
+
+    privileged: PrivilegedCfg = PrivilegedCfg()
+
+
+@configclass
+class CabinetFullEnvCfg(CabinetEnvCfg):
+    """cabinet_full: the base drives, through the swerve response model (``robots/base_response.py``)."""
+
+    observations: CabinetFullObservationsCfg = CabinetFullObservationsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actions.base.response = BaseResponseCfg()
 
 
 def with_tower_camera(cfg, camera=tcam.ZED_CABINET, **kwargs):
