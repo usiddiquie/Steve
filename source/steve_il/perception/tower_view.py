@@ -143,17 +143,23 @@ BOX_DEPTH = 0.144  # [m] the Corny box, away from the robot
 
 class CabinetView(TowerView):
     """The tower camera turned to the left, for open_door and shelf_pick: the box and the red handle, no table, no gap;
-    ``cabinet``: the rest of the cabinet too, as ``MASK_TABLE`` (``PolicyConfig.cabinet_depth``)."""
+    ``cabinet``: the rest of the cabinet too, as ``MASK_TABLE`` (``PolicyConfig.cabinet_depth``). ``full``: cabinet_full's
+    wider view."""
 
     VIEW = tcam.LEFT_VIEW
+    cam = tcam.ZED_CABINET
 
     @classmethod
-    def load(cls, detector, segmenter, scale: float = 0.5, cabinet: bool = False) -> CabinetView:
+    def load(cls, detector, segmenter, scale: float = 0.5, cabinet: bool = False,
+             full: bool = False) -> CabinetView:
         from .zed_depth import Rectifier, StereoDepth
 
         rect = Rectifier()
-        return cls(rect, StereoDepth(rect, scale=scale),
+        view = cls(rect, StereoDepth(rect, scale=scale),
                    SceneMasker(detector, segmenter, cube=BOX, table=CABINET if cabinet else None, target=HANDLE, size=SIZE), None)
+        if full:
+            view.VIEW, view.cam = tcam.FULL_VIEW, tcam.ZED_FULL
+        return view
 
     def clean(self, labels: np.ndarray, depth_m: np.ndarray) -> np.ndarray:
         return labels
@@ -165,8 +171,12 @@ class CabinetView(TowerView):
         self.reset()
         labels, depth, _ = self.step(both)
         self.reset()
-        out = locate(labels, depth)
-        return {**out, "front": cabinet_front(depth, out["handle"])}
+        return self.measure(labels, depth)
+
+    def measure(self, labels: np.ndarray, depth_mm: np.ndarray) -> dict[str, np.ndarray]:
+        """``where`` from a frame's finished labels and depth."""
+        out = locate(labels, depth_mm, self.cam)
+        return {**out, "front": cabinet_front(depth_mm, out["handle"], self.cam)}
 
     def gap_from_depth(self, depth_m: np.ndarray, every: int = 2) -> dict:
         return {"ok": False, "why": "the base stands still"}

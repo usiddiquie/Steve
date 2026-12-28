@@ -245,6 +245,9 @@ class ApproachSession:
                      "tower_cube_state": np.int64(last.tower_states["cube"]),
                      "tower_table_state": np.int64(last.tower_states.get("table", -1)),
                      "tower_target_state": np.int64(last.tower_states.get("target", -1))}
+            if cfg.task == "cabinet_full":  # for the bridge's checks on the base's way only: the policy is not told
+                m = self.tower.measure(*last.tower_seen[:2])
+                extra |= {"handle": m["handle"], "front": m["front"]}
         return {**extra, "arm": chunk[:, pdata.ARM].astype(np.float64), "closed": chunk[:, pdata.GRIPPER] > 0.5,
                 "twist": base_twist(chunk[:, pdata.BASE]), "frames": np.array([f.index for f in frames]),
                 "labels": np.stack([f.labels for f in frames]),

@@ -126,7 +126,8 @@ def main() -> None:
     ckpt = torch.load(args.run / f"ckpt_{args.ckpt:06d}.pt", map_location=dev, weights_only=True)
     policy = FlowMatchingPolicy.from_checkpoint(ckpt).to(dev).eval()
     cfg = policy.cfg
-    if cfg.task not in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack", "open_door", "shelf_pick"):
+    if cfg.task not in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack", "open_door", "shelf_pick",
+                        "cabinet_full"):
         raise SystemExit(f"{args.run}: a {cfg.task} policy")
     gen = torch.Generator(device=dev).manual_seed(args.seed)
     print(f"policy {args.run.name} step {args.ckpt}: {cfg.task}, {cfg.image_mode}, crop {cfg.crop}, obs "
@@ -147,7 +148,8 @@ def main() -> None:
 
         over = {k: v for k, v in (("prompt", args.cube_prompt), ("box_threshold", args.cube_threshold)) if v is not None}
         masker = SceneMasker.load(str(dev), cube=dataclasses.replace(BOX, **over), table=None, target=HANDLE)
-        tower = CabinetView.load(masker.detector, masker.segmenter, cabinet=cfg.cabinet_depth)
+        tower = CabinetView.load(masker.detector, masker.segmenter, cabinet=bool(cfg.cabinet_depth),
+                                 full=cfg.task == "cabinet_full")
         for _ in range(3):  # the first depth images are slow
             tower.stereo(*tower.rectifier(np.zeros((720, 2560, 3), np.uint8)))
         session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples,
