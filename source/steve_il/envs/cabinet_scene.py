@@ -39,11 +39,11 @@ DOOR_CLOSED = (-0.01, 0.0)  # ... at the start of open_door
 DOOR_SUCCESS = -0.45  # [m] open_door has succeeded from here on
 # cabinet_full: drive up, open the door, take the box, put it on top (one standing place for all of it: IK 2026-12-28, the
 # gap 0.40 .. 0.53 m; closer than 0.47 the hand comes within 3 cm of the robot's own body when it pulls the box out)
-STOP_GAP = 0.50  # [m]
+STOP_GAP = 0.51  # [m]
 STOP_X = cab.handle_x(True) - cab.TRAVEL / 2 - ARM_X  # [m] base_link's x: the arm in front of the middle of the handle's way
 START_GAP, START_X, START_YAW = (0.75, 1.15), 0.25, float(np.radians(10.0))  # [m], [m] +- from STOP_X, [rad] +-
 NEAR_GAP, NEAR_X, NEAR_YAW = (0.40, 0.75), 0.12, float(np.radians(5.0))  # starts near the stop: the end of the drive
-OFF_GAP, OFF_X, OFF_YAW = 0.03, 0.05, float(np.radians(2.5))  # +- of the stop: demonstrations that start with the arm at work
+OFF_GAP, OFF_X, OFF_YAW = 0.02, 0.05, float(np.radians(2.5))  # +- of the stop: demonstrations that start with the arm at work
 DRIVE_SPEED = (0.25, 0.25, 0.3)  # [m/s, m/s, rad/s]
 TOP_BEHIND_EDGE = 0.05  # [m] the box's front face behind the top board's front edge
 TOP_Y, TOP_X_MARGIN = (0.05, 0.22), 0.05  # [m] success: the box's centre on the top
