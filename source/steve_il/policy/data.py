@@ -19,6 +19,9 @@ same with the red cube's mask as well (cube, target, table, depth: 4 channels). 
 pair); a camera that does not see the cube has an empty cube mask, and in training one camera is now and then blank
 (``WRIST_BLANK_P``, ``TOWER_BLANK_P``), so that the policy learns to use either. ``masks_cabinet`` (open_door, shelf_pick):
 both cameras every step as ``masks_two``, the channels the box's mask, the red handle's mask and the depth inside them.
+With ``PolicyConfig.cabinet_depth`` the tower camera's depth is that of the whole cabinet (``dataset.TOWER_CABINET``: the
+rest of it labelled ``MASK_TABLE``), scaled to ``CABINET_DEPTH``: how far the door is open can be seen; with
+``PolicyConfig.joints_only`` the low-dimensional state is only the arm joints and the gripper (``JOINTS_DIM``).
 
 A training sample at step ``j``: observations of steps ``j - OBS_HORIZON + 1 .. j`` (the first repeated at the
 start) and the actions of steps ``j .. j + HORIZON - 1`` (the last repeated past the end); arm targets relative to
@@ -45,10 +48,15 @@ N_ACTION_STEPS = 8  # of which it executes (eval)
 POLICY_DT = ds.RENDER_PERIOD / 30.0  # [s]
 LOWDIM = ("arm_q", 6), ("gripper", 1), ("base_xy", 2), ("base_yaw_sin_cos", 2), ("odom_twist", 3)
 LOWDIM_DIM = sum(d for _, d in LOWDIM)
+JOINTS_DIM = 7  # LOWDIM's first: arm_q, gripper (``PolicyConfig.joints_only``)
 REFERENCE = 3  # open_door, shelf_pick (``PolicyConfig.reference``): after LOWDIM, ``cabinet_scene.reference``, the same all episode
 REFERENCE_NOISE = (0.008, 0.008, 0.01)  # [m], [m], [rad] (standard deviation): measured from the tower camera's picture
 BASE, ARM, GRIPPER = slice(0, 3), slice(3, 9), 9
 ACTION_DIM = 10
+
+
+def lowdim_dim(reference=False, joints_only: bool = False) -> int:
+    return (JOINTS_DIM if joints_only else LOWDIM_DIM) + (REFERENCE if reference else 0)
 
 
 def lowdim_obs(arm_q, gripper, base_pose, odom) -> np.ndarray:
@@ -140,24 +148,29 @@ def image_tensor(rgb: torch.Tensor, depth_mm: torch.Tensor) -> torch.Tensor:
 
 
 def mask_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, target: bool = False,
-                      max_depth: float = wcam.DEPTH_MAX) -> torch.Tensor:
+                      max_depth: float = wcam.DEPTH_MAX, near: float = 0.0) -> torch.Tensor:
     """uint8 labels [..., H, W] (``dataset.MASK_TABLE`` / ``MASK_CUBE`` / ``MASK_TARGET``) and depth [..., H, W] in mm
     (int32, 0 = none) -> float [..., C, H, W] in [0, 1]: the cube's mask, (``target``: the target's mask,) the table's
     mask, and the depth inside any of them as ``1 - d / DEPTH_MAX`` (nearer is larger; 0: outside the masks, no depth,
-    or beyond ``DEPTH_MAX``; ``max_depth``: the tower camera's instead)."""
+    or beyond ``DEPTH_MAX``; ``max_depth``: the tower camera's instead; ``near``: 1 from there on)."""
     cube = mask == ds.MASK_CUBE
     table = mask == ds.MASK_TABLE
     tgt = mask == ds.MASK_TARGET
     d = depth_mm.float() / 1000.0
     ok = (cube | table | (tgt if target else torch.zeros_like(cube))) & (d > 0) & (d < max_depth)
-    depth = torch.where(ok, 1.0 - d / max_depth, torch.zeros_like(d))
+    depth = torch.where(ok, ((max_depth - d) / (max_depth - near)).clamp(max=1.0), torch.zeros_like(d))
     chans = [cube.float(), tgt.float(), table.float(), depth] if target else [cube.float(), table.float(), depth]
     return torch.stack(chans, dim=-3)
 
 
-def tower_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, image_mode: str = "masks_two") -> torch.Tensor:
+CABINET_DEPTH = (0.6, 2.0)  # [m] the tower camera's depth from 1 to 0, ``cabinet_depth`` (the cabinet: 0.75 .. 1.55 m)
+
+
+def tower_image_tensor(mask: torch.Tensor, depth_mm: torch.Tensor, image_mode: str = "masks_two",
+                       cabinet_depth: bool = False) -> torch.Tensor:
     """``masks_tensor`` for the tower camera (its depth range)."""
-    return masks_tensor(image_mode, mask, depth_mm, max_depth=tcam.ZED.max_depth)
+    near, far = CABINET_DEPTH if cabinet_depth else (0.0, tcam.ZED.max_depth)
+    return masks_tensor(image_mode, mask, depth_mm, max_depth=far, near=near)
 
 
 FILL_ITERS = 32  # [px] fill_depth_holes reaches this far into a hole
@@ -199,13 +212,13 @@ def fill_depth_holes(mask: torch.Tensor, depth_mm: torch.Tensor, labels=(1,), it
 
 
 def masks_tensor(image_mode: str, mask: torch.Tensor, depth_mm: torch.Tensor,
-                 max_depth: float = wcam.DEPTH_MAX) -> torch.Tensor:
+                 max_depth: float = wcam.DEPTH_MAX, near: float = 0.0) -> torch.Tensor:
     """``mask_image_tensor`` for a mask image mode (``MASK_MODES``)."""
     if image_mode not in MASK_MODES:
         raise ValueError(f"{image_mode!r} is not a mask image mode")
-    if image_mode == "masks_cabinet":  # the box, the handle, the depth inside them
-        return mask_image_tensor(mask, depth_mm, target=True, max_depth=max_depth)[..., (0, 1, 3), :, :]
-    return mask_image_tensor(mask, depth_mm, target=image_mode == "masks_target", max_depth=max_depth)
+    if image_mode == "masks_cabinet":  # the box, the handle, the depth inside them (and inside MASK_TABLE: the cabinet, if labelled)
+        return mask_image_tensor(mask, depth_mm, target=True, max_depth=max_depth, near=near)[..., (0, 1, 3), :, :]
+    return mask_image_tensor(mask, depth_mm, target=image_mode == "masks_target", max_depth=max_depth, near=near)
 
 
 # What the masks of Grounding DINO + SAM 2 on the real wrist images do that the renderer's do not (per observation
@@ -225,6 +238,34 @@ DEPTH_NOISE = 0.003  # [m] x (depth [m])^2: the D435i's error grows with the squ
 TOWER_EDGE = (0.4, 0.0)  # MASK_EDGE_P, MASK_EDGE_2PX_P of the tower camera (3 of its image's pixels are one here)
 WRIST_BLANK_P, TOWER_BLANK_P = 0.05, 0.10  # masks_two: one camera's image empty for a whole sample
 DEPTH_OFFSET = 0.01  # relative, uniform +- per frame (calibration)
+
+
+# the whole cabinet's mask on the real pictures of 2026-12-27 (SAM 2): the white top left out when overexposed, the blocks
+# mostly in; the arm in front cuts it in two and the part beyond it may get lost (a guess: no picture of that yet)
+CABINET_TOP_P, CABINET_BLOCKS_P, CABINET_PART_P = 0.35, 0.3, 0.12  # per sample: without them
+CABINET_TOP_Z, CABINET_BLOCKS_Z = 0.915, 0.15  # [m] above / below: the top, the blocks
+CABINET_PART = (0.1, 0.45)  # of the image's width, from its right edge
+
+
+def _tower_height(device) -> tuple[torch.Tensor, float]:
+    """Height above the floor of the cabinet policies' tower image: depth [m] x the first [H, W] + the second."""
+    cam = tcam.ZED_CABINET
+    v, u = np.mgrid[0:cam.height, 0:cam.width]
+    ray = np.stack([(u - cam.cx) / cam.fx, (v - cam.cy) / cam.fy, np.ones(u.shape)], -1) @ cam.mount_rotation().T
+    return torch.tensor(ray[..., 2], dtype=torch.float32, device=device), cam.mount_pos[2] + tcam.FOOT_Z
+
+
+def cabinet_mask_noise(mask: torch.Tensor, depth_mm: torch.Tensor, draws: torch.Tensor) -> torch.Tensor:
+    """The tower camera's whole labels [N, 144, 256] with ``MASK_TABLE`` (the cabinet) missing where SAM 2 may leave it out;
+    ``draws`` [N, 4] in [0, 1): the same for all frames of a sample (an episode)."""
+    slope, z0 = _tower_height(mask.device)
+    z = depth_mm.float() / 1000.0 * slope + z0
+    top, blocks, part = (draws[:, k] < p for k, p in enumerate((CABINET_TOP_P, CABINET_BLOCKS_P, CABINET_PART_P)))
+    W = mask.shape[-1]
+    cut = W * (1 - CABINET_PART[0] - (CABINET_PART[1] - CABINET_PART[0]) * draws[:, 3])
+    gone = (top[:, None, None] & (z > CABINET_TOP_Z)) | (blocks[:, None, None] & (z < CABINET_BLOCKS_Z)) | (
+        part[:, None, None] & (torch.arange(W, device=mask.device)[None, None] >= cut[:, None, None]))
+    return torch.where(gone & (mask == ds.MASK_TABLE), torch.zeros_like(mask), mask)
 
 
 def _grow(x: torch.Tensor, px: int) -> torch.Tensor:
@@ -376,11 +417,11 @@ class ChunkDataset:
 
     def __init__(self, paths: list[Path], device: str | torch.device = "cpu", obs_horizon: int = OBS_HORIZON,
                  horizon: int = HORIZON, min_depth_mm: int = 0, image_mode: str = "rgbd",
-                 reference: str | None = None):
+                 reference: str | None = None, cabinet_depth: bool = False, joints_only: bool = False):
         """``min_depth_mm``: nearer depth becomes "no hit" (0), as the real camera gives none there (the D435i:
         155 mm; the renderer sees everything, the fingers included). ``image_mode``: ``rgbd`` keeps the RGB, ``masks``
         the scene masks instead (``render/wrist_mask``). ``reference``: the task whose ``episode_reference`` is added to
-        the low-dimensional state."""
+        the low-dimensional state. ``cabinet_depth``, ``joints_only``: see ``PolicyConfig``."""
         if image_mode not in IMAGE_MODES:
             raise ValueError(f"image_mode {image_mode!r}: one of {list(IMAGE_MODES)}")
         self.image_mode = image_mode
@@ -396,8 +437,8 @@ class ChunkDataset:
         if self.packed is None:
             self.rgb = torch.empty((n, H, W, 3) if not masks else (n, H, W), dtype=torch.uint8, device=dev)  # or the masks
             self.depth = torch.empty((n, H, W), dtype=torch.int16, device=dev)
-        self.reference = reference
-        self.lowdim = torch.empty((n, LOWDIM_DIM + (REFERENCE if reference else 0)), device=dev)
+        self.reference, self.cabinet_depth = reference, cabinet_depth
+        self.lowdim = torch.empty((n, lowdim_dim(reference, joints_only)), device=dev)
         self.arm_q = torch.empty((n, 6), device=dev)
         self.action = torch.empty((n, ACTION_DIM), device=dev)
         self.obs_idx = torch.empty((n, obs_horizon), dtype=torch.long, device=dev)
@@ -407,6 +448,10 @@ class ChunkDataset:
         for k, (p, T) in enumerate(zip(self.paths, lengths)):
             e = ds.read_episode(p)
             s = episode_steps(e)
+            if cabinet_depth:
+                s["tower_mask"] = e.get(f"render/{ds.TOWER_CABINET}")
+            if joints_only:
+                s["lowdim"] = s["lowdim"][:, :JOINTS_DIM]
             if reference:
                 s["lowdim"] = np.concatenate([s["lowdim"], np.tile(episode_reference(e, reference), (T, 1))], axis=1)
             if len(s["action"]) != T:
@@ -422,7 +467,7 @@ class ChunkDataset:
                 d = np.where(d < min_depth_mm, 0, d)
             if self.packed is not None:
                 if s["tower_mask"] is None:
-                    raise ValueError(f"{p}: no render/{ds.TOWER_MASK}")
+                    raise ValueError(f"{p}: no render/{ds.TOWER_CABINET if cabinet_depth else ds.TOWER_MASK}")
                 self.packed[0].put(start, s["mask"], d)
                 self.packed[1].put(start, s["tower_mask"], s["tower_depth_mm"])
             else:
@@ -521,6 +566,9 @@ class ChunkDataset:
         for frames, crop, gone, edge, to_tensor in zip(
                 self.packed, crops, blanks, ((MASK_EDGE_P, MASK_EDGE_2PX_P), TOWER_EDGE), (masks_tensor, tower_image_tensor)):
             mask, depth = (x.to(out) for x in frames.get(flat))
+            if jitter and self.cabinet_depth and frames is self.packed[1]:
+                draws = torch.rand(B, 4, device=self.device, generator=generator).to(out)
+                mask = cabinet_mask_noise(mask, depth, draws.repeat_interleave(To, 0))
             H, W = mask.shape[1:]
             ch, cw = crop_hw(crop)
             if random_crop:
@@ -536,7 +584,7 @@ class ChunkDataset:
                 mask, depth = mask_noise(mask, depth, generator=generator if out == self.device else None, edge=edge,
                                          target=self.image_mode == "masks_cabinet")
                 mask[gone.repeat_interleave(To)] = 0
-            x = to_tensor(self.image_mode, mask, depth) if to_tensor is masks_tensor else to_tensor(mask, depth, self.image_mode)
+            x = to_tensor(self.image_mode, mask, depth) if to_tensor is masks_tensor else to_tensor(mask, depth, self.image_mode, self.cabinet_depth)
             images.append(x.reshape(B, To, 3, ch, cw))
         return Batch(tuple(images), lowdim, action)
 

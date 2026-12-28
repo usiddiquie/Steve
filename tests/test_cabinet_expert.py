@@ -82,6 +82,41 @@ class TestInput(unittest.TestCase):
         self.assertEqual((int(x[0, 0].sum()), int(x[0, 1].sum())), (16, 10))
         self.assertAlmostEqual(float(x[0, 2].sum()), 26 * 0.5, places=3)
 
+    def test_depth_of_the_whole_cabinet(self):
+        mask = torch.zeros(1, 20, 30, dtype=torch.uint8)
+        mask[0, :, :25], mask[0, 5:9, 5:9], mask[0, 2:12, 20] = ds.MASK_TABLE, ds.MASK_CUBE, ds.MASK_TARGET
+        depth = torch.full((1, 20, 30), 1300, dtype=torch.int32)
+        x = pdata.tower_image_tensor(mask, depth, "masks_cabinet", cabinet_depth=True)
+        self.assertEqual((int(x[0, 0].sum()), int(x[0, 1].sum())), (16, 10))  # the masks as without
+        self.assertAlmostEqual(float(x[0, 2].sum()), 20 * 25 * 0.5, places=2)  # half way from 0.6 to 2.0 m
+
+    def test_cabinet_mask_noise(self):
+        from steve_il.perception.tower_view import heights
+        from steve_il.robots import tower_camera as tcam
+
+        depth = torch.full((4, 144, 256), 1000, dtype=torch.int32)
+        depth[:, :72] = 700
+        mask = torch.full((4, 144, 256), ds.MASK_TABLE, dtype=torch.uint8)
+        mask[:, 60:70, 240:250] = ds.MASK_CUBE
+        draws = torch.tensor([[0.9, 0.9, 0.9, 0.5], [0.0, 0.9, 0.9, 0.5], [0.9, 0.0, 0.9, 0.5], [0.9, 0.9, 0.0, 0.0]])
+        m = pdata.cabinet_mask_noise(mask, depth, draws)
+        z = heights(depth[0].numpy() / 1000.0, tcam.ZED_CABINET)
+        table = mask[0].numpy() == ds.MASK_TABLE
+        self.assertTrue(torch.equal(m[0], mask[0]))
+        np.testing.assert_array_equal((m[1] == 0).numpy(), table & (z > pdata.CABINET_TOP_Z))
+        np.testing.assert_array_equal((m[2] == 0).numpy(), table & (z < pdata.CABINET_BLOCKS_Z))
+        self.assertTrue((m[1] == 0).any())
+        self.assertEqual(int((m[3] == 0).any(0).sum()), 25)  # the right tenth of the picture
+        self.assertTrue(((m == ds.MASK_CUBE) == (mask == ds.MASK_CUBE)).all())  # the box stays
+
+    def test_policy_with_only_the_joints(self):
+        p = FlowMatchingPolicy(PolicyConfig(crop=(88, 116), crop_tower=(132, 236), image_mode="masks_cabinet", task="open_door",
+                                            cabinet_depth=True, joints_only=True))
+        images = torch.rand(2, 2, 3, 88, 116), torch.rand(2, 2, 3, 132, 236)
+        self.assertEqual(p.sample(images, torch.rand(2, 2, 7), steps=2).shape, (2, 16, pdata.ACTION_DIM))
+        q = PolicyConfig.from_dict(p.cfg.to_dict())
+        self.assertTrue(q.cabinet_depth and q.joints_only)
+
     def test_noise_does_not_shrink_the_handle_away(self):
         mask = torch.zeros(400, 40, 60, dtype=torch.uint8)
         mask[:, 10:30, 30] = ds.MASK_TARGET

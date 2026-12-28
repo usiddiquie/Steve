@@ -115,9 +115,10 @@ def tower_image(env, key: str, camera=tcam.ZED_CABINET) -> torch.Tensor:
     return env.scene["tower_cam"].data.output[key][:, y:y + camera.height, x:x + camera.width]
 
 
-def own_labels(cam, seg_name: str, env_ids=None) -> torch.Tensor:
+def own_labels(cam, seg_name: str, env_ids=None, cabinet: bool = False) -> torch.Tensor:
     """[N, H, W] uint8 per env: ``dataset.MASK_CUBE`` where the renderer's segmentation has that env's own box,
-    ``dataset.MASK_TARGET`` where it has the right door's red handle."""
+    ``dataset.MASK_TARGET`` where it has the right door's red handle; ``cabinet``: ``dataset.MASK_TABLE`` on the rest of its
+    own cabinet (body, inside, doors, blocks)."""
     import re
 
     from steve_il.collect import dataset as ds
@@ -128,10 +129,10 @@ def own_labels(cam, seg_name: str, env_ids=None) -> torch.Tensor:
     out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
     row = {e: k for k, e in enumerate(ids)}
     for i, path in cam.data.info[seg_name]["idToLabels"].items():
-        m = re.search(r"/env_(\d+)/(cube|cabinet/right_door/visuals/mesh_[1-9])", str(path))  # mesh_0: the door itself
-        if m and int(m[1]) in row:
+        m = re.search(r"/env_(\d+)/(cube|cabinet/right_door/visuals/mesh_[1-9]|cabinet/)", str(path))  # mesh_0: the door itself
+        if m and int(m[1]) in row and (cabinet or m[2] != "cabinet/"):
             k = row[int(m[1])]
-            out[k][seg[k] == int(i)] = ds.MASK_CUBE if m[2] == "cube" else ds.MASK_TARGET
+            out[k][seg[k] == int(i)] = {"cube": ds.MASK_CUBE, "cabinet/": ds.MASK_TABLE}.get(m[2], ds.MASK_TARGET)
     return out
 
 

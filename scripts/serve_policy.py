@@ -147,7 +147,7 @@ def main() -> None:
 
         over = {k: v for k, v in (("prompt", args.cube_prompt), ("box_threshold", args.cube_threshold)) if v is not None}
         masker = SceneMasker.load(str(dev), cube=dataclasses.replace(BOX, **over), table=None, target=HANDLE)
-        tower = CabinetView.load(masker.detector, masker.segmenter)
+        tower = CabinetView.load(masker.detector, masker.segmenter, cabinet=cfg.cabinet_depth)
         for _ in range(3):  # the first depth images are slow
             tower.stereo(*tower.rectifier(np.zeros((720, 2560, 3), np.uint8)))
         session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples,

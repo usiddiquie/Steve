@@ -39,6 +39,7 @@ MASK = "wrist_mask"  # render/ array of the scene masks (approach_pick): uint8 l
 MASK_TABLE, MASK_CUBE = 1, 2
 # the tower camera (approach_pick_side): the same two, 144 x 256
 TOWER_MASK, TOWER_DEPTH = "tower_mask", "tower_depth_mm"
+TOWER_CABINET = "tower_mask_cabinet"  # open_door, shelf_pick: TOWER_MASK with the rest of the cabinet as MASK_TABLE
 MASK_TARGET = 3  # approach_stack: the red-top cube the green one goes on
 OUTCOME_KEYS = ("success", "place_err", "yaw_err", "height_err", "tilt", "phase", "time", "stall_resets", "lifted")
 # (pick-lift episodes have no place_* / *_err: NaN)

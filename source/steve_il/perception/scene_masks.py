@@ -30,6 +30,9 @@ TARGET = TrackerConfig(prompt="a red cube.", max_area_frac=0.3, min_area=10)
 # 0.47-0.48 (three exposures). The wrist camera sees both much larger (box up to ~25 %)
 BOX = TrackerConfig(prompt="a small yellow box.", box_threshold=0.42, max_area_frac=0.4, min_area=30)
 HANDLE = TrackerConfig(prompt="a red handle.", box_threshold=0.40, max_area_frac=0.15, min_area=30)
+# the whole cabinet, tower camera only: 0.69-0.79 on six pictures of 2026-12-27 (door open, no arm in view); the mask has the
+# doors, the frame, the inside and mostly the blocks, not the wall behind
+CABINET = TrackerConfig(prompt="a cabinet with sliding doors.", box_threshold=0.5, max_area_frac=1.01, min_area=8000)
 SAME_OBJECT = 0.5  # the red cube's mask overlapping the green one's by more than this fraction of it: the same cube
 
 

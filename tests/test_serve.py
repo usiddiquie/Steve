@@ -32,6 +32,8 @@ class Cfg:
     min_depth_mm: int = 155
     image_mode: str = "masks"
     reference: bool = False
+    cabinet_depth = False
+    joints_only = False
 
 
 class FakePolicy:
@@ -296,6 +298,15 @@ class TestTwoCameras(unittest.TestCase):
         self.assertEqual([int(x) for x in t[0, 1, :2].sum((1, 2))], [200, 30])
         self.assertAlmostEqual(float(t[0, 1, 2].max()), 0.5, places=5)
         self.assertEqual(pdata.IMAGE_MODES["masks_cabinet"], w.shape[2])
+        policy.cfg.cabinet_depth = policy.cfg.joints_only = True  # the whole cabinet's depth, nothing of the base
+        from steve_il.collect.dataset import MASK_TABLE
+
+        tower[tower == 0] = MASK_TABLE
+        (_, t2), low, _ = s.observation()
+        self.assertEqual([int(x) for x in t2[0, 1, :2].sum((1, 2))], [200, 30])
+        self.assertAlmostEqual(float(t2[0, 1, 2].min()), (2.0 - 1.5) / 1.4, places=5)
+        self.assertEqual(low.shape, (1, 2, 7))
+        policy.cfg.cabinet_depth = policy.cfg.joints_only = False
         policy.cfg.reference = True  # a policy that is told where the handle was at the start
         with self.assertRaises(RuntimeError):
             s.observation()

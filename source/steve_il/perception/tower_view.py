@@ -25,7 +25,7 @@ import table_gap  # noqa: E402  (shared with the robot, which has no steve_il)
 from ..collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET
 from ..envs.approach_pick_side_scene import SIDE_HALF_WIDTH, SIDE_REACH
 from ..robots import tower_camera as tcam
-from .scene_masks import BOX, CUBE, HANDLE, TABLE, SceneMasker
+from .scene_masks import BOX, CABINET, CUBE, HANDLE, TABLE, SceneMasker
 
 SIZE = (tcam.WIDTH, tcam.HEIGHT)
 TABLE_BAND = 0.05  # [m] table labels at most this far from the table top's height
@@ -43,7 +43,7 @@ def heights(depth_m: np.ndarray, cam=tcam.ZED, tower_in_base: np.ndarray | None 
 
 
 TOWER_FOOT_X = -0.115  # [m] camera_tower_link in base_link
-TOWER_FOOT_Z = 0.35 + 0.416  # [m] camera_tower_link above base_link (steve_minimal.urdf: cabinet_joint, camera_tower_joint)
+TOWER_FOOT_Z = tcam.FOOT_Z  # [m] camera_tower_link above base_link
 
 
 def _front_from_camera() -> np.ndarray:
@@ -140,17 +140,18 @@ BOX_DEPTH = 0.144  # [m] the Corny box, away from the robot
 
 
 class CabinetView(TowerView):
-    """The tower camera turned to the left, for open_door and shelf_pick: the box and the red handle, no table, no gap."""
+    """The tower camera turned to the left, for open_door and shelf_pick: the box and the red handle, no table, no gap;
+    ``cabinet``: the rest of the cabinet too, as ``MASK_TABLE`` (``PolicyConfig.cabinet_depth``)."""
 
     VIEW = tcam.LEFT_VIEW
 
     @classmethod
-    def load(cls, detector, segmenter, scale: float = 0.5) -> CabinetView:
+    def load(cls, detector, segmenter, scale: float = 0.5, cabinet: bool = False) -> CabinetView:
         from .zed_depth import Rectifier, StereoDepth
 
         rect = Rectifier()
         return cls(rect, StereoDepth(rect, scale=scale),
-                   SceneMasker(detector, segmenter, cube=BOX, table=None, target=HANDLE, size=SIZE), None)
+                   SceneMasker(detector, segmenter, cube=BOX, table=CABINET if cabinet else None, target=HANDLE, size=SIZE), None)
 
     def clean(self, labels: np.ndarray, depth_m: np.ndarray) -> np.ndarray:
         return labels

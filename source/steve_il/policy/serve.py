@@ -201,11 +201,13 @@ class ApproachSession:
             mask, depth = (torch.as_tensor(np.stack([f.tower_seen[k] for f in frames]).astype(np.int32), device=self.dev)
                            for k in (0, 1))
             mask, depth = (pdata.center_crop(x, cfg.crop_tower, h_axis=-2) for x in (mask, depth))
-            images = (images, pdata.tower_image_tensor(mask, depth, cfg.image_mode)[None])
+            images = (images, pdata.tower_image_tensor(mask, depth, cfg.image_mode, cfg.cabinet_depth)[None])
         arm_q = np.stack([f.arm_q for f in frames]).astype(np.float32)
         finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)
         low = pdata.lowdim_obs(arm_q, finger, np.zeros((len(frames), 3), np.float32),
                                np.stack([f.odom for f in frames]).astype(np.float32))
+        if cfg.joints_only:
+            low = low[:, : pdata.JOINTS_DIM]
         if cfg.reference:
             if self.reference is None or self.reference.shape != (pdata.REFERENCE,) or not np.isfinite(self.reference).all():
                 raise RuntimeError("this policy needs the measured start position (reference)")

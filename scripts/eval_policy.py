@@ -189,7 +189,7 @@ class Evaluator:
         """[N, H, W] uint8: ds.MASK_TABLE / ds.MASK_CUBE where the renderer's segmentation has the table / the cube."""
         cam = cam or self.cam
         if TWO:  # only the sub-env's own table and cube (cabinet: box and handle)
-            return own_labels(cam, SEG)
+            return own_labels(cam, SEG, **({"cabinet": True} if self.cabinet_depth and cam is self.tower else {}))
         labels = cam.data.info[SEG]["idToLabels"]
         seg = cam.data.output[SEG][..., 0]
         out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
@@ -226,6 +226,8 @@ class Evaluator:
         low = pdata.lowdim_obs(p["arm_joint_pos"], p["gripper_pos"], p.get("base_pose", zeros),
                                p.get("base_odom_vel", zeros))
         low = torch.as_tensor(low, device=self.dev)
+        if self.joints_only:
+            low = low[:, : pdata.JOINTS_DIM]
         if self.reference is not None:
             low = torch.cat([low, self.reference], 1)
         return image, low, p["arm_joint_pos"].astype(float)
@@ -236,11 +238,13 @@ class Evaluator:
         if CABINET:  # rendered larger, the camera's own picture cut out
             (x, y), z = tcam.centred(tcam.ZED_CABINET)[1], tcam.ZED_CABINET
             depth, mask = (v[:, y:y + z.height, x:x + z.width] for v in (depth, mask))
+        if args.mask_noise and self.cabinet_depth:
+            mask = pdata.cabinet_mask_noise(mask, pdata.depth_mm_tensor(depth), self.cabinet_draws)
         depth = pdata.depth_mm_tensor(pdata.center_crop(depth, self.crop_tower, h_axis=-2))
         mask = pdata.center_crop(mask, self.crop_tower, h_axis=-2)
         if args.mask_noise:
             mask, depth = pdata.mask_noise(mask, depth, edge=pdata.TOWER_EDGE, target=CABINET)
-        return pdata.tower_image_tensor(mask, depth, self.image_mode)
+        return pdata.tower_image_tensor(mask, depth, self.image_mode, self.cabinet_depth)
 
     def reset(self, scenarios: list) -> dict:
         obs, _ = self.env.reset()
@@ -258,6 +262,9 @@ class Evaluator:
     def run_wave(self, policy: FlowMatchingPolicy, seeds: list[int], writers: dict) -> list[dict]:
         self.crop, self.min_depth_mm, self.image_mode = policy.cfg.crop, policy.cfg.min_depth_mm, policy.cfg.image_mode
         self.crop_tower = policy.cfg.crop_tower
+        self.cabinet_depth, self.joints_only = policy.cfg.cabinet_depth, policy.cfg.joints_only
+        self.cabinet_draws = torch.tensor(np.array([np.random.default_rng([s, 2]).random(4) for s in seeds]
+                                                   + [np.ones(4)] * (self.n - len(seeds))), dtype=torch.float32, device=self.dev)  # --mask-noise
         To = policy.cfg.obs_horizon
         N = self.n
         scen = [(TASK_DEF.eval_sample or TASK_DEF.sample)(np.random.default_rng(s)) for s in seeds]

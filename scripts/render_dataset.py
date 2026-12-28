@@ -53,6 +53,9 @@ parser.add_argument("--check", action="store_true", help="render every row twice
 parser.add_argument("--no-tiled", action="store_true", help="one render product per camera (slow; for comparison)")
 parser.add_argument("--video", type=int, default=0, help="MP4s of the first K episodes rendered")
 parser.add_argument("--gt-mask", action="store_true", help="render the cube's true masks (see above)")
+parser.add_argument("--cabinet-mask", action="store_true",
+                    help="open_door, shelf_pick, already rendered: add the tower camera's masks with the whole cabinet\n"
+                    "(render/tower_mask_cabinet), kept rows only as --gt-mask, compared with the stored masks and depth")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -72,6 +75,8 @@ TASK = json.loads((args.data / ds.META).read_text()).get("task", "pick_place")
 CABINET = TASK in ("open_door", "shelf_pick")  # labels: the box MASK_CUBE, the red handle MASK_TARGET; the doors replayed
 TOWER = TASK == "approach_pick_side" or CABINET  # also the tower camera: render/tower_mask, render/tower_depth_mm
 MASKS = CABINET or TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # table and cube (and target) masks in the main pass
+if args.cabinet_mask and not CABINET:
+    raise SystemExit("--cabinet-mask is for open_door and shelf_pick")
 TARGET = TASK == "approach_stack"  # the red cube, replayed from state/target_pose
 if CABINET or TASK in ("pick_lift", "approach_pick", "approach_pick_side", "approach_stack"):
     if TASK == "pick_lift":
@@ -132,8 +137,9 @@ class Job:
             self.phase = f["expert/phase"][()][self.rows]
             self.seed = int(f.attrs["seed"])
             self.depth_stored = f["render/wrist_depth_mm"][()] if gt_mask else None
+            self.tower_stored = (f["render/tower_mask"][()], f["render/tower_depth_mm"][()]) if args.cabinet_mask else None
         # row being rendered (negative: settling on row 0); --gt-mask: only the kept rows, no settling
-        self.k, self.step = (0, ds.RENDER_PERIOD) if gt_mask else (-SETTLE_RENDERS, 1)
+        self.k, self.step = (0, ds.RENDER_PERIOD) if gt_mask or args.cabinet_mask else (-SETTLE_RENDERS, 1)
         self.rgb = np.zeros((len(self.rows), H, W, 3), np.uint8)
         self.depth = np.zeros((len(self.rows), H, W), np.uint16)
         self.mask = np.zeros((len(self.rows), H, W), np.uint8)
@@ -179,13 +185,15 @@ def main() -> int:
     if (root / ds.RENDER).exists():
         if json.loads((root / ds.RENDER).read_text()) != json.loads(json.dumps(render_meta)):
             raise SystemExit(f"{root / ds.RENDER} has other camera settings; render into a copy of the dataset")
-    elif args.gt_mask:
+    elif args.gt_mask or args.cabinet_mask:
         raise SystemExit(f"{root} has no images yet: render them first")
     else:
         (root / ds.RENDER).write_text(json.dumps(render_meta, indent=1))
     episodes = sorted((root / "episodes").glob("seed_*.h5"))
     if args.gt_mask:
         todo = [p for p in episodes if ds.is_rendered(p) and not ds.has_render_array(p, "wrist_mask_gt")]
+    elif args.cabinet_mask:
+        todo = [p for p in episodes if ds.is_rendered(p) and not ds.has_render_array(p, ds.TOWER_CABINET)]
     else:  # (a crash between writing the images and the masks leaves an episode without masks: render it again)
         todo = [p for p in episodes if not ds.is_rendered(p) or (MASKS and not ds.has_render_array(p, ds.MASK))]
     total = len(todo)
@@ -219,7 +227,8 @@ def main() -> int:
     def scene_labels(ids: list[int], cam=cam) -> np.ndarray:
         """Per pixel: ds.MASK_TABLE where the table is, ds.MASK_CUBE where the cube is, else 0 (uint8)."""
         if TOWER:  # only the sub-env's own table and cube
-            return own_labels(cam, SEG, ids).cpu().numpy()
+            kw = {"cabinet": True} if args.cabinet_mask and cam is tower else {}
+            return own_labels(cam, SEG, ids, **kw).cpu().numpy()
         labels = cam.data.info[SEG]["idToLabels"]
         seg = cam.data.output[SEG][ids, ..., 0]
         out = torch.zeros(seg.shape, dtype=torch.uint8, device=seg.device)
@@ -263,6 +272,7 @@ def main() -> int:
     done, frames, videos = 0, 0, []  # frames: images rendered (all rows, all sub-envs)
     diffs = {"rgb": [], "depth": []}
     gt_depth_off, gt_hit_diff, gt_area = [], [], []  # --gt-mask: per episode
+    cab_off = []  # --cabinet-mask: per episode, the worst frame's pixels with another label, and another depth, than stored
     start = time.perf_counter()
     t_load = t_render = t_write = 0.0
     while True:
@@ -319,6 +329,14 @@ def main() -> int:
                     gt_area.append(job.mask.sum(axis=(1, 2)))
                     ds.add_render_arrays(job.path, {"wrist_mask_gt": job.mask},
                                          attrs={"source": f"renderer {SEG}, prims under */cube"})
+                elif args.cabinet_mask:
+                    old, was = job.tower_stored
+                    new = np.where(job.tower_mask == ds.MASK_TABLE, 0, job.tower_mask)
+                    cab_off.append((int((new != old).sum((1, 2)).max()),
+                                    int((np.abs(job.tower_depth.astype(int) - was) > 5).sum((1, 2)).max()),
+                                    float((job.tower_mask == ds.MASK_TABLE).mean())))
+                    ds.add_render_arrays(job.path, {ds.TOWER_CABINET: job.tower_mask}, attrs={
+                        "source": f"renderer {SEG}: {ds.MASK_TABLE} */cabinet, {ds.MASK_CUBE} */cube, {ds.MASK_TARGET} its red handle"})
                 else:
                     ds.write_render(job.path, job.rows, job.rgb, job.depth, extra={
                         ds.TOWER_MASK: job.tower_mask, ds.TOWER_DEPTH: job.tower_depth} if TOWER else None)
@@ -347,6 +365,11 @@ def main() -> int:
         print(f"gt masks: cube in {np.mean(area > 0):.1%} of frames, area median {np.median(area[area > 0]):.0f} px; "
               f"depth vs stored: at most {max(gt_depth_off)} pixels per frame > 5 mm off (silhouette edges), "
               f"pixels hit in one and not the other: max {max(gt_hit_diff)} per episode", flush=True)
+    if args.cabinet_mask:
+        off = np.array(cab_off)
+        print(f"cabinet masks: {off[:, 2].mean():.0%} of the pixels; against the stored ones at most {off[:, 0].max():.0f} pixels of a frame "
+              f"have another label (median {np.median(off[:, 0]):.0f}), {off[:, 1].max():.0f} a depth > 5 mm off (median "
+              f"{np.median(off[:, 1]):.0f})", flush=True)
     for v in videos:
         print(f"video: {v}", flush=True)
     sizes = [p.stat().st_size for p in (root / "episodes").glob("seed_*.h5")]

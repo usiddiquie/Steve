@@ -32,6 +32,7 @@ LEFT_MOUNT_POS = (-0.07427, 0.03936, 0.43606)  # [m] in MOUNT_LINK
 LEFT_MOUNT_XYZW = (0.862865, 0.006298, 0.004947, -0.505370)  # the rectified left eye
 ZED_LEFT_SIDE = replace(ZED_LEFT, name="zed2i_left_rect_left_side", mount_pos=LEFT_MOUNT_POS,
                         mount_wxyz=(LEFT_MOUNT_XYZW[3], *LEFT_MOUNT_XYZW[:3]))
+FOOT_Z = 0.35 + 0.416  # [m] MOUNT_LINK above base_link, i.e. the floor (steve_minimal.urdf: cabinet_joint, camera_tower_joint)
 LEFT_VIEW = (400, 170, 768, 432)  # the closed door's handle, the opening and the shelf, from 0.45 to 0.79 m away
 
 

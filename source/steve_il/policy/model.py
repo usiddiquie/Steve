@@ -32,6 +32,8 @@ class PolicyConfig:
     image_mode: str = "rgbd"  # data.IMAGE_MODES: rgbd (4 channels) or masks (3)
     crop_tower: tuple[int, int] | None = None  # masks_two: the tower camera's crop (h, w)
     reference: bool = False  # the state ends with ``data.REFERENCE``: where the handle or the box was at the start
+    cabinet_depth: bool = False  # masks_cabinet: the tower camera's depth of the whole cabinet, not only of box and handle
+    joints_only: bool = False  # the state is the arm joints and the gripper (data.JOINTS_DIM): no base pose, no odometry
     num_keypoints: int = 32  # spatial softmax
     image_features: int = 64
     down_dims: tuple[int, ...] = (128, 256, 512)
@@ -188,7 +190,7 @@ class FlowMatchingPolicy(nn.Module):
         # masks_two: the tower camera through an encoder of its own, and per camera whether it sees the cube
         self.two = c.image_mode in pdata.TWO_CAMERAS
         self.encoder_tower = ImageEncoder(pdata.IMAGE_MODES[c.image_mode], c.num_keypoints, c.image_features) if self.two else None
-        self.lowdim_dim = pdata.LOWDIM_DIM + (pdata.REFERENCE if c.reference else 0)
+        self.lowdim_dim = pdata.lowdim_dim(c.reference, c.joints_only)
         self.lowdim_norm = pdata.Normalizer(self.lowdim_dim)
         self.action_norm = pdata.Normalizer(pdata.ACTION_DIM)
         self.things = 2 if c.image_mode == "masks_cabinet" else 1  # mask channels with a "sees it" flag: the box, the handle

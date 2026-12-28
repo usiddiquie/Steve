@@ -59,6 +59,9 @@ parser.add_argument("--jitter", action=argparse.BooleanOptionalAction, default=N
                     help="random brightness / contrast / white balance; default on for pick_lift (the real camera)")
 parser.add_argument("--reference", action="store_true",
                     help="open_door, shelf_pick: tell the policy where the handle / the box was at the start (data.REFERENCE)")
+parser.add_argument("--cabinet-depth", action="store_true",
+                    help="open_door, shelf_pick: the tower camera's depth of the whole cabinet (render_dataset.py --cabinet-mask)")
+parser.add_argument("--joints-only", action="store_true", help="the state is the arm joints and the gripper, nothing of the base")
 parser.add_argument("--device", default="cuda")
 parser.add_argument("--data-device", default=None,
                     help="where the dataset lives (default: --device if it fits, ~24 MB per episode, else cpu)")
@@ -143,13 +146,16 @@ def main() -> int:
                        image_mode={"approach_pick": "masks", "approach_stack": "masks_target",
                                    "approach_pick_side": "masks_two", "open_door": "masks_cabinet",
                                    "shelf_pick": "masks_cabinet"}.get(task, "rgbd"),
-                       crop_tower=(132, 236) if two else None, reference=args.reference)
+                       crop_tower=(132, 236) if two else None, reference=args.reference,
+                       cabinet_depth=args.cabinet_depth, joints_only=args.joints_only)
 
     t0 = time.perf_counter()
     train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode,
-                               reference=task if cfg.reference else None)
+                               reference=task if cfg.reference else None, cabinet_depth=cfg.cabinet_depth,
+                               joints_only=cfg.joints_only)
     val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode,
-                               reference=task if cfg.reference else None)
+                               reference=task if cfg.reference else None, cabinet_depth=cfg.cabinet_depth,
+                               joints_only=cfg.joints_only)
     print(f"data: {len(train_paths)} train episodes ({len(train)} steps), {len(val_paths)} val ({len(val)} steps); "
           f"loaded to {data_dev} in {time.perf_counter() - t0:.0f} s", flush=True)
 
