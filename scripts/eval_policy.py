@@ -81,6 +81,10 @@ parser.add_argument("--blank", choices=("wrist", "tower"), default=None,
                     help="approach_pick_side: this camera sees nothing at all (the policy must do with the other)")
 parser.add_argument("--reference-noise", type=float, default=1.0,
                     help="open_door, shelf_pick: the error of the measured start position (data.REFERENCE_NOISE) times this")
+parser.add_argument("--frame-gap", type=int, default=1,
+                    help="steps between the two frames the policy sees (the robot's server skips frames when it is behind)")
+parser.add_argument("--sight-delay", type=int, default=0,
+                    help="cabinet tasks: steps until a box or handle that comes into view has a mask (the server's search)")
 parser.add_argument("--trace", action="store_true",
                     help="write each episode's base pose, arm joints, arm targets and door (10 Hz) to an .npz beside the results")
 AppLauncher.add_app_launcher_args(parser)
@@ -205,7 +209,10 @@ class Evaluator:
         if self.min_depth_mm:
             depth = torch.where(depth < self.min_depth_mm, torch.zeros_like(depth), depth)
         if self.image_mode in pdata.MASK_MODES:
-            mask = pdata.center_crop(self.scene_labels(), self.crop, h_axis=-2)
+            mask = self.scene_labels()
+            if args.sight_delay and CABINET:
+                mask = self.late(mask, "wrist", 0)
+            mask = pdata.center_crop(mask, self.crop, h_axis=-2)
             if args.mask_noise:
                 mask, depth = pdata.mask_noise(mask, depth, target=self.image_mode in ("masks_target", "masks_cabinet"))
             if REAL_HOLES is not None:
@@ -232,12 +239,25 @@ class Evaluator:
             low = torch.cat([low, self.reference], 1)
         return image, low, p["arm_joint_pos"].astype(float)
 
+    def late(self, mask: torch.Tensor, camera: str, instead: int) -> torch.Tensor:
+        """--sight-delay: the box's and the handle's labels only once they have been in view that long."""
+        mask = mask.clone()
+        for label in (ds.MASK_CUBE, ds.MASK_TARGET):
+            m = mask == label
+            n = self.in_view.get((camera, label), torch.full((self.n,), args.sight_delay, device=self.dev))
+            n = torch.where(m.sum((1, 2)) >= 3, n + 1, 0)  # what is in view at the start has its mask at once
+            self.in_view[camera, label] = n
+            mask[m & (n <= args.sight_delay)[:, None, None]] = instead
+        return mask
+
     def observe_tower(self) -> torch.Tensor:
         """The tower camera's image [N, 3, h, w] as the policy was trained on it."""
         depth, mask = self.tower.data.output["distance_to_image_plane"][..., 0], self.scene_labels(self.tower)
         if CABINET:  # rendered larger, the camera's own picture cut out
             (x, y), z = tcam.centred(tcam.ZED_CABINET)[1], tcam.ZED_CABINET
             depth, mask = (v[:, y:y + z.height, x:x + z.width] for v in (depth, mask))
+        if args.sight_delay and CABINET:
+            mask = self.late(mask, "tower", ds.MASK_TABLE if self.cabinet_depth else 0)
         if args.mask_noise and self.cabinet_depth:
             mask = pdata.cabinet_mask_noise(mask, pdata.depth_mm_tensor(depth), self.cabinet_draws)
         depth = pdata.depth_mm_tensor(pdata.center_crop(depth, self.crop_tower, h_axis=-2))
@@ -265,8 +285,9 @@ class Evaluator:
         self.cabinet_depth, self.joints_only = policy.cfg.cabinet_depth, policy.cfg.joints_only
         self.cabinet_draws = torch.tensor(np.array([np.random.default_rng([s, 2]).random(4) for s in seeds]
                                                    + [np.ones(4)] * (self.n - len(seeds))), dtype=torch.float32, device=self.dev)  # --mask-noise
-        To = policy.cfg.obs_horizon
+        To, gap = policy.cfg.obs_horizon, args.frame_gap
         N = self.n
+        self.in_view = {}
         scen = [(TASK_DEF.eval_sample or TASK_DEF.sample)(np.random.default_rng(s)) for s in seeds]
         obs = self.reset(scen)
         self.reference = None
@@ -292,7 +313,7 @@ class Evaluator:
             for d in driver:
                 d.pre = tasks.BoxGripper(None).pre
         judge: list[rollout.Judge | None] = [None] * N
-        hist = [deque(maxlen=To) for _ in range(N)]
+        hist = [deque(maxlen=(To - 1) * gap + 1) for _ in range(N)]
         closed = [False] * N
         arm_hold = np.array([sc.arm_start for sc in scen] + [np.zeros(6)] * (N - len(seeds)), dtype=float)
         chunks = [0] * N
@@ -311,17 +332,17 @@ class Evaluator:
                 if stage[i] != "run":
                     continue
                 im = tuple(x[i] for x in img) if TWO else img[i]
-                while len(hist[i]) < To - 1:  # the first step: its observation repeated, as in training
+                while len(hist[i]) < (To - 1) * gap:  # the first step: its observation repeated, as in training
                     hist[i].append((im, low[i]))
                 hist[i].append((im, low[i]))
             need = [i for i in range(N) if stage[i] == "run" and queue[i].empty]
             if need:
                 t0 = time.perf_counter()
                 if TWO:
-                    images = tuple(torch.stack([torch.stack([h[0][c] for h in hist[i]]) for i in need]) for c in (0, 1))
+                    images = tuple(torch.stack([torch.stack([h[0][c] for h in list(hist[i])[::gap]]) for i in need]) for c in (0, 1))
                 else:
-                    images = torch.stack([torch.stack([h[0] for h in hist[i]]) for i in need])
-                lowdim = torch.stack([torch.stack([h[1] for h in hist[i]]) for i in need])
+                    images = torch.stack([torch.stack([h[0] for h in list(hist[i])[::gap]]) for i in need])
+                lowdim = torch.stack([torch.stack([h[1] for h in list(hist[i])[::gap]]) for i in need])
                 S = args.samples
                 if S > 1:
                     lowdim = lowdim.repeat_interleave(S, 0)
@@ -545,6 +566,7 @@ def main() -> int:
             f"{f'_stop{args.base_stop:g}' if args.base_stop is not None else ''}"
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
             f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
+            f"{f'_gap{args.frame_gap}' if args.frame_gap != 1 else ''}{f'_sight{args.sight_delay}' if args.sight_delay else ''}"
             f"{f'_blank{args.blank}' if args.blank else ''}"
             f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
