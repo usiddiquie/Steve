@@ -56,17 +56,20 @@ ARM_REST = np.array([-3.1402, -1.5698, -1.5703, -4.7300, -1.5667, -3.0655])  # S
 START_TOL = 0.04  # [rad] (the demonstrations: 0.03)
 JOINT_MARGIN = 0.08  # [rad] beyond the demonstrations' range
 TCP_MARGIN = np.array([0.03, 0.015, 0.03])  # [m] base_link; y is into the cabinet
-YAW_MAX = np.radians(4.0)  # the demonstrations: 3 degrees
-REF_MARGIN = np.array([0.02, 0.02, 0.03])  # [m]
+# where the robot may stand: well inside the demonstrations. open_door_v2 failed 3 of 50 simulated runs, all with the robot
+# turned by 2.2 .. 2.7 degrees (demonstrations: 3), all three near an end of the range in x
+YAW_MAX = np.radians(2.0)
+REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
-# From the 2000 demonstrations of data/<task>_v1 (2026-12-27; the 0.5 / 99.5 percentiles of each one's extremes): joints
-# [rad]; ``tcp``: gripper_tcp minus the reference point [m]; ``ref``: where that point was in base_link [m]
+# From every second demonstration of data/<task>_v2 (2026-12-28; the 0.5 / 99.5 percentiles of each one's extremes): joints
+# [rad]; ``tcp``: gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
+# in base_link [m]
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
 TASKS = {
-    'open_door': Task('handle', [-3.700, -2.597, -2.249, -4.759, -2.120, -3.437], [-2.194, -1.476, -1.301, -1.799, -0.623, -3.017],
-                      [-0.464, -0.560, -0.021], [0.073, 0.014, 0.329], [0.325, 0.715, 0.780], [0.568, 0.856, 0.780]),
-    'shelf_pick': Task('box', [-3.240, -3.169, -2.247, -4.759, -1.813, -3.256], [-2.491, -1.478, -0.394, -1.586, -0.767, -2.650],
-                       [-0.042, -0.748, 0.001], [0.263, 0.008, 0.467], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
+    'open_door': Task('handle', [-3.687, -2.587, -2.289, -4.759, -2.102, -3.454], [-2.199, -1.456, -1.323, -1.789, -0.624, -2.710],
+                      [-0.459, -0.558, -0.024], [0.071, 0.014, 0.329], [0.328, 0.715, 0.780], [0.566, 0.857, 0.780]),
+    'shelf_pick': Task('box', [-3.241, -3.170, -2.247, -4.759, -1.807, -3.249], [-2.498, -1.478, -0.392, -1.586, -0.783, -2.720],
+                       [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
 }
 MAX_STEP = 0.15  # [rad] per joint and 0.1 s (the demonstrations: at most 0.10)
 DT, SMOOTH_DT = 0.1, 0.05
