@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Run an open_door or shelf_pick policy on the real robot: the base stands still at the cabinet, its left side to it, and
-only the arm and the gripper move. This program has no publisher for the base. The policy server
+"""Run an open_door, shelf_pick or cabinet_full policy on the real robot, its left side to the cabinet. open_door and
+shelf_pick: the base stands still, only the arm and the gripper move, and nothing is sent to the base. cabinet_full: the base
+first drives up to the cabinet (cabinet_drive.py), then stands still for the rest of the run. The policy server
 (``scripts/serve_policy.py``, on the workstation, reached through ``ssh -R 5555:127.0.0.1:5555 steve``) masks both cameras'
 images and runs the policy.
 
@@ -8,7 +9,10 @@ images and runs the policy.
     python3 cabinet_bridge.py open_door --dry             # stream frames, ask the policy, print; nothing moves
     python3 cabinet_bridge.py open_door --log RUN_DIR     # the real thing, the arm in ARM_REST, the gripper open
 
+    python3 cabinet_bridge.py cabinet_full --max-drive 0.2 --log RUN_DIR   # already at the cabinet: only small corrections
+
 Runs on the robot (ROS 2 Humble, rclpy, numpy, cv2; no torch), next to ``wire.py``, ``kinematics.py``, ``smooth_chunk.py``,
+``cabinet_drive.py``, ``base_cap.py``,
 ``zed_sender.py`` and ``zed_exposure.py``. Every 0.1 s the newest wrist image and depth, the tower's stereo image and the
 arm's joints go to the server; the main loop asks for a chunk (0.8 s of joint targets), checks it and runs it as one smooth
 trajectory. The gripper follows each chunk's first step.
@@ -22,7 +26,13 @@ Safety; every stop cancels the arm's trajectory, the gripper stays as it is:
 * the force at the wrist: more than ``--max-force`` away from its value at the start and the run stops (the door needs ~5 N);
 * the base must not move (odometry, if there is any); camera images and joint states must keep coming; a server error or no
   answer within ``--server-timeout``; ``--max-time``; Ctrl-C.
-Done: open_door once the policy has stopped moving with the TCP out of the door's way; shelf_pick once the held box is
+cabinet_full also:
+* the base goes only while the arm rests; it is locked for good once the policy moves the arm, and the arm may only start if the
+  robot then stands where the demonstrations did it (``STOP_LO`` / ``STOP_HI``, measured by the tower camera);
+* the base's speed is capped by the distance left, the run stops ``cabinet_drive.HARD_GAP`` from the cabinet, after
+  ``--max-drive``, when the camera and the odometry disagree, or when the base does not follow;
+* the gripper opens and closes at the chunk's step that says so, not at its start; the run stops if it carries nothing to the top.
+Done: cabinet_full once the gripper has let go on top and the hand is back. open_door once the policy has stopped moving with the TCP out of the door's way; shelf_pick once the held box is
 ``OUT`` m out of where it was gripped (it stays in the gripper).
 Run it with someone at the E-stop and the teach pendant's speed slider low for the first runs.
 """
@@ -47,6 +57,7 @@ except ImportError:  # in the repository
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'source', 'steve_il', 'policy'))
     import smooth_chunk  # noqa: E402
 import wire  # noqa: E402
+import cabinet_drive  # noqa: E402
 from kinematics import Chain  # noqa: E402
 
 NAMES = ['ur5eshoulder_pan_joint', 'ur5eshoulder_lift_joint', 'ur5eelbow_joint',
@@ -61,16 +72,28 @@ TCP_MARGIN = np.array([0.03, 0.015, 0.03])  # [m] base_link; y is into the cabin
 YAW_MAX = np.radians(2.5)
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
-# From every second demonstration of data/<task>_v2 (2026-12-28; the 0.5 / 99.5 percentiles of each one's extremes): joints
+# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
 # [rad]; ``tcp``: gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
 # in base_link [m] (open_door's x from 0.400, not the demonstrations' 0.328: see above)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
 TASKS = {
-    'open_door': Task('handle', [-3.687, -2.587, -2.289, -4.759, -2.102, -3.454], [-2.199, -1.456, -1.323, -1.789, -0.624, -2.710],
-                      [-0.459, -0.558, -0.024], [0.071, 0.014, 0.329], [0.400, 0.715, 0.780], [0.566, 0.857, 0.780]),
+    'open_door': Task('handle', [-3.506, -2.586, -2.280, -4.757, -1.595, -3.248], [-2.136, -1.477, -1.328, -1.842, -0.221, -2.617],
+                      [-0.464, -0.531, -0.018], [0.053, 0.022, 0.325], [0.400, 0.712, 0.780], [0.551, 0.828, 0.780]),
     'shelf_pick': Task('box', [-3.241, -3.170, -2.247, -4.759, -1.807, -3.249], [-2.498, -1.478, -0.392, -1.586, -0.783, -2.720],
                        [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
+    'cabinet_full': Task('handle', [-3.464, -3.025, -2.240, -4.758, -1.865, -3.258], [-2.202, -1.489, -0.719, -1.652, -0.262, -2.556],
+                         [-0.466, -0.495, -0.149], [0.063, 0.229, 0.328], [0.373, 0.731, 0.780], [0.511, 0.811, 0.780]),
 }
+# cabinet_full: where the arm may start to work: the handle in base_link [m] and the front's heading (the demonstrations: +-5 cm,
+# 0.49 .. 0.53 m from the cabinet, 2.5 degrees)
+STOP_LO, STOP_HI, STOP_YAW = np.array([0.375, 0.73]), np.array([0.525, 0.83]), np.radians(4.0)
+# ... and where the run may start: the distance to the cabinet, how far to the side of where it is to stop, the heading
+START_GAP, START_SIDE, START_YAW, HANDLE_AHEAD = (0.46, 1.17), 0.27, np.radians(11.0), 0.45  # [m] (the handle's x when it stands there)
+ARM_AWAY = 0.10  # [rad] a joint this far from ARM_REST: the arm works, the base is locked
+BASE_STILL = 0.01  # [m/s], [rad/s]
+RELEASE_BACK = 0.20  # [m] done: the TCP this far back from where it let go
+BOX_BELOW = -0.07  # [m] the gripper closes this far below the handle's middle: on the box (its centre 0.14 m below)
+TOP_UP, EMPTY = 0.15, 0.68  # [m] above the handle's middle with that gripper reading [rad]: it carries nothing
 MAX_STEP = 0.15  # [rad] per joint and 0.1 s (the demonstrations: at most 0.10)
 DT, SMOOTH_DT = 0.1, 0.05
 IMAGE, SIZE, JPEG_QUALITY = (640, 480), (128, 96), 90
@@ -84,6 +107,7 @@ STILL, STILL_CHUNKS = 0.015, 3  # open_door: chunks that move no joint further t
 STILL_AFTER, STILL_BACK = 6.0, 0.05  # ... after this time [s] and the TCP this far [m] back from its deepest point
 WHERE_FRAMES = 5
 CAM = '/gripper_camera/camera'
+SCANNERS = ('lidar_1', 'lidar_2')
 
 
 class Limits:
@@ -150,13 +174,44 @@ def placement_problem(task, found, front):
     return '; '.join(why).replace('or;', 'or') or None
 
 
+def full_start_problem(found, front):
+    """Why cabinet_full may not start from here, or None."""
+    if not (np.isfinite(found).all() and np.isfinite(front).all()):
+        return "the handle or the cabinet's front was not found"
+    if abs(front[1]) > START_YAW:
+        return f'turn the robot {np.degrees(abs(front[1])):.0f} degrees to the {"left" if front[1] > 0 else "right"}'
+    gap = cabinet_drive.gap_to([found[0], front[0]], front[1])
+    if not START_GAP[0] <= gap <= START_GAP[1]:
+        return f'{gap:.2f} m from the cabinet, the demonstrations started at {START_GAP[0]:.2f}..{START_GAP[1]:.2f}'
+    side = np.cos(front[1]) * found[0] + np.sin(front[1]) * found[1] - HANDLE_AHEAD  # along the cabinet's front
+    if abs(side) > START_SIDE:
+        return f'move the robot {100 * abs(side):.0f} cm {"forwards" if side > 0 else "backwards"}'
+    return None
+
+
+def stop_problem(handle, front):
+    """Why the arm may not start to work from here (cabinet_full, the base has stopped), or None."""
+    out = (handle[:2] < STOP_LO) | (handle[:2] > STOP_HI)
+    if out.any() or abs(front[1]) > STOP_YAW:
+        return (f'the policy starts the arm with the handle at {np.round(handle[:2], 3).tolist()}, turned {np.degrees(front[1]):.1f} '
+                f'degrees; the demonstrations: {STOP_LO.tolist()} .. {STOP_HI.tolist()}, {np.degrees(STOP_YAW):.0f} degrees')
+    return None
+
+
+def change_at(want, closed):
+    """The chunk's first step where the gripper is to change, or None."""
+    k = np.flatnonzero(np.asarray(want, bool) != closed)
+    return int(k[0]) if len(k) else None
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument('task', choices=list(TASKS))
     p.add_argument('--where', action='store_true', help='measure the handle and the box, then end; nothing moves')
     p.add_argument('--dry', action='store_true', help='stream and ask, move nothing')
     p.add_argument('--log', default=None, help='save every frame and every chunk here')
-    p.add_argument('--max-time', type=float, default=60.0)
+    p.add_argument('--max-time', type=float, default=None, help='[s] (60; cabinet_full 120)')
+    p.add_argument('--max-drive', type=float, default=cabinet_drive.MAX_DRIVE, help='[m] cabinet_full: the base at most this far')
     p.add_argument('--max-force', type=float, default=35.0, help='[N] change of the force at the wrist')
     p.add_argument('--no-force', action='store_true', help='run without force readings')
     p.add_argument('--v-max', type=float, default=smooth_chunk.V_MAX, help='[rad/s] per joint')
@@ -166,6 +221,7 @@ def main():
     p.add_argument('--server-timeout', type=float, default=5.0)
     p.add_argument('--port', type=int, default=5555)
     args = p.parse_args()
+    args.max_time = args.max_time or (120.0 if args.task == 'cabinet_full' else 60.0)
     run(args)
 
 
@@ -173,24 +229,26 @@ def run(args):  # noqa: C901
     import rclpy
     from builtin_interfaces.msg import Duration
     from control_msgs.action import FollowJointTrajectory, GripperCommand
-    from geometry_msgs.msg import WrenchStamped
+    from geometry_msgs.msg import Twist, WrenchStamped
     from nav_msgs.msg import Odometry
     from rclpy.action import ActionClient
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.signals import SignalHandlerOptions
-    from sensor_msgs.msg import Image, JointState
+    from sensor_msgs.msg import Image, JointState, LaserScan
     from std_msgs.msg import String
     from trajectory_msgs.msg import JointTrajectoryPoint
 
     task = TASKS[args.task]
+    full = args.task == 'cabinet_full'
+    drive = cabinet_drive.Drive(max_drive=args.max_drive) if full else None
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     node = rclpy.create_node('cabinet_policy_bridge')
     lock, send_lock = threading.Lock(), threading.Lock()
     latest, desc = {}, []
     S = {'streaming': False, 'frame': 0, 'error': None, 'last_rgb': None, 'goal': None, 'spin': True, 'force0': None,
-         'odom0': None, 'force_max': 0.0}
+         'odom0': None, 'force_max': 0.0, 'scan_T': {}, 'scan': {}, 'poses': {}, 'cmd_log': []}
     forces = deque(maxlen=5)
     sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
 
@@ -205,9 +263,14 @@ def run(args):  # noqa: C901
 
     def on_odom(m):
         xy = np.array([m.pose.pose.position.x, m.pose.pose.position.y])
-        if S['odom0'] is None:
+        r, t = m.pose.pose.orientation, m.twist.twist
+        with lock:
+            latest['odom'] = ((*xy, 2 * np.arctan2(r.z, r.w)), np.array([t.linear.x, t.linear.y, t.angular.z]), time.monotonic())
+        if full and drive.locked is None:
+            S['odom0'] = None
+        elif S['odom0'] is None:
             S['odom0'] = xy
-        elif S['streaming'] and np.linalg.norm(xy - S['odom0']) > BASE_MOVED:
+        elif S['streaming'] and np.linalg.norm(xy - S['odom0']) > (2 * BASE_MOVED if full else BASE_MOVED):
             fail('the base moved')
 
     def on_wrench(m):
@@ -246,6 +309,57 @@ def run(args):  # noqa: C901
     grip = ActionClient(node, GripperCommand, '/gripper_controller/gripper_cmd')
     tower, sock = None, None
 
+    def pose():
+        """The base's odometry pose, or None if it is missing or old."""
+        with lock:
+            o = latest.get('odom')
+        return None if o is None or time.monotonic() - o[2] > STALE else o[0]
+
+    def base_still():
+        with lock:
+            o = latest.get('odom')
+        return o is not None and np.hypot(*o[1][:2]) < BASE_STILL and abs(o[1][2]) < BASE_STILL
+
+    if full:
+        def on_scan(name):
+            def cb(m):
+                T = S['scan_T'].get(name)
+                if T is None:
+                    return
+                r = np.asarray(m.ranges, dtype=float)
+                a = m.angle_min + m.angle_increment * np.arange(r.size)
+                ok = np.isfinite(r) & (r > max(m.range_min, 0.05)) & (r < m.range_max)
+                q = np.stack([r * np.cos(a), r * np.sin(a), np.zeros_like(r)], -1)[ok] @ T[:3, :3].T + T[:3, 3]
+                left = q[(q[:, 1] > cabinet_drive.REACH - 0.02) & (np.abs(q[:, 0]) < cabinet_drive.HALF_LENGTH + 0.05), 1]
+                S['scan'][name] = (float(left.min()) - cabinet_drive.REACH if len(left) else np.inf, time.monotonic())
+            return cb
+
+        for name in SCANNERS:
+            node.create_subscription(LaserScan, f'/{name}/scan', on_scan(name), sensor)
+    base = node.create_publisher(Twist, '/cmd_vel', 10) if full and not (args.dry or args.where) else None
+
+    def send_twist(t):
+        m = Twist()
+        m.linear.x, m.linear.y, m.angular.z = (float(v) for v in t)
+        base.publish(m)
+
+    def base_tick():
+        """Every cabinet_drive.PERIOD s: the base's twist; zero whenever anything is wrong."""
+        if not S['streaming'] or S['error']:
+            return send_twist(np.zeros(3))
+        now, scans = time.monotonic(), dict(S['scan'])
+        if drive.locked is None and any(n not in scans or now - scans[n][1] > STALE for n in SCANNERS):
+            send_twist(np.zeros(3))
+            return fail('a laser scanner stopped')
+        was, at = drive.locked, pose()
+        t, why = drive.tick(now, at, min((s[0] for s in scans.values()), default=np.inf))
+        send_twist(t)
+        S['cmd_log'].append((now, *t, *(at or (np.nan,) * 3)))
+        if why:
+            fail(why)
+        if drive.locked != was:
+            print(f'  base stopped for good: {drive.locked}', flush=True)
+
     def frame_tick():
         if not S['streaming'] or S['error']:
             return
@@ -276,6 +390,8 @@ def run(args):  # noqa: C901
                           gripper_reading=np.float64(g), odom=np.zeros(3), tower_jpeg=jpeg2, cam_T=np.eye(4))
         except OSError as e:
             return fail(f'server connection: {e}')
+        if full:
+            S['poses'][i] = pose()
         S['frame'] = i + 1
         if args.log:
             jpeg.tofile(os.path.join(args.log, f'frame_{i:05d}.jpg'))
@@ -284,6 +400,8 @@ def run(args):  # noqa: C901
                      force=np.array(forces[-1]) if forces else np.full(3, np.nan))
 
     node.create_timer(DT, frame_tick)
+    if base is not None:
+        node.create_timer(cabinet_drive.PERIOD, base_tick)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
 
@@ -331,6 +449,15 @@ def run(args):  # noqa: C901
             sys.exit('not in the start pose with the gripper open: not running')
         if not arm.wait_for_server(timeout_sec=5) or not grip.wait_for_server(timeout_sec=5):
             sys.exit('arm or gripper action server missing')
+        if full:
+            S['scan_T'] = {n: Chain(desc[0], 'base_link', f'{n}_link').fk({}) for n in SCANNERS}
+            end = time.monotonic() + 3
+            while (pose() is None or len(S['scan']) < len(SCANNERS)) and time.monotonic() < end:
+                time.sleep(0.02)
+            if pose() is None or len(S['scan']) < len(SCANNERS):
+                sys.exit(f'odometry {"missing" if pose() is None else "ok"}, scanners {sorted(S["scan"])}: not running')
+            if base.get_subscription_count() < 1:
+                sys.exit('nothing listens to /cmd_vel: not running')
         if not args.no_force:
             end = time.monotonic() + 3
             while len(forces) < forces.maxlen and time.monotonic() < end:
@@ -365,12 +492,17 @@ def run(args):  # noqa: C901
     ok = np.isfinite(fronts).all(axis=1)
     front = np.median(fronts[ok], axis=0) if ok.sum() * 2 > len(ok) else np.full(2, np.nan)
     print(f'cabinet front: y {front[0]:.3f} m at the handle, turned {np.degrees(front[1]):.1f} deg', flush=True)
-    why = placement_problem(task, where[task.ref], front)
+    why = full_start_problem(where['handle'], front) if full else placement_problem(task, where[task.ref], front)
+    if full and why is None:
+        at = pose() or (0.0, 0.0, 0.0)
+        drive.measured(where['handle'], front, at)
+        print(f'{drive.gap(at):.2f} m from the cabinet; the base stops for good at {drive.stop_gap:.2f} m, the run at '
+              f'{drive.hard_gap:.2f} m or after {drive.max_drive:.2f} m', flush=True)
     print(f'{args.task}: the robot stands ' + ('as in the demonstrations' if why is None else f'WRONG: {why}'), flush=True)
     if args.where or (why and moving):
         sys.exit(0 if args.where else 'not running')
     limits = Limits(task, chain, where[task.ref])
-    why = limits.problem([q0])
+    why = None if full else limits.problem([q0])
     if why and moving:
         sys.exit(f'start pose: {why}: not running')
     if args.log:
@@ -378,12 +510,15 @@ def run(args):  # noqa: C901
     if str(ask(kind='reset', reference=reference(task, where[task.ref], front))['kind']) != 'ready':
         sys.exit('server not ready')
 
-    def execute(targets, q_now, stop_when):
+    def execute(targets, q_now, stop_when, twists=None, resting=False):
         """One smooth arm trajectory through the targets; why it was stopped, or None."""
         sc = smooth_chunk.SmoothChunk(q_now, targets, DT, args.v_max, args.a_max)
         t = np.append(np.arange(1, int(round(sc.duration / SMOOTH_DT))) * SMOOTH_DT, sc.duration)
         path = sc.at(t)
-        problem = limits.problem(path[0])
+        if resting:  # on the way to the cabinet its limits mean nothing yet
+            problem = 'the arm leaves its rest' if np.abs(path[0] - ARM_REST).max() > ARM_AWAY + 0.02 else None
+        else:
+            problem = limits.problem(path[0])
         if problem:
             return f'smooth path: {problem}'
         goal = FollowJointTrajectory.Goal()
@@ -397,6 +532,9 @@ def run(args):  # noqa: C901
         if not wait(f, 2) or not f.result().accepted:
             raise RuntimeError('trajectory not accepted')
         handle = S['goal'] = f.result()
+        S['chunk_t'] = (time.monotonic(), DT * sc.stretch)
+        if twists is not None:
+            drive.run(S['chunk_t'][0], np.asarray(twists) / sc.stretch, DT * sc.stretch)
         r = handle.get_result_async()
         end = time.monotonic() + 4 * sc.duration + 3  # the speed slider may be low
         while not r.done() and time.monotonic() < end:
@@ -426,8 +564,20 @@ def run(args):  # noqa: C901
         deepest = max(deepest, y)
         if args.task == 'shelf_pick' and y_close is not None and HOLDING[0] < g < HOLDING[1] and y_close - y >= OUT:
             return 'box out'
+        if full:
+            nonlocal closed, released, grabbed
+            if turn_at is not None and closed != want_after and time.monotonic() - S['chunk_t'][0] >= turn_at * S['chunk_t'][1]:
+                closed = want_after
+                gripper_goal(closed)
+                print(f'  gripper {"close" if closed else "open"} (step {turn_at} of the chunk)', flush=True)
+                grabbed = closed and limits.tcp(q)[2] - limits.ref[2] < BOX_BELOW  # not when it closes for the door
+                if not closed and carried:
+                    released = y
+            if released is not None and released - y >= RELEASE_BACK:
+                return 'placed'
         return None
 
+    turn_at, want_after, grabbed, carried, released = None, False, False, False, None
     while S['frame'] < 1 and time.monotonic() - t0 < 2:
         time.sleep(0.01)
     try:
@@ -444,7 +594,43 @@ def run(args):  # noqa: C901
                 break
             q_now, g = joints()
             targets, want = np.array(ans['arm']), ans['closed']
-            err = limits.check(targets, q_now)
+            twists, away = None, False
+            if full:
+                i, at = int(ans['frames'][-1]), pose()
+                if drive.locked is None or not S.get('at_work'):
+                    err = drive.measured(ans['handle'], ans['front'], S['poses'].get(i) or at or (0.0, 0.0, 0.0))
+                    S['poses'] = {k: v for k, v in S['poses'].items() if k >= i}
+                    if err and not args.dry:
+                        why = err
+                        break
+                    handle, face = drive.now(at or (0.0, 0.0, 0.0))
+                    limits.ref = handle
+                    away = max(np.abs(targets - ARM_REST).max(), np.abs(q_now - ARM_REST).max()) > ARM_AWAY
+                twists = np.zeros_like(ans['twist']) if S.get('at_work') or away else np.array(ans['twist'])
+                print(f'          base: {drive.gap(at) if at else np.nan:.3f} m from the cabinet, driven {drive.driven(at) if at else 0:.2f} m, '
+                      f'twist {np.round(twists[0], 3).tolist()}, handle seen {np.round(ans["handle"], 3).tolist()}', flush=True)
+                if not away:
+                    S['stood'] = False
+                elif not S.get('at_work') and not args.dry:  # the arm starts to work: the base must stand, in the right place
+                    drive.run(time.monotonic(), np.zeros((1, 3)), DT)
+                    end = time.monotonic() + 3
+                    while not base_still() and time.monotonic() < end and not S['error']:
+                        time.sleep(0.02)
+                    if not base_still():
+                        why = S['error'] or 'the base does not come to rest'
+                        break
+                    if not S.get('stood'):  # asked once more with pictures of the base at rest: it may still want to drive
+                        S['stood'] = True
+                        time.sleep(0.5)
+                        continue
+                    drive.lock('the arm starts to work')
+                    why = stop_problem(handle, face)
+                    if why:
+                        break
+                    S['at_work'] = True
+                    print(f'  the arm works from here: handle {np.round(handle, 3).tolist()}, turned {np.degrees(face[1]):.1f} deg', flush=True)
+            resting = full and not S.get('at_work') and not away
+            err = None if resting else limits.check(targets, q_now)
             move, tcp = float(np.max(np.abs(targets[-1] - q_now))), limits.tcp(q_now) - limits.ref
             print(f'[{time.monotonic() - t0:5.1f} s] chunk {chunks}: {float(ans["ms"]):.0f} ms; box / handle seen: wrist '
                   f'{int(ans["cube_state"])} / {int(ans["target_state"])}, tower {int(ans["tower_cube_state"])} / '
@@ -452,7 +638,8 @@ def run(args):  # noqa: C901
                   f'closed {want.astype(int).tolist()}, gripper {g:.2f}, force up to {S["force_max"]:.0f} N', flush=True)
             if args.log:
                 np.savez(os.path.join(args.log, f'chunk_{chunks:04d}.npz'), targets=targets, closed=want, q_now=q_now,
-                         ref=limits.ref, **{k: ans[k] for k in ('frames', 'labels', 'ms', 'skipped', 'tower_labels', 'tower_depth_mm')})
+                         ref=limits.ref, **({'twists': twists, 'handle': ans['handle'], 'front': ans['front']} if full else {}),
+                         **{k: ans[k] for k in ('frames', 'labels', 'ms', 'skipped', 'tower_labels', 'tower_depth_mm')})
             chunks += 1
             if args.dry:
                 if err:
@@ -462,7 +649,15 @@ def run(args):  # noqa: C901
             if err:
                 why = err
                 break
-            if bool(want[0]) != closed:  # the gripper follows the chunk's first step
+            if full:
+                turn_at = change_at(want, closed)
+                want_after = not closed
+                up = tcp[2] > TOP_UP and closed and grabbed
+                carried = carried or (up and HOLDING[0] < g < HOLDING[1])
+                if up and g > EMPTY:
+                    why = f'nothing in the gripper (reading {g:.2f})'
+                    break
+            elif bool(want[0]) != closed:  # the gripper follows the chunk's first step
                 closed = bool(want[0])
                 gripper_goal(closed)
                 y_close = limits.tcp(q_now)[1] if closed else None
@@ -472,23 +667,31 @@ def run(args):  # noqa: C901
                     and deepest - limits.tcp(q_now)[1] > STILL_BACK):
                 why = 'door done'
                 break
-            why = execute(targets, q_now, stop_when) or stop_when()
+            why = execute(targets, q_now, stop_when, twists, resting) or stop_when()
     except KeyboardInterrupt:
         why = 'Ctrl-C'
     except Exception as e:  # stop the arm on anything
         why = f'{type(e).__name__}: {e}'
     finally:
         S['streaming'] = False
+        if base is not None:
+            drive.lock('the end of the run')
+            for _ in range(3):
+                send_twist(np.zeros(3))
+                time.sleep(0.02)
         if S['goal'] is not None:  # an arm trajectory still running: stop it
             S['goal'].cancel_goal_async()
             time.sleep(0.3)
         print({'box out': 'done: the box is out of the cabinet, still in the gripper',
+               'placed': 'done: the box is on top, the hand is back',
                'door done': 'done: the arm is back from the door'}.get(why, f'STOP: {why}'), flush=True)
         sock.close()
         if args.log:
             json.dump({'task': args.task, 'chunks': chunks, 'frames': S['frame'], 'time': time.monotonic() - t0, 'end': why,
                        'force_max': S['force_max'], 'handle': where['handle'].tolist(), 'box': where['box'].tolist()},
                       open(os.path.join(args.log, 'run.json'), 'w'))
+            if S['cmd_log']:  # every /cmd_vel sent while streaming: t (as run.json), twist, odometry pose
+                np.save(os.path.join(args.log, 'cmd_vel.npy'), np.array(S['cmd_log'], dtype=float) - [t0, 0, 0, 0, 0, 0, 0])
         S['spin'] = False
         spinner.join(timeout=1.0)
         executor.shutdown()

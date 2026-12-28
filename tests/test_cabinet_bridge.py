@@ -7,15 +7,17 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "source"), str(ROOT / "real")]
+sys.path[:0] = [str(ROOT / "source"), str(ROOT / "real"), str(ROOT / "tests")]
 
 import cabinet_bridge as cb  # noqa: E402
+import cabinet_drive as cd  # noqa: E402
 from steve_il.collect import tasks  # noqa: E402
 from steve_il.envs import cabinet as cab  # noqa: E402
 from steve_il.envs import cabinet_scene as cs  # noqa: E402
 from steve_il.planning import arm_ik  # noqa: E402
 from steve_il.planning import cabinet_expert as ce  # noqa: E402
 from steve_il.policy import smooth_chunk  # noqa: E402
+from test_cabinet_drive import seen  # noqa: E402
 
 
 class SimChain:
@@ -44,7 +46,7 @@ def demonstration(name, seed):
 
 class TestLimits(unittest.TestCase):
     def test_demonstrations_pass_smoothed_too(self):
-        for name in cb.TASKS:
+        for name in ("open_door", "shelf_pick"):
             for seed in range(100, 112):
                 sc, q, ref = demonstration(name, seed)
                 lim = cb.Limits(cb.TASKS[name], SimChain(), ref)
@@ -87,7 +89,7 @@ class TestLimits(unittest.TestCase):
             self.assertIn(way, cb.placement_problem(t, np.array([x, 0.78, 0.78]), np.array([0.8, 0.0])))
 
     def test_the_policy_is_told_what_it_was_trained_with(self):
-        for name in cb.TASKS:
+        for name in ("open_door", "shelf_pick"):
             sc, _, ref = demonstration(name, 4)
             want = cs.reference(name, sc.base_start, sc.box_xy_yaw)
             face = cs.reference("open_door", sc.base_start, sc.box_xy_yaw)
@@ -95,11 +97,36 @@ class TestLimits(unittest.TestCase):
             np.testing.assert_allclose(got, want, atol=0.012)  # the door starts up to 1 cm open
 
 
+class TestFull(unittest.TestCase):
+    def test_where_the_arm_may_start(self):
+        sc = cs.sample_cabinet_full(np.random.default_rng(1), stage="door")
+        for dx, dy, yaw, ok in ((0, 0, 0, True), (0.05, 0.02, 0.04, True), (-0.05, -0.02, -0.04, True), (0.12, 0, 0, False),
+                                (0, 0.1, 0, False), (0, -0.1, 0, False), (0, 0, 0.09, False)):
+            w = np.array(sc.stop) + [dx, dy, yaw]
+            why = cb.stop_problem(cd.to_base([cab.handle_x(True), -0.028], w), np.array([0.8, -yaw]))
+            self.assertEqual(why is None, ok, (dx, dy, yaw, why))
+
+    def test_where_the_run_may_start(self):
+        for seed in range(300):
+            w = np.array(cs.sample_cabinet_full(np.random.default_rng(seed), stage="door" if seed % 3 == 0 else "drive").base_start)
+            self.assertIsNone(cb.full_start_problem(*seen(w)), (seed, w))
+        stop = np.array(cs.sample_cabinet_full(np.random.default_rng(0)).stop)
+        for d, word in (([0, -0.8, 0], "from the cabinet"), ([0, 0.1, 0], "from the cabinet"), ([0.4, -0.3, 0], "backwards"),
+                        ([-0.4, -0.3, 0.05], "forwards"), ([0, -0.3, 0.25], "right"), ([0, -0.3, -0.25], "left")):
+            self.assertIn(word, cb.full_start_problem(*seen(stop + d)), d)
+        self.assertIn("not found", cb.full_start_problem(np.full(3, np.nan), np.zeros(2)))
+
+    def test_gripper_step(self):
+        self.assertIsNone(cb.change_at([1, 1, 1], True))
+        self.assertEqual(cb.change_at([1, 1, 0, 0], True), 2)
+        self.assertEqual(cb.change_at([1, 1, 0, 0], False), 0)
+
+
 class TestNoBase(unittest.TestCase):
-    def test_nothing_is_sent_to_the_base(self):
+    def test_only_the_full_task_sends_to_the_base(self):
         text = (ROOT / "real" / "cabinet_bridge.py").read_text()
-        self.assertNotIn("create_publisher", text)
-        self.assertNotIn("cmd_vel", text)
+        self.assertEqual(text.count("create_publisher"), 1)
+        self.assertIn("base = node.create_publisher(Twist, '/cmd_vel', 10) if full and not (args.dry or args.where) else None", text)
 
 
 if __name__ == "__main__":
