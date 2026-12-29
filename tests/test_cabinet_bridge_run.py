@@ -89,12 +89,33 @@ class Robot:
             self.g += np.clip(self.goal_g - self.g, -dt, dt)
 
 
+class Message(tuple):
+    """A raw message: something with a length and the message in it."""
+
+    def __new__(cls, m):
+        return super().__new__(cls, (m,))
+
+
+class Handle(contextlib.nullcontext):
+    def __init__(self, box):
+        super().__init__()
+        self.box = box
+
+    def take_message(self, _type, _raw):
+        return (self.box.pop(0), None) if self.box else None
+
+
 class Node:
     def __init__(self, robot):
-        self.robot, self.subs, self.timers = robot, {}, []
+        self.robot, self.subs, self.timers, self.boxes = robot, {}, [], {}
 
-    def create_subscription(self, _type, topic, cb_, _qos):
-        self.subs[topic] = cb_
+    def create_subscription(self, _type, topic, cb_, _qos, raw=False):
+        if not raw:
+            self.subs[topic] = cb_
+            return None
+        box = self.boxes[topic] = []  # polled: the messages wait
+        self.subs[topic] = lambda m: box.append(Message(m))
+        return types.SimpleNamespace(handle=Handle(box))
 
     def create_publisher(self, *_):
         return self
@@ -232,9 +253,11 @@ def rehearse(seed, *extra, stage="drive", **kw):
     threading.Thread(target=Expert(r, b, kw.get("bad_measure", False)).serve, daemon=True).start()
     ros = {n: Any() for n in ("builtin_interfaces", "builtin_interfaces.msg", "control_msgs", "control_msgs.action", "geometry_msgs",
                               "geometry_msgs.msg", "nav_msgs", "nav_msgs.msg", "rclpy", "rclpy.action", "rclpy.executors", "rclpy.qos",
+                              "rclpy.serialization",
                               "rclpy.signals", "sensor_msgs", "sensor_msgs.msg", "std_msgs", "std_msgs.msg", "trajectory_msgs",
                               "trajectory_msgs.msg", "zed_view")}
     ros["rclpy"].create_node = lambda *_: node
+    ros["rclpy.serialization"].deserialize_message = lambda raw, _type: raw[0]
     ros["rclpy.action"].ActionClient = Client
 
     class Executor:

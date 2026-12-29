@@ -41,6 +41,8 @@ import argparse
 import atexit
 import json
 import os
+
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')  # before numpy: its helper threads spin and take the cameras' time
 import signal
 import socket
 import sys
@@ -111,6 +113,27 @@ STILL_AFTER, STILL_BACK = 6.0, 0.05  # ... after this time [s] and the TCP this 
 WHERE_FRAMES = 5
 CAM = '/gripper_camera/camera'
 SCANNERS = ('lidar_1', 'lidar_2')
+POLL = 0.01  # [s] the newest joint states and force are picked up this often: a callback for each of the arm's 1000 messages a second
+# took a CPU core of its own (rehearsal of 2026-12-29), and the images came late
+
+
+class Newest:
+    """A raw subscription outside the executor; ``poll`` hands on the newest message of each size (the arm's and the gripper's
+    joint states share a topic and differ in size)."""
+
+    def __init__(self, node, msg_type, topic, qos, callback):
+        from rclpy.serialization import deserialize_message
+
+        self.type, self.callback, self.unpack = msg_type, callback, deserialize_message
+        self.sub = node.create_subscription(msg_type, topic, callback, qos, raw=True)
+
+    def poll(self):
+        found = {}
+        with self.sub.handle:
+            while (m := self.sub.handle.take_message(self.type, True)) is not None:
+                found[len(m[0])] = m[0]
+        for raw in found.values():
+            self.callback(self.unpack(raw, self.type))
 
 
 class Limits:
@@ -265,7 +288,8 @@ def run(args):  # noqa: C901
     def on_joints(m):
         with lock:
             latest.update({n: q for n, q in zip(m.name, m.position) if n in NAMES or n == GRIPPER_JOINT})
-            latest['joints_t'] = time.monotonic()
+            if NAMES[0] in m.name:  # the arm's, not the gripper's
+                latest['joints_t'] = time.monotonic()
 
     def on_odom(m):
         xy = np.array([m.pose.pose.position.x, m.pose.pose.position.y])
@@ -303,9 +327,16 @@ def run(args):  # noqa: C901
         a = a.reshape(msg.height, msg.width, 3)
         return a.copy() if msg.encoding == 'rgb8' else a[:, :, ::-1].copy()  # -> RGB
 
-    node.create_subscription(JointState, '/joint_states', on_joints, 10)
     node.create_subscription(Odometry, '/odom', on_odom, 10)
-    node.create_subscription(WrenchStamped, '/force_torque_sensor_broadcaster/wrench', on_wrench, sensor)
+    quiet = rclpy.create_node('cabinet_policy_bridge_arm')  # never spun: its messages wait until they are polled
+    many = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
+    arm_topics = [Newest(quiet, JointState, '/joint_states', many, on_joints),
+                  Newest(quiet, WrenchStamped, '/force_torque_sensor_broadcaster/wrench', many, on_wrench)]
+
+    def arm_tick():
+        for t in arm_topics:
+            t.poll()
+
     node.create_subscription(Image, f'{CAM}/color/image_raw', keep('rgb'), sensor)
     node.create_subscription(Image, f'{CAM}/aligned_depth_to_color/image_raw', keep('depth'), sensor)
     node.create_subscription(String, '/robot_description', lambda m: desc.append(m.data),
@@ -405,6 +436,7 @@ def run(args):  # noqa: C901
             np.savez(os.path.join(args.log, f'frame_{i:05d}.npz'), depth_mm=d, arm_q=q, gripper_reading=g, t=now,
                      force=np.array(forces[-1]) if forces else np.full(3, np.nan))
 
+    node.create_timer(POLL, arm_tick)
     node.create_timer(DT, frame_tick)
     if base is not None:
         node.create_timer(cabinet_drive.PERIOD, base_tick)
@@ -702,6 +734,7 @@ def run(args):  # noqa: C901
         spinner.join(timeout=1.0)
         executor.shutdown()
         node.destroy_node()
+        quiet.destroy_node()
         rclpy.shutdown()
 
 
