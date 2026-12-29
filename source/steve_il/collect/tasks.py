@@ -9,7 +9,8 @@
 * ``approach_pick_side``: approach_pick with the robot's right side to the table, where the tower's ZED 2i looks
   (``envs.approach_pick_side_*``; the policy sees both cameras).
 * ``open_door``, ``shelf_pick``: the cabinet on the robot's left, the base standing still (``envs.cabinet_*``, the
-  ``cabinet_expert``); ``cabinet_full``: drive up to it, open its door, take the box out and put it on top.
+  ``cabinet_expert``); ``cabinet_full``: drive up to it, open its door, take the box out and put it on top; ``close_door``: then
+  push the door shut.
 * ``approach_stack``: as approach_pick, with a second (red-top) cube on the table, the target: pick the green cube
   and put it on the red one (``envs.approach_stack_*``, the ``approach_stack`` expert).
 
@@ -268,6 +269,13 @@ def open_door_outcome(scenario, box_pose, phase: str, door) -> dict:
                 success=bool(phase == wbc.DONE and door <= cs.DOOR_SUCCESS and moved < 0.01))
 
 
+def close_door_outcome(scenario, box_pose, phase: str, door) -> dict:
+    from steve_il.envs import cabinet_scene as cs
+
+    r = open_door_outcome(scenario, box_pose, phase, door)
+    return {**r, "success": bool(phase == wbc.DONE and r["door"] >= cs.DOOR_SHUT and r["box_moved"] < 0.01)}
+
+
 def shelf_pick_outcome(scenario, box_pose, phase: str, door) -> dict:
     """``success``: the box is out of the cabinet, in the gripper and upright, and the door has not been pushed."""
     from steve_il.envs import cabinet_scene as cs
@@ -323,6 +331,31 @@ def _open_door_starts(rng):
     return dataclasses.replace(sc, door=door, disturb_seed=seed, start_closed=arm is not None and kind != "way", arm_start=sc.arm_start if arm is None else tuple(arm))
 
 
+# ... the close_door ones: as cabinet_full leaves the arm; at rest; on the way; at rest, the door half closed; as ``DOOR_STARTS``
+CLOSE_STARTS = {"full": 0.28, "rest": 0.20, "way": 0.15, "ajar": 0.08, "push": 0.18, "slipped": 0.07, "end": 0.04}
+
+
+def _close_door_starts(rng):
+    from steve_il.envs import cabinet as cab
+    from steve_il.envs import cabinet_scene as cs
+    from steve_il.planning import cabinet_expert as ce
+
+    kind = str(rng.choice(list(CLOSE_STARTS), p=list(CLOSE_STARTS.values())))
+    sc = cs.sample_close_door(rng, after_full=kind == "full")
+    door, arm = sc.door, None
+    if kind in ("ajar", "push", "slipped"):
+        door = float(rng.uniform(-cab.TRAVEL, -0.03))
+    elif kind == "end":
+        door = float(rng.uniform(ce.CLOSE_END - ce.AT_END + 0.002, 0.0))
+    if kind == "way":
+        arm = ce.mid_start(ce.close_door_moves(door), sc.base_start, sc.arm_start, rng)
+    elif kind in ("push", "slipped", "end"):
+        arm = ce.door_start(kind, door, sc.base_start, sc.arm_start, rng, close=True)
+    seed = int(rng.integers(1, 2**31)) if rng.random() < DISTURB_P else 0
+    return dataclasses.replace(sc, door=door, disturb_seed=seed, start_closed=arm is not None and kind != "way",
+                               arm_start=sc.arm_start if arm is None else tuple(float(q) for q in arm))
+
+
 def _cabinet_task(name: str, sample: Callable, eval_sample: str, args, outcome, schedule, info: dict, prompt: str) -> Task:
     from steve_il.envs import cabinet_scene as cs
 
@@ -340,6 +373,16 @@ def _open_door() -> Task:
                          lambda sc, box, base, arm, close: (ce.open_door_moves(sc.door, ce.tcp_in_world(base, arm)), base, arm,
                                                             sc.disturb_seed),
                          open_door_outcome, ClosedGripper, {"door": cs.DOOR_SUCCESS}, "a red handle.")
+
+
+def _close_door() -> Task:
+    from steve_il.envs import cabinet_scene as cs
+    from steve_il.planning import cabinet_expert as ce
+
+    return _cabinet_task("close_door", _close_door_starts, "sample_close_door",
+                         lambda sc, box, base, arm, close: (ce.close_door_moves(sc.door, ce.tcp_in_world(base, arm)), base, arm,
+                                                            sc.disturb_seed),
+                         close_door_outcome, ClosedGripper, {"door": cs.DOOR_SHUT}, "a red handle.")
 
 
 def _shelf_pick() -> Task:
@@ -436,7 +479,7 @@ def _cabinet_full() -> Task:
 TASKS = {"pick_place": _pick_place, "pick_lift": _pick_lift, "approach_pick": _approach_pick,
          "approach_pick_side": _approach_pick_side,
          "approach_stack": _approach_stack, "open_door": _open_door, "shelf_pick": _shelf_pick,
-         "cabinet_full": _cabinet_full}
+         "close_door": _close_door, "cabinet_full": _cabinet_full}
 
 
 def get(name: str) -> Task:

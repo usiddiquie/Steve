@@ -132,7 +132,7 @@ class ApproachSession:
         self.policy, self.masker, self.dev = policy, masker, device
         self.fill_holes = fill_holes  # depth holes inside the masks filled (pdata.fill_depth_holes)
         self.gen, self.flow_steps, self.decode = generator, flow_steps, decode
-        self.turns = SearchTurns({"open_door": "target", "shelf_pick": "cube"}.get(policy.cfg.task))  # the cabinet tasks'
+        self.turns = SearchTurns({"open_door": "target", "close_door": "target", "shelf_pick": "cube"}.get(policy.cfg.task))  # the cabinet tasks'
         self.samples = samples  # chunks sampled per act; the one that carries on the last runs (rollout.pick_sample)
         self.reset()
 

@@ -79,7 +79,7 @@ from steve_il.robots import wrist_camera as wcam  # noqa: E402
 TASK = json.loads((args.data / ds.META).read_text()).get("task", "pick_place")
 FULL = TASK == "cabinet_full"  # labels with the whole cabinet at once, only the kept rows rendered (nobody needs its RGB)
 FAST = FULL or args.fast
-CABINET = FULL or TASK in ("open_door", "shelf_pick")  # labels: the box MASK_CUBE, the red handle MASK_TARGET; the doors replayed
+CABINET = FULL or TASK in ("open_door", "shelf_pick", "close_door")  # labels: the box MASK_CUBE, the red handle MASK_TARGET; the doors replayed
 TOWER = TASK == "approach_pick_side" or CABINET  # also the tower camera: render/tower_mask, render/tower_depth_mm
 MASKS = CABINET or TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # table and cube (and target) masks in the main pass
 if args.cabinet_mask and (FULL or not CABINET) or args.fast and not CABINET:

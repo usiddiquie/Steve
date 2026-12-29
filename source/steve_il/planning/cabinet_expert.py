@@ -5,6 +5,7 @@ runs in this process.
 * ``open_door``: the closed fingers go in front of the door, to the right of the handle; forward beside the bar; push it
   to the left, all the way; back out. From wherever the fingers are (``open_door_moves``): beside the bar of a half-open
   door they push on, slipped off in front of it they go around it again.
+* ``close_door``: the same from the other side (``close_door_moves``), the closed fingers to the left of the handle.
 * ``shelf_pick``: the open gripper goes in front of the box, the fingers left and right of its thin side; forward; close;
   lift; back out of the cabinet.
 
@@ -105,6 +106,39 @@ def open_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
         around = Move(tip_pose(x + DOOR_SIDE, tip[1]), wbc.APPROACH, SLOW)
         return [around, beside, push, *back]
     return back if door <= DOOR_END + AT_END else [push, *back]
+
+
+# [rad] the hand while it pushes the door shut: the fingertips lead, behind the bar; the wrist camera stays 3.9 cm and more from
+# the arm, the arm 7 cm from the body, from gaps of 0.50 .. 0.57 m (scan of 2026-12-29; at +10 degrees the camera has 1.5 cm)
+CLOSE_YAW = -float(np.radians(10.0))
+CLOSE_END = -0.004  # [m] the door's joint where that push ends
+
+
+def close_contact_x(door: float) -> float:
+    """The fingertips' world x with the closed fingers touching the handle's bar from the left."""
+    bar = cab.HANDLE_OUT - cab.HANDLE_BAR + DOOR_TIP_Y  # from the tips back to the bar's inner face
+    return cab.handle_x(True) + door - cab.HANDLE_WIDTH / 2 - TIP_HALF / np.cos(CLOSE_YAW) - bar * np.tan(CLOSE_YAW)
+
+
+def close_tip_pose(x: float, y: float) -> np.ndarray:
+    """``tip_pose`` with the hand as it pushes the door shut."""
+    r = hand_rotation(CLOSE_YAW)
+    return pose(np.array([x, y, DOOR_Z]) - r[:, 2] * TIP, CLOSE_YAW)
+
+
+def close_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
+    """As ``open_door_moves``, to the right: from wherever the fingers are, in front of the door or to the left of the bar."""
+    x, end, y = close_contact_x(door), close_contact_x(CLOSE_END), DOOR_TIP_Y
+    push = Move(close_tip_pose(end, y), wbc.CARRY, 0.10, 0.3, blend=0.08)
+    back = [Move(close_tip_pose(end - 0.02, y), wbc.RETREAT, SLOW), Move(close_tip_pose(end - 0.02, y - FRONT), wbc.RETREAT)]
+    beside = Move(close_tip_pose(x - DOOR_SIDE, y), wbc.APPROACH, SLOW)
+    tip = None if tcp is None else tcp[:3, 3] + tcp[:3, 2] * TIP
+    if tip is None or tip[1] < NEAR:
+        return [Move(close_tip_pose(x - DOOR_SIDE, y - FRONT), wbc.APPROACH), beside, push, *back]
+    if tip[1] < OUTSIDE:
+        around = Move(close_tip_pose(x - DOOR_SIDE, tip[1]), wbc.APPROACH, SLOW)
+        return [around, beside, push, *back]
+    return back if door >= CLOSE_END - AT_END else [push, *back]
 
 
 def shelf_pick_moves(box_pose, close_time: float, tcp: np.ndarray | None = None, out_y: float = OUT_Y) -> list[Move]:
@@ -268,9 +302,20 @@ def start_at(tcp: np.ndarray, base_xy_yaw, arm_q, via: np.ndarray) -> np.ndarray
     return q if err < IK_TOL else None
 
 
-def door_start(kind: str, door: float, base_xy_yaw, arm_q, rng: np.random.Generator) -> np.ndarray | None:
+def after_full_start(box_x: float, base_xy_yaw, arm_q, rng: np.random.Generator) -> np.ndarray | None:
+    """Arm joints where ``cabinet_full`` ends (``place_moves``' last goal), 3 cm and 3 degrees around it."""
+    over = place_moves([box_x, 0.0, 0.0])
+    t = over[-1].goal.copy()
+    t[:3, 3] += rng.uniform([-0.03, -0.03, -0.02], [0.03, 0.01, 0.03])
+    turn = rng.uniform(-START_TURN, START_TURN, 3)
+    k = np.linalg.norm(turn)
+    t[:3, :3] = arm_ik._about(turn / k, k) @ t[:3, :3]
+    return start_at(t, base_xy_yaw, arm_q, over[0].goal)
+
+
+def door_start(kind: str, door: float, base_xy_yaw, arm_q, rng: np.random.Generator, close: bool = False) -> np.ndarray | None:
     """Arm joints at the half-open door (joint at ``door``): ``push``: the fingers beside the bar, a little off the line;
-    ``slipped``: in front of the bar; ``end``: as ``push``, for a door that is open."""
+    ``slipped``: in front of the bar; ``end``: as ``push``, for a door that is open. ``close``: on the bar's other side, to close it."""
     if kind == "slipped":
         x, y = rng.uniform(-0.07, 0.04), rng.uniform(NEAR + 0.005, OUTSIDE - 0.006)
     else:
@@ -278,9 +323,9 @@ def door_start(kind: str, door: float, base_xy_yaw, arm_q, rng: np.random.Genera
     turn = rng.uniform(-START_TURN, START_TURN, 3)
     k = np.linalg.norm(turn)
     t = np.eye(4)
-    t[:3, :3] = arm_ik._about(turn / k, k) @ hand_rotation(DOOR_YAW)
-    t[:3, 3] = np.array([contact_x(door) + x, y, DOOR_Z + rng.uniform(-0.025, 0.025)]) - t[:3, 2] * TIP
-    return start_at(t, base_xy_yaw, arm_q, open_door_moves(door)[0].goal)
+    t[:3, :3] = arm_ik._about(turn / k, k) @ hand_rotation(CLOSE_YAW if close else DOOR_YAW)
+    t[:3, 3] = np.array([close_contact_x(door) - x if close else contact_x(door) + x, y, DOOR_Z + rng.uniform(-0.025, 0.025)]) - t[:3, 2] * TIP
+    return start_at(t, base_xy_yaw, arm_q, (close_door_moves if close else open_door_moves)(door)[0].goal)
 
 
 def box_start(box_pose, base_xy_yaw, arm_q, rng: np.random.Generator) -> np.ndarray | None:

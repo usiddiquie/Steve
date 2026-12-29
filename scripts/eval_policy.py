@@ -122,7 +122,7 @@ TASK = json.loads((args.run / "run.json").read_text())["config"].get("task", "pi
 LIFT_TASK = TASK in ("pick_lift", "approach_pick", "approach_pick_side")  # pick the cube and lift it (success: LiftJudge)
 SEG = "instance_id_segmentation_fast"
 FULL = TASK == "cabinet_full"  # ... after driving up to it
-CABINET = FULL or TASK in ("open_door", "shelf_pick")  # both cameras, the base stands still
+CABINET = FULL or TASK in ("open_door", "shelf_pick", "close_door")  # both cameras, the base stands still
 if TASK == "pick_lift":
     from steve_il.envs import pick_lift_scene as pls  # noqa: E402
     from steve_il.envs.pick_lift_env_cfg import VIDEO_SIZE, VIDEO_VIEWS, place_video_cameras, with_video_cameras  # noqa: E402
@@ -148,7 +148,7 @@ else:
 
     CAM_MODEL = None
 TASK_DEF = tasks.get(TASK)
-MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0, "approach_pick_side": 45.0, "open_door": 40.0, "shelf_pick": 40.0, "cabinet_full": 110.0}.get(TASK, 60.0)
+MAX_TIME = args.max_time or {"pick_lift": 30.0, "approach_pick": 45.0, "approach_pick_side": 45.0, "open_door": 40.0, "shelf_pick": 40.0, "close_door": 40.0, "cabinet_full": 110.0}.get(TASK, 60.0)
 REAL_HOLES = None if args.real_holes is None else torch.as_tensor(np.load(args.real_holes)["holes"]).bool()
 APPROACH = TASK in ("approach_pick", "approach_pick_side", "approach_stack")  # the base drives up: report its closest approach
 STACK = TASK == "approach_stack"

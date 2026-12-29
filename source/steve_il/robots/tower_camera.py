@@ -33,6 +33,7 @@ LEFT_MOUNT_XYZW = (0.862865, 0.006298, 0.004947, -0.505370)  # the rectified lef
 ZED_LEFT_SIDE = replace(ZED_LEFT, name="zed2i_left_rect_left_side", mount_pos=LEFT_MOUNT_POS,
                         mount_wxyz=(LEFT_MOUNT_XYZW[3], *LEFT_MOUNT_XYZW[:3]))
 FOOT_Z = 0.35 + 0.416  # [m] MOUNT_LINK above base_link, i.e. the floor (steve_minimal.urdf: cabinet_joint, camera_tower_joint)
+WIDE_TASKS = ("cabinet_full", "close_door")  # with ``FULL_VIEW`` (and ``policy.data.FULL_DEPTH``)
 FULL_VIEW = (210, 60, 1024, 576)  # cabinet_full: handle, opening and the box on top from every start (0.40 .. 1.15 m away)
 LEFT_VIEW = (400, 170, 768, 432)  # the closed door's handle, the opening and the shelf, from 0.45 to 0.79 m away
 
@@ -49,7 +50,7 @@ ZED_FULL = cropped(ZED_LEFT_SIDE, *FULL_VIEW).scaled(WIDTH, HEIGHT)
 
 def cabinet_camera(task: str) -> CameraModel:
     """The tower camera's picture of a cabinet task."""
-    return ZED_FULL if task == "cabinet_full" else ZED_CABINET
+    return ZED_FULL if task in WIDE_TASKS else ZED_CABINET
 
 
 def centred(cam: CameraModel) -> tuple[CameraModel, tuple[int, int]]:
