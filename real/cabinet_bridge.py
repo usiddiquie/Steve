@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Run an open_door, shelf_pick or cabinet_full policy on the real robot, its left side to the cabinet. open_door and
-shelf_pick: the base stands still, only the arm and the gripper move, and nothing is sent to the base. cabinet_full: the base
+"""Run an open_door, shelf_pick, cabinet_full or close_door policy on the real robot, its left side to the cabinet. open_door,
+shelf_pick and close_door: the base stands still, only the arm and the gripper move, and nothing is sent to the base. cabinet_full: the base
 first drives up to the cabinet (cabinet_drive.py), then stands still for the rest of the run. The policy server
 (``scripts/serve_policy.py``, on the workstation, reached through ``ssh -R 5555:127.0.0.1:5555 steve``) masks both cameras'
 images and runs the policy.
@@ -10,6 +10,7 @@ images and runs the policy.
     python3 cabinet_bridge.py open_door --log RUN_DIR     # the real thing, the arm in ARM_REST, the gripper open
 
     python3 cabinet_bridge.py cabinet_full --max-drive 0.2 --log RUN_DIR   # already at the cabinet: only small corrections
+    python3 cabinet_bridge.py close_door --log RUN_DIR    # the door open; from ARM_REST or right after cabinet_full
 
 Runs on the robot (ROS 2 Humble, rclpy, numpy, cv2; no torch), next to ``wire.py``, ``kinematics.py``, ``smooth_chunk.py``,
 ``cabinet_drive.py``, ``base_cap.py``, ``clearance.py`` with ``clearance.npz``,
@@ -20,7 +21,7 @@ trajectory. The gripper follows each chunk's first step.
 Safety; every stop cancels the arm's trajectory, the gripper stays as it is:
 * before anything moves the server measures the handle (open_door) or the box (shelf_pick) in the tower camera's image: it
   must be where the demonstrations had it (``Task.ref_lo`` / ``ref_hi``), else the robot stands wrong and nothing runs;
-* the arm must start within ``START_TOL`` of ``ARM_REST`` with the gripper open;
+* the arm must start within ``START_TOL`` of ``ARM_REST`` (close_door: or where cabinet_full leaves it) with the gripper open;
 * every target within the demonstrations' joint range, the TCP within their range around the handle or the box, at most
   ``MAX_STEP`` from the target before; the smoothed path too;
 * the wrist camera at least ``clearance.CAMERA_MIN`` from the arm, the arm ``BODY_MIN`` from the robot's body and the tower;
@@ -33,7 +34,8 @@ cabinet_full also:
 * the base's speed is capped by the distance left, the run stops ``cabinet_drive.HARD_GAP`` from the cabinet, after
   ``--max-drive``, when the camera and the odometry disagree, or when the base does not follow;
 * the gripper opens and closes at the chunk's step that says so, not at its start; the run stops if it carries nothing to the top.
-Done: cabinet_full once the gripper has let go on top and the hand is back. open_door once the policy has stopped moving with the TCP out of the door's way; shelf_pick once the held box is
+Done: cabinet_full once the gripper has let go on top and the hand is back. open_door and
+close_door once the policy has stopped moving with the TCP out of the door's way; shelf_pick once the held box is
 ``OUT`` m out of where it was gripped (it stays in the gripper).
 Run it with someone at the E-stop and the teach pendant's speed slider low for the first runs.
 """
@@ -77,7 +79,7 @@ YAW_MAX = np.radians(2.5)
 BOX_GAP = 0.49  # [m] shelf_pick: at least this far from the cabinet; closer the arm comes back within 1.5 cm of the robot's body
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
-# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v2 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
+# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v2, close_door_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
 # [rad]; ``tcp`` (x and y for the door up to 3.5 cm wider, for all 250 simulated runs): gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
 # in base_link [m] (open_door's x from 0.360, not the demonstrations' 0.336: a door that is not quite closed is noticed)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
@@ -88,7 +90,11 @@ TASKS = {
                        [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
     'cabinet_full': Task('handle', [-3.394, -3.112, -2.163, -4.759, -1.881, -3.249], [-2.243, -1.503, -0.519, -1.716, -0.337, -2.569],
                          [-0.500, -0.547, -0.148], [0.053, 0.213, 0.330], [0.377, 0.780, 0.780], [0.528, 0.849, 0.780]),
-}
+    'close_door': Task('handle', [-3.345, -2.654, -2.192, -4.759, -1.678, -3.225], [-2.158, -1.456, -1.175, -1.896, -0.419, -2.311],
+                       [-0.072, -0.570, -0.025], [0.462, 0.023, 0.329], [-0.133, 0.774, 0.780], [0.085, 0.855, 0.780]),
+}  # (close_door's ref x is 2 cm wider than the demonstrations', which ``REF_MARGIN`` takes off again)
+# close_door also starts where cabinet_full leaves the arm (300 sampled ends: the joints' range)
+AFTER_FULL = np.array([-3.328, -1.899, -2.182, -2.708, -1.758, -3.205]), np.array([-2.486, -1.574, -1.781, -2.412, -0.880, -3.060])
 # cabinet_full: where the arm may start to work: the handle in base_link [m] and the front's heading (the demonstrations: +-5 cm,
 # 0.52 .. 0.56 m from the cabinet, 2.5 degrees)
 STOP_LO, STOP_HI, STOP_YAW = np.array([0.375, 0.76]), np.array([0.525, 0.86]), np.radians(4.0)
@@ -198,6 +204,8 @@ def placement_problem(task, found, front):
             why.append(f'move the robot {100 * ((task.ref_lo[k] + task.ref_hi[k]) / 2 - found[k]):.0f} cm {names[k][1]}')
     if why and not lo[2] <= found[2] <= hi[2]:
         return f'the {task.ref} is measured at height {found[2]:.2f} m, expected {task.ref_lo[2]:.2f} m'
+    if task is TASKS['close_door'] and found[0] > hi[0] + 0.15:  # a shut door's handle is 0.49 m further ahead
+        return 'the door is not fully open'
     if why and task.ref == 'handle' and found[0] < lo[0] - 0.15:  # an open door's handle is up to 0.49 m further back
         why.insert(0, 'close the door and measure again, or')
     return '; '.join(why).replace('or;', 'or') or None
@@ -225,6 +233,13 @@ def stop_problem(handle, front):
         return (f'the policy starts the arm with the handle at {np.round(handle[:2], 3).tolist()}, turned {np.degrees(front[1]):.1f} '
                 f'degrees; the demonstrations: {STOP_LO.tolist()} .. {STOP_HI.tolist()}, {np.degrees(STOP_YAW):.0f} degrees')
     return None
+
+
+def start_problem(name, q, gripper):
+    """Why the arm may not start from the joints ``q``, or None."""
+    at_rest = np.abs(q - ARM_REST).max() <= START_TOL
+    after_full = name == 'close_door' and (q >= AFTER_FULL[0] - 0.1).all() and (q <= AFTER_FULL[1] + 0.1).all()
+    return None if gripper <= OPEN_MAX and (at_rest or after_full) else 'not in the start pose with the gripper open'
 
 
 def change_at(want, closed):
@@ -496,8 +511,9 @@ def run(args):  # noqa: C901
     off = float(np.max(np.abs(q0 - ARM_REST)))
     print(f'arm {off:.3f} rad from the start pose, gripper reading {g0:.3f}', flush=True)
     if moving:
-        if off > START_TOL or g0 > OPEN_MAX:
-            sys.exit('not in the start pose with the gripper open: not running')
+        why = start_problem(args.task, q0, g0)
+        if why:
+            sys.exit(f'{why}: not running')
         if not arm.wait_for_server(timeout_sec=5) or not grip.wait_for_server(timeout_sec=5):
             sys.exit('arm or gripper action server missing')
         if full:
@@ -714,7 +730,7 @@ def run(args):  # noqa: C901
                 y_close = limits.tcp(q_now)[1] if closed else None
                 print('  gripper', 'close' if closed else 'open', flush=True)
             still = still + 1 if move < STILL else 0
-            if (args.task == 'open_door' and still >= STILL_CHUNKS and time.monotonic() - t0 > STILL_AFTER
+            if (args.task in ('open_door', 'close_door') and still >= STILL_CHUNKS and time.monotonic() - t0 > STILL_AFTER
                     and deepest - limits.tcp(q_now)[1] > STILL_BACK):
                 why = 'door done'
                 break

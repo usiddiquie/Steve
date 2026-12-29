@@ -39,14 +39,14 @@ def demonstration(name, seed):
     task = tasks.get(name)
     sc = task.eval_sample(np.random.default_rng(seed))
     qs, _, _ = ce.plan(*task.expert_reset_args(sc, sc.cube_prim(), sc.base_start, sc.arm_start, 1.0)[:3])
-    ref = ([cab.handle_x(True) + sc.door, -0.028, (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2] if name == "open_door"
+    ref = ([cab.handle_x(True) + sc.door, -0.028, (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2] if name != "shelf_pick"
            else sc.box_pose()[:3])
     return sc, np.array(qs)[2::3], in_base(sc, ref)
 
 
 class TestLimits(unittest.TestCase):
     def test_demonstrations_pass_smoothed_too(self):
-        for name in ("open_door", "shelf_pick"):
+        for name in ("open_door", "shelf_pick", "close_door"):
             for seed in range(100, 112):
                 sc, q, ref = demonstration(name, seed)
                 if name == "shelf_pick" and cs.gap(sc.base_start) < cb.BOX_GAP:
@@ -93,6 +93,21 @@ class TestLimits(unittest.TestCase):
             self.assertIsNone(why) if good else self.assertIn("away from the cabinet", why)
         for x, way in ((0.35, "backwards"), (0.56, "forwards")):  # at the ends of the demonstrations' range
             self.assertIn(way, cb.placement_problem(t, np.array([x, 0.78, 0.78]), np.array([0.8, 0.0])))
+
+    def test_close_door_starts(self):
+        t = cb.TASKS["close_door"]
+        for seed in range(100, 130):
+            sc, _, ref = demonstration("close_door", seed)
+            face = cs.reference("open_door", sc.base_start, sc.box_xy_yaw)
+            self.assertIsNone(cb.start_problem("close_door", np.array(sc.arm_start), 0.0), seed)
+            if abs(sc.base_start[2]) < cb.YAW_MAX:
+                self.assertIsNone(cb.placement_problem(t, ref, np.array([face[1], -sc.base_start[2]])), seed)
+        after = np.array(cs.sample_close_door(np.random.default_rng(1), after_full=True).arm_start)
+        self.assertIsNone(cb.start_problem("close_door", after, 0.0))
+        self.assertIn("start pose", cb.start_problem("close_door", after, 0.5))
+        self.assertIn("start pose", cb.start_problem("open_door", after, 0.0))
+        self.assertIn("start pose", cb.start_problem("close_door", after + 0.5, 0.0))
+        self.assertIn("not fully open", cb.placement_problem(t, np.array([0.45, 0.80, 0.78]), np.array([0.82, 0.0])))
 
     def test_the_policy_is_told_what_it_was_trained_with(self):
         for name in ("open_door", "shelf_pick"):
