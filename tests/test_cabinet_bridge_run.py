@@ -25,7 +25,7 @@ from steve_il.envs import cabinet_scene as cs  # noqa: E402
 from steve_il.planning import cabinet_expert as ce  # noqa: E402
 from steve_il.planning import whole_body_control as wbc  # noqa: E402
 from steve_il.robots.gripper import GRIP_OPEN  # noqa: E402
-from test_cabinet_bridge import SimChain  # noqa: E402
+from test_cabinet_bridge import SimChain, in_base  # noqa: E402
 from test_cabinet_drive import odom, seen  # noqa: E402
 
 SPEEDUP = 4.0
@@ -220,7 +220,7 @@ class Expert:
                 return dict(arm=np.tile(r.q, (8, 1)), twist=twists, closed=closed)
             self.working = True
         qs, shut = self.plan
-        ahead = np.abs(qs[self.k:self.k + 40] - r.q).max(1)
+        ahead = np.abs(qs[min(self.k, len(qs) - 1):self.k + 40] - r.q).max(1)
         if self.k == 0 or ahead.min() < 0.02 and np.abs(qs[min(self.k + 23, len(qs) - 1)] - r.q).max() < 0.02:
             self.k += 0 if self.k == 0 and np.abs(qs[23] - r.q).max() > 0.02 else 24
         i = np.clip(self.k + np.arange(2, 24, 3), 0, len(qs) - 1)
@@ -241,7 +241,7 @@ class Expert:
                 elif kind == "where":
                     self.look(m)
                     handle, front = self.measure()
-                    wire.send(self.conn, kind="where", handle=handle, box=np.full(3, np.nan), front=front)
+                    wire.send(self.conn, kind="where", handle=handle, box=in_base(self.robot.sc, self.robot.sc.box_pose()[:3]), front=front)
                 else:
                     handle, front = self.measure()
                     n = np.int64(1)
