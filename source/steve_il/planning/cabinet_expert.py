@@ -45,7 +45,9 @@ DOOR_SIDE = 0.025  # [m] air between the fingers and the bar before they push
 DOOR_Z = (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2
 DOOR_END = -cab.TRAVEL + 0.004  # [m] the door's joint where the push ends (just before the stop)
 
-GRASP_DEPTH = 0.065  # [m] the box's front face to the TCP: near its middle, or it swings in the grip
+# [m] the box's front face to the TCP: as deep as it goes, or it swings in the grip. It meets the palm at 0.040 (simulated grasps,
+# 2026-12-29; aiming at 0.065 pushed it 2.5 cm along, and it then stood 2.5 cm further out of the hand than planned)
+GRASP_DEPTH = 0.045
 GRASP_Z = 0.015  # [m] the TCP above the box's middle
 LIFT = 0.05  # [m]
 OUT_Y = -0.14  # [m] the TCP's world y at the end: the box is out of the cabinet
@@ -120,10 +122,10 @@ def shelf_pick_moves(box_pose, close_time: float, tcp: np.ndarray | None = None,
             Move(pose(out, yaw), wbc.LIFT, 0.10)]
 
 
-# [m] cabinet_full: the TCP's world y while the box goes up in front of the cabinet: its far side 3.5 cm from the top's edge (and
-# the hand 3 cm and more from the robot's own body)
-CARRY_Y = -0.134
-OVER_TOP = 0.06  # [m] the box above the top on its way there
+# [m] cabinet_full: the TCP's world y while the box goes up in front of the cabinet: its far side 3.5 cm from the top's edge (in
+# cabinet_full_v1 0.2 .. 0.9 cm, and its policy often hit the edge), the arm 3 cm and more from the robot's own body
+CARRY_Y = -0.160
+OVER_TOP = 0.075  # [m] the box above the top on its way there
 OPEN_TIME = 0.7  # [s] the fingers let go
 
 

@@ -88,10 +88,10 @@ TASKS = {
                          [-0.500, -0.519, -0.141], [0.053, 0.233, 0.330], [0.380, 0.750, 0.780], [0.517, 0.819, 0.780]),
 }
 # cabinet_full: where the arm may start to work: the handle in base_link [m] and the front's heading (the demonstrations: +-5 cm,
-# 0.49 .. 0.53 m from the cabinet, 2.5 degrees)
-STOP_LO, STOP_HI, STOP_YAW = np.array([0.375, 0.73]), np.array([0.525, 0.83]), np.radians(4.0)
+# 0.52 .. 0.56 m from the cabinet, 2.5 degrees)
+STOP_LO, STOP_HI, STOP_YAW = np.array([0.375, 0.76]), np.array([0.525, 0.86]), np.radians(4.0)
 # ... and where the run may start: the distance to the cabinet, how far to the side of where it is to stop, the heading
-START_GAP, START_SIDE, START_YAW, HANDLE_AHEAD = (0.46, 1.17), 0.27, np.radians(11.0), 0.45  # [m] (the handle's x when it stands there)
+START_GAP, START_SIDE, START_YAW, HANDLE_AHEAD = (0.49, 1.17), 0.27, np.radians(11.0), 0.45  # [m] (the handle's x when it stands there)
 ARM_AWAY = 0.10  # [rad] a joint this far from ARM_REST: the arm works, the base is locked
 BASE_STILL = 0.01  # [m/s], [rad/s]
 RELEASE_BACK = 0.20  # [m] done: the TCP this far back from where it let go

@@ -38,8 +38,8 @@ DOOR_OPEN = (-cab.TRAVEL, -cab.TRAVEL + 0.03)  # [m] the door's joint in shelf_p
 DOOR_CLOSED = (-0.01, 0.0)  # ... at the start of open_door
 DOOR_SUCCESS = -0.45  # [m] open_door has succeeded from here on
 # cabinet_full: drive up, open the door, take the box, put it on top (one standing place for all of it: IK 2026-12-28, the
-# gap 0.40 .. 0.53 m; closer than 0.47 the hand comes within 3 cm of the robot's own body when it pulls the box out)
-STOP_GAP = 0.51  # [m]
+# gap 0.40 .. 0.57 m; closer than 0.52 the arm comes within 3 cm of the robot's own body when it pulls the box out)
+STOP_GAP = 0.54  # [m]
 STOP_X = cab.handle_x(True) - cab.TRAVEL / 2 - ARM_X  # [m] base_link's x: the arm in front of the middle of the handle's way
 START_GAP, START_X, START_YAW = (0.75, 1.15), 0.25, float(np.radians(10.0))  # [m], [m] +- from STOP_X, [rad] +-
 NEAR_GAP, NEAR_X, NEAR_YAW = (0.40, 0.75), 0.12, float(np.radians(5.0))  # starts near the stop: the end of the drive

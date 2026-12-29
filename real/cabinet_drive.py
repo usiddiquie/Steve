@@ -27,7 +27,7 @@ REST = 0.015  # [m/s], [rad/s] a slower twist is none (eval_policy.BASE_REST)
 HOLD = 0.3  # [s] a chunk's last twist goes on this long while the next chunk is made, then zero
 NOT_FOLLOWING = 0.25  # [m] commanded while the base has not moved: it does not get its commands (2026-12-27)
 JUMP = 0.08  # [m] the camera's handle this far from where the odometry has it: one of the two is wrong
-STOP_GAP, HARD_GAP, SCAN_STOP = 0.45, 0.40, 0.25  # [m] the demonstrations stand 0.49 .. 0.53 m away
+STOP_GAP, HARD_GAP, SCAN_STOP = 0.48, 0.43, 0.25  # [m] the demonstrations stand 0.52 .. 0.56 m away
 MAX_DRIVE = 1.0  # [m]
 
 
