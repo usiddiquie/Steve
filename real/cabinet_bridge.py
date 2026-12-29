@@ -279,6 +279,7 @@ def run(args):  # noqa: C901
     S = {'streaming': False, 'frame': 0, 'error': None, 'last_rgb': None, 'goal': None, 'spin': True, 'force0': None,
          'odom0': None, 'force_max': 0.0, 'scan_T': {}, 'scan': {}, 'poses': {}, 'cmd_log': []}
     forces = deque(maxlen=5)
+    track = deque(maxlen=200)  # (time, odometry pose), to know where the base was when a picture was taken
     sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
 
     def fail(msg):
@@ -296,6 +297,7 @@ def run(args):  # noqa: C901
         r, t = m.pose.pose.orientation, m.twist.twist
         with lock:
             latest['odom'] = ((*xy, 2 * np.arctan2(r.z, r.w)), np.array([t.linear.x, t.linear.y, t.angular.z]), time.monotonic())
+            track.append((latest['odom'][2], latest['odom'][0]))
         if full and drive.locked is None:
             S['odom0'] = None
         elif S['odom0'] is None:
@@ -351,6 +353,16 @@ def run(args):  # noqa: C901
         with lock:
             o = latest.get('odom')
         return None if o is None or time.monotonic() - o[2] > STALE else o[0]
+
+    def pose_at(t):
+        """The base's odometry pose at the time ``t``, or None."""
+        with lock:
+            times, poses = [p[0] for p in track], [p[1] for p in track]
+        if not times or t - times[-1] > STALE or times[0] - t > STALE:
+            return None
+        poses = np.array(poses)
+        poses[:, 2] = np.unwrap(poses[:, 2])
+        return tuple(float(np.interp(t, times, poses[:, k])) for k in range(3))
 
     def base_still():
         with lock:
@@ -410,9 +422,10 @@ def run(args):  # noqa: C901
             return fail('joint states stopped')
         if not args.dry and not args.no_force and now - latest.get('force_t', 0.0) > STALE:
             return fail('force readings stopped')
-        jpeg2 = tower.get()
-        if jpeg2 is None:
+        shot = tower.shot()
+        if shot is None:
             return fail('the tower camera\'s images stopped')
+        jpeg2, taken = shot
         if rgb[0] is S['last_rgb']:
             return
         S['last_rgb'] = rgb[0]
@@ -428,7 +441,7 @@ def run(args):  # noqa: C901
         except OSError as e:
             return fail(f'server connection: {e}')
         if full:
-            S['poses'][i] = pose()
+            S['poses'][i] = pose_at(taken)
         S['frame'] = i + 1
         if args.log:
             jpeg.tofile(os.path.join(args.log, f'frame_{i:05d}.jpg'))

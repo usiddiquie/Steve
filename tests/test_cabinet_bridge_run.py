@@ -226,6 +226,9 @@ class Expert:
         i = np.clip(self.k + np.arange(2, 24, 3), 0, len(qs) - 1)
         return dict(arm=qs[i], twist=np.zeros((8, 3)), closed=shut[i])
 
+    def look(self, m):
+        self.frame = int(m.get("index", 0))
+
     def serve(self):
         with contextlib.suppress(ConnectionError, OSError):
             while True:
@@ -234,8 +237,9 @@ class Expert:
                 if kind == "reset":
                     wire.send(self.conn, kind="ready")
                 elif kind == "frame":
-                    self.frame = int(m["index"])
+                    self.look(m)
                 elif kind == "where":
+                    self.look(m)
                     handle, front = self.measure()
                     wire.send(self.conn, kind="where", handle=handle, box=np.full(3, np.nan), front=front)
                 else:
@@ -283,6 +287,9 @@ def rehearse(seed, *extra, stage="drive", **kw):
 
         def get(self):
             return np.array([real_time.monotonic_ns()])
+
+        def shot(self):
+            return self.get(), Clock.monotonic()
 
         def close(self):
             pass

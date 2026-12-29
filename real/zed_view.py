@@ -38,10 +38,16 @@ class Tower(threading.Thread):
             jpeg = cv2.imencode('.jpg', cv2.cvtColor(raw, cv2.COLOR_YUV2BGR_YUYV), [cv2.IMWRITE_JPEG_QUALITY, 90])[1]
             self.newest = (jpeg.reshape(-1), stamp)
 
-    def get(self):
-        """The newest JPEG, or None if there is none younger than STALE."""
+    def shot(self):
+        """The newest JPEG and when it was taken (time.monotonic()), or None if there is none younger than STALE."""
         n = self.newest
-        return None if n is None or time.time() - n[1] > STALE else n[0]
+        age = STALE + 1 if n is None else time.time() - n[1]
+        return None if age > STALE else (n[0], time.monotonic() - age)
+
+    def get(self):
+        """The newest JPEG, or None."""
+        n = self.shot()
+        return None if n is None else n[0]
 
     def close(self):
         """The automatic exposure back on, the camera closed (before Python exits: zed_sender)."""
