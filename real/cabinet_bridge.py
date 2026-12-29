@@ -75,7 +75,7 @@ YAW_MAX = np.radians(2.5)
 BOX_GAP = 0.49  # [m] shelf_pick: at least this far from the cabinet; closer the arm comes back within 1.5 cm of the robot's body
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
-# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
+# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v2 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
 # [rad]; ``tcp`` (x and y for the door up to 3.5 cm wider, for all 250 simulated runs): gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
 # in base_link [m] (open_door's x from 0.360, not the demonstrations' 0.336: a door that is not quite closed is noticed)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
@@ -84,8 +84,8 @@ TASKS = {
                       [-0.500, -0.555, -0.024], [0.070, 0.024, 0.329], [0.360, 0.710, 0.780], [0.558, 0.844, 0.780]),
     'shelf_pick': Task('box', [-3.241, -3.170, -2.247, -4.759, -1.807, -3.249], [-2.498, -1.478, -0.392, -1.586, -0.783, -2.720],
                        [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
-    'cabinet_full': Task('handle', [-3.399, -3.064, -2.188, -4.757, -1.874, -3.251], [-2.221, -1.500, -0.629, -1.703, -0.291, -2.499],
-                         [-0.500, -0.519, -0.141], [0.053, 0.233, 0.330], [0.380, 0.750, 0.780], [0.517, 0.819, 0.780]),
+    'cabinet_full': Task('handle', [-3.394, -3.112, -2.163, -4.759, -1.881, -3.249], [-2.243, -1.503, -0.519, -1.716, -0.337, -2.569],
+                         [-0.500, -0.547, -0.148], [0.053, 0.213, 0.330], [0.377, 0.780, 0.780], [0.528, 0.849, 0.780]),
 }
 # cabinet_full: where the arm may start to work: the handle in base_link [m] and the front's heading (the demonstrations: +-5 cm,
 # 0.52 .. 0.56 m from the cabinet, 2.5 degrees)
