@@ -49,6 +49,8 @@ class TestLimits(unittest.TestCase):
         for name in ("open_door", "shelf_pick"):
             for seed in range(100, 112):
                 sc, q, ref = demonstration(name, seed)
+                if name == "shelf_pick" and cs.gap(sc.base_start) < cb.BOX_GAP:
+                    continue  # placement_problem refuses it
                 lim = cb.Limits(cb.TASKS[name], SimChain(), ref)
                 now = np.array(sc.arm_start)
                 for k in range(0, len(q) - 8, 8):
@@ -85,6 +87,10 @@ class TestLimits(unittest.TestCase):
         self.assertIn("front was not found", cb.placement_problem(t, ok, np.full(2, np.nan)))
         self.assertIn("to the left", cb.placement_problem(t, ok, np.array([0.8, np.radians(3)])))
         self.assertIsNone(cb.placement_problem(t, ok, np.array([0.8, np.radians(-2)])))
+        box, reach = cb.TASKS["shelf_pick"], cd.REACH
+        for gap, good in ((0.45, False), (0.48, False), (0.50, True), (0.53, True)):  # closer the arm nearly touches the robot
+            why = cb.placement_problem(box, np.array([0.2, reach + gap + 0.17, 0.642]), np.array([reach + gap, 0.0]))
+            self.assertIsNone(why) if good else self.assertIn("away from the cabinet", why)
         for x, way in ((0.37, "backwards"), (0.56, "forwards")):  # at the ends of the demonstrations' range
             self.assertIn(way, cb.placement_problem(t, np.array([x, 0.78, 0.78]), np.array([0.8, 0.0])))
 

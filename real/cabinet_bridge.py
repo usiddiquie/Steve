@@ -12,7 +12,7 @@ images and runs the policy.
     python3 cabinet_bridge.py cabinet_full --max-drive 0.2 --log RUN_DIR   # already at the cabinet: only small corrections
 
 Runs on the robot (ROS 2 Humble, rclpy, numpy, cv2; no torch), next to ``wire.py``, ``kinematics.py``, ``smooth_chunk.py``,
-``cabinet_drive.py``, ``base_cap.py``,
+``cabinet_drive.py``, ``base_cap.py``, ``clearance.py`` with ``clearance.npz``,
 ``zed_sender.py`` and ``zed_exposure.py``. Every 0.1 s the newest wrist image and depth, the tower's stereo image and the
 arm's joints go to the server; the main loop asks for a chunk (0.8 s of joint targets), checks it and runs it as one smooth
 trajectory. The gripper follows each chunk's first step.
@@ -23,6 +23,7 @@ Safety; every stop cancels the arm's trajectory, the gripper stays as it is:
 * the arm must start within ``START_TOL`` of ``ARM_REST`` with the gripper open;
 * every target within the demonstrations' joint range, the TCP within their range around the handle or the box, at most
   ``MAX_STEP`` from the target before; the smoothed path too;
+* the wrist camera at least ``clearance.CAMERA_MIN`` from the arm, the arm ``BODY_MIN`` from the robot's body and the tower;
 * the force at the wrist: more than ``--max-force`` away from its value at the start and the run stops (the door needs ~5 N);
 * the base must not move (odometry, if there is any); camera images and joint states must keep coming; a server error or no
   answer within ``--server-timeout``; ``--max-time``; Ctrl-C.
@@ -58,6 +59,7 @@ except ImportError:  # in the repository
     import smooth_chunk  # noqa: E402
 import wire  # noqa: E402
 import cabinet_drive  # noqa: E402
+import clearance  # noqa: E402
 from kinematics import Chain  # noqa: E402
 
 NAMES = ['ur5eshoulder_pan_joint', 'ur5eshoulder_lift_joint', 'ur5eelbow_joint',
@@ -70,19 +72,20 @@ TCP_MARGIN = np.array([0.03, 0.015, 0.03])  # [m] base_link; y is into the cabin
 # where the robot may stand: inside the demonstrations (3 degrees; ``ref_lo`` / ``ref_hi``). open_door_v2 in 450 simulated runs:
 # the closed handle at base_link x < 0.37 m 11 of 24 (stops 1 .. 5 cm short), further on 424 of 426, at any angle up to 3 degrees
 YAW_MAX = np.radians(2.5)
+BOX_GAP = 0.49  # [m] shelf_pick: at least this far from the cabinet; closer the arm comes back within 1.5 cm of the robot's body
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
 # From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
 # [rad]; ``tcp``: gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
-# in base_link [m] (open_door's x from 0.400, not the demonstrations' 0.328: see above)
+# in base_link [m] (open_door's x from 0.400, not the demonstrations' 0.336: see above)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
 TASKS = {
-    'open_door': Task('handle', [-3.506, -2.586, -2.280, -4.757, -1.595, -3.248], [-2.136, -1.477, -1.328, -1.842, -0.221, -2.617],
-                      [-0.464, -0.531, -0.018], [0.053, 0.022, 0.325], [0.400, 0.712, 0.780], [0.551, 0.828, 0.780]),
+    'open_door': Task('handle', [-3.532, -2.637, -2.251, -4.759, -1.675, -3.295], [-2.125, -1.446, -1.212, -1.828, -0.206, -2.442],
+                      [-0.466, -0.540, -0.024], [0.070, 0.024, 0.329], [0.400, 0.710, 0.780], [0.558, 0.844, 0.780]),
     'shelf_pick': Task('box', [-3.241, -3.170, -2.247, -4.759, -1.807, -3.249], [-2.498, -1.478, -0.392, -1.586, -0.783, -2.720],
                        [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
-    'cabinet_full': Task('handle', [-3.464, -3.025, -2.240, -4.758, -1.865, -3.258], [-2.202, -1.489, -0.719, -1.652, -0.262, -2.556],
-                         [-0.466, -0.495, -0.149], [0.063, 0.229, 0.328], [0.373, 0.731, 0.780], [0.511, 0.811, 0.780]),
+    'cabinet_full': Task('handle', [-3.399, -3.064, -2.188, -4.757, -1.874, -3.251], [-2.221, -1.500, -0.629, -1.703, -0.291, -2.499],
+                         [-0.466, -0.519, -0.141], [0.053, 0.233, 0.330], [0.380, 0.750, 0.780], [0.517, 0.819, 0.780]),
 }
 # cabinet_full: where the arm may start to work: the handle in base_link [m] and the front's heading (the demonstrations: +-5 cm,
 # 0.49 .. 0.53 m from the cabinet, 2.5 degrees)
@@ -114,7 +117,7 @@ class Limits:
     """The checks on where the arm may go; ``ref``: the handle or the box in base_link."""
 
     def __init__(self, task, chain, ref):
-        self.chain, self.ref = chain, np.asarray(ref, float)
+        self.chain, self.ref, self.clearance = chain, np.asarray(ref, float), clearance.Clearance()
         self.joint_lo, self.joint_hi = np.array(task.joint_lo) - JOINT_MARGIN, np.array(task.joint_hi) + JOINT_MARGIN
         self.tcp_lo, self.tcp_hi = np.array(task.tcp_lo) - TCP_MARGIN, np.array(task.tcp_hi) + TCP_MARGIN
 
@@ -134,7 +137,7 @@ class Limits:
                 k = int(np.argmax(out))
                 return (f'TCP {"xyz"[k]} {d[k]:+.3f} m from the reference point, outside the demonstrations\' '
                         f'{self.tcp_lo[k]:+.3f}..{self.tcp_hi[k]:+.3f}')
-        return None
+        return self.clearance.problem(path)
 
     def check(self, targets, q_now):
         steps = np.abs(np.diff(np.vstack([q_now, targets]), axis=0)).max(axis=1)
@@ -159,6 +162,9 @@ def placement_problem(task, found, front):
     if abs(front[1]) > YAW_MAX:
         return (f'turn the robot {np.degrees(abs(front[1])):.0f} degrees to the {"left" if front[1] > 0 else "right"} '
                 '(its left side is not parallel to the cabinet)')
+    gap = cabinet_drive.gap_to([found[0], front[0]], front[1])
+    if task.ref == 'box' and gap < BOX_GAP:
+        return f'move the robot {100 * (BOX_GAP + 0.02 - gap):.0f} cm away from the cabinet ({gap:.2f} m)'
     lo, hi = np.array(task.ref_lo) - REF_MARGIN, np.array(task.ref_hi) + REF_MARGIN
     names = ('forwards', 'backwards'), ('towards the cabinet', 'away from the cabinet'), ('up', 'down')
     why = []
