@@ -91,7 +91,7 @@ class TestLimits(unittest.TestCase):
         for gap, good in ((0.45, False), (0.48, False), (0.50, True), (0.53, True)):  # closer the arm nearly touches the robot
             why = cb.placement_problem(box, np.array([0.2, reach + gap + 0.17, 0.642]), np.array([reach + gap, 0.0]))
             self.assertIsNone(why) if good else self.assertIn("away from the cabinet", why)
-        for x, way in ((0.37, "backwards"), (0.56, "forwards")):  # at the ends of the demonstrations' range
+        for x, way in ((0.35, "backwards"), (0.56, "forwards")):  # at the ends of the demonstrations' range
             self.assertIn(way, cb.placement_problem(t, np.array([x, 0.78, 0.78]), np.array([0.8, 0.0])))
 
     def test_the_policy_is_told_what_it_was_trained_with(self):

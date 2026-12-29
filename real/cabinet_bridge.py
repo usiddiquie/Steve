@@ -69,23 +69,23 @@ ARM_REST = np.array([-3.1402, -1.5698, -1.5703, -4.7300, -1.5667, -3.0655])  # S
 START_TOL = 0.04  # [rad] (the demonstrations: 0.03)
 JOINT_MARGIN = 0.08  # [rad] beyond the demonstrations' range
 TCP_MARGIN = np.array([0.03, 0.015, 0.03])  # [m] base_link; y is into the cabinet
-# where the robot may stand: inside the demonstrations (3 degrees; ``ref_lo`` / ``ref_hi``). open_door_v2 in 450 simulated runs:
-# the closed handle at base_link x < 0.37 m 11 of 24 (stops 1 .. 5 cm short), further on 424 of 426, at any angle up to 3 degrees
+# where the robot may stand: inside the demonstrations (3 degrees; ``ref_lo`` / ``ref_hi``). open_door_v4 in 250 simulated runs:
+# 249, also with the closed handle at base_link x 0.33 .. 0.40 m (57 of 57; there v2 often failed)
 YAW_MAX = np.radians(2.5)
 BOX_GAP = 0.49  # [m] shelf_pick: at least this far from the cabinet; closer the arm comes back within 1.5 cm of the robot's body
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
 # From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
-# [rad]; ``tcp``: gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
-# in base_link [m] (open_door's x from 0.400, not the demonstrations' 0.336: see above)
+# [rad]; ``tcp`` (x and y for the door up to 3.5 cm wider, for all 250 simulated runs): gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
+# in base_link [m] (open_door's x from 0.360, not the demonstrations' 0.336: a door that is not quite closed is noticed)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
 TASKS = {
     'open_door': Task('handle', [-3.532, -2.637, -2.251, -4.759, -1.675, -3.295], [-2.125, -1.446, -1.212, -1.828, -0.206, -2.442],
-                      [-0.466, -0.540, -0.024], [0.070, 0.024, 0.329], [0.400, 0.710, 0.780], [0.558, 0.844, 0.780]),
+                      [-0.500, -0.555, -0.024], [0.070, 0.024, 0.329], [0.360, 0.710, 0.780], [0.558, 0.844, 0.780]),
     'shelf_pick': Task('box', [-3.241, -3.170, -2.247, -4.759, -1.807, -3.249], [-2.498, -1.478, -0.392, -1.586, -0.783, -2.720],
                        [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
     'cabinet_full': Task('handle', [-3.399, -3.064, -2.188, -4.757, -1.874, -3.251], [-2.221, -1.500, -0.629, -1.703, -0.291, -2.499],
-                         [-0.466, -0.519, -0.141], [0.053, 0.233, 0.330], [0.380, 0.750, 0.780], [0.517, 0.819, 0.780]),
+                         [-0.500, -0.519, -0.141], [0.053, 0.233, 0.330], [0.380, 0.750, 0.780], [0.517, 0.819, 0.780]),
 }
 # cabinet_full: where the arm may start to work: the handle in base_link [m] and the front's heading (the demonstrations: +-5 cm,
 # 0.49 .. 0.53 m from the cabinet, 2.5 degrees)
