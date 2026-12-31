@@ -115,6 +115,10 @@ CLOSED, FORCE = 0.7929, 20.0
 HOLDING = (0.15, 0.65)  # [rad] gripper reading when closed on something (empty: 0.712)
 OPEN_MAX = 0.1
 STALE = 0.5  # [s]
+# [s] the wrist camera's images may be this late while only the arm moves: on USB 2, next to the ZED, its colour images stop for up to
+# 2.7 s (robot, 2026-12-31). A chunk's motion does not use them; before each decision the arm stands and waits for a new one (``fresh``)
+WRIST_STALE = 4.0
+PAIRED = 0.3  # [s] a colour image is sent only with a depth image this new
 BASE_MOVED = 0.02  # [m]
 OUT = 0.24  # [m] shelf_pick: the TCP this far back from where it closed (the demonstrations: 0.28)
 STILL, STILL_CHUNKS = 0.015, 3  # open_door: chunks that move no joint further than this [rad], in a row ...
@@ -436,7 +440,8 @@ def run(args):  # noqa: C901
             rgb, depth, jt = latest.get('rgb'), latest.get('depth'), latest.get('joints_t', 0.0)
             q, g = [latest.get(n) for n in NAMES], latest.get(GRIPPER_JOINT)
         now = time.monotonic()
-        if rgb is None or depth is None or now - rgb[1] > STALE or now - depth[1] > STALE:
+        late = STALE if full else WRIST_STALE  # cabinet_full: the base may be driving by them
+        if rgb is None or depth is None or now - rgb[1] > late or now - depth[1] > late:
             return fail('wrist camera images stopped')
         if now - jt > STALE:
             return fail('joint states stopped')
@@ -446,7 +451,7 @@ def run(args):  # noqa: C901
         if shot is None:
             return fail('the tower camera\'s images stopped')
         jpeg2, taken = shot
-        if rgb[0] is S['last_rgb']:
+        if rgb[0] is S['last_rgb'] or now - depth[1] > PAIRED:
             return
         S['last_rgb'] = rgb[0]
         image = to_np(rgb[0])
@@ -462,7 +467,7 @@ def run(args):  # noqa: C901
             return fail(f'server connection: {e}')
         if full:
             S['poses'][i] = pose_at(taken)
-        S['frame'] = i + 1
+        S['frame'], S['seen_t'] = i + 1, rgb[1]
         if args.log:
             jpeg.tofile(os.path.join(args.log, f'frame_{i:05d}.jpg'))
             jpeg2.tofile(os.path.join(args.log, f'tower_{i:05d}.jpg'))
@@ -649,6 +654,16 @@ def run(args):  # noqa: C901
                 return 'placed'
         return None
 
+    def fresh(since):
+        """Waits until an image taken after ``since`` (the arm at rest) is with the server, or ``frame_tick`` gives up; how long [s]."""
+        t = time.monotonic()
+        while S.get('seen_t', 0.0) < since and not S['error'] and time.monotonic() - t < 2 * WRIST_STALE:
+            time.sleep(0.005)
+        if S.get('seen_t', 0.0) < since and not S['error']:
+            fail('no new wrist camera image')
+        return time.monotonic() - t
+
+    rest_t = 0.0  # when the arm last came to rest
     turn_at, want_after, grabbed, carried, released = None, False, False, False, None
     while S['frame'] < 1 and time.monotonic() - t0 < 2:
         time.sleep(0.01)
@@ -660,6 +675,12 @@ def run(args):  # noqa: C901
             if S['error']:
                 why = S['error']
                 break
+            if not full:
+                late = fresh(rest_t)
+                if late > STALE:
+                    print(f'  waited {late:.1f} s for the wrist camera', flush=True)
+                if S['error']:
+                    continue
             ans = ask(kind='act')
             if str(ans['kind']) != 'chunk':
                 why = f'server: {ans.get("message", ans["kind"])}'
@@ -717,6 +738,7 @@ def run(args):  # noqa: C901
                 if err:
                     print(f'  would stop here: {err}', flush=True)
                 time.sleep(len(targets) * DT)
+                rest_t = time.monotonic()
                 continue
             if err:
                 why = err
@@ -740,6 +762,7 @@ def run(args):  # noqa: C901
                 why = 'door done'
                 break
             why = execute(targets, q_now, stop_when, twists, resting) or stop_when()
+            rest_t = time.monotonic()
     except KeyboardInterrupt:
         why = 'Ctrl-C'
     except Exception as e:  # stop the arm on anything

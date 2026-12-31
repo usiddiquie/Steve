@@ -108,6 +108,7 @@ class Handle(contextlib.nullcontext):
 class Node:
     def __init__(self, robot):
         self.robot, self.subs, self.timers, self.boxes = robot, {}, [], {}
+        self.colour = lambda q: True  # whether the wrist camera sends colour images now
 
     def create_subscription(self, _type, topic, cb_, _qos, raw=False):
         if not raw:
@@ -153,7 +154,8 @@ class Node:
             if f"/{n}/scan" in self.subs:
                 self.subs[f"/{n}/scan"](stamp(ranges=[2.0], angle_min=np.pi / 2, angle_increment=0.1, range_min=0.05, range_max=20.0))
         rgb = stamp(encoding="rgb8", data=np.zeros((480, 640, 3), np.uint8).tobytes(), height=480, width=640, step=1920)
-        self.subs[f"{cb.CAM}/color/image_raw"](rgb)
+        if self.colour(r.q):
+            self.subs[f"{cb.CAM}/color/image_raw"](rgb)
         self.subs[f"{cb.CAM}/aligned_depth_to_color/image_raw"](
             stamp(encoding="16UC1", data=np.zeros((480, 640), np.uint16).tobytes(), height=480, width=640, step=1280))
         for t in self.timers:
@@ -250,11 +252,34 @@ class Expert:
                               tower_target_state=n, **self.act())
 
 
-def rehearse(seed, *extra, stage="drive", **kw):
+class DoorExpert(Expert):
+    """open_door: the scripted demonstration, eight targets on from where the arm is."""
+
+    def __init__(self, robot, conn):
+        self.robot, self.conn, self.bad, self.frame, self.asked = robot, conn, False, 0, []
+        sc, task = robot.sc, tasks.get("open_door")
+        qs, _, _ = ce.plan(*task.expert_reset_args(sc, sc.cube_prim(), sc.base_start, robot.q, 1.0)[:3])
+        self.qs, self.k = np.array(qs)[2::3], 0
+
+    def act(self):
+        self.robot.update()
+        self.asked.append((self.frame, self.robot.q.copy()))
+        i = np.clip(np.arange(self.k, self.k + 8), 0, len(self.qs) - 1)
+        self.k += 8
+        return dict(arm=self.qs[i], twist=np.zeros((8, 3)), closed=np.ones(8, bool))
+
+
+def rehearse(seed, *extra, stage="drive", task="cabinet_full", colour=None, **kw):
     """The run -> what it printed, and the robot."""
-    r = Robot(cs.sample_cabinet_full(np.random.default_rng(seed), stage=stage), **{k: v for k, v in kw.items() if k in ("moves", "holds")})
+    sc = (cs.sample_cabinet_full(np.random.default_rng(seed), stage=stage) if task == "cabinet_full"
+          else tasks.get(task).eval_sample(np.random.default_rng(seed)))
+    r = Robot(sc, **{k: v for k, v in kw.items() if k in ("moves", "holds")})
     node, (a, b) = Node(r), socket.socketpair()
-    threading.Thread(target=Expert(r, b, kw.get("bad_measure", False)).serve, daemon=True).start()
+    node.colour = colour or node.colour
+    if task == "open_door":
+        r.q = np.array(cb.ARM_REST)
+    expert = r.expert = DoorExpert(r, b) if task == "open_door" else Expert(r, b, kw.get("bad_measure", False))
+    threading.Thread(target=expert.serve, daemon=True).start()
     ros = {n: Any() for n in ("builtin_interfaces", "builtin_interfaces.msg", "control_msgs", "control_msgs.action", "geometry_msgs",
                               "geometry_msgs.msg", "nav_msgs", "nav_msgs.msg", "rclpy", "rclpy.action", "rclpy.executors", "rclpy.qos",
                               "rclpy.serialization",
@@ -306,13 +331,51 @@ def rehearse(seed, *extra, stage="drive", **kw):
     with mock.patch.dict(sys.modules, ros), mock.patch.object(cb, "time", Clock), mock.patch.object(cb, "Chain", chain), \
             mock.patch.object(cb.socket, "create_connection", lambda *_a, **_k: mock.Mock(wraps=a, setsockopt=lambda *_: None)), \
             mock.patch.object(cb.signal, "signal", lambda *_: None), mock.patch.object(cb.atexit, "register", lambda f: f), \
-            mock.patch.object(sys, "argv", ["cabinet_bridge.py", "cabinet_full", *extra]), contextlib.redirect_stdout(out):
+            mock.patch.object(sys, "argv", ["cabinet_bridge.py", task, *extra]), contextlib.redirect_stdout(out):
         try:
             cb.main()
         except SystemExit as e:
             print("EXIT:", e)
     b.close()
     return out.getvalue(), r
+
+
+class Dropout:
+    """The wrist camera without colour images for ``length`` s from ``start`` s after the arm first moved."""
+
+    def __init__(self, start, length):
+        self.start, self.length, self.t0 = start, length, None
+
+    def __call__(self, q):
+        now = Clock.monotonic()
+        if self.t0 is None and np.abs(q - cb.ARM_REST).max() > 0.02:
+            self.t0 = now
+        return self.t0 is None or not self.start <= now - self.t0 < self.start + self.length
+
+
+class TestWristCamera(unittest.TestCase):
+    """Its colour images stop for up to 2.7 s on the robot (USB 2, 2026-12-31)."""
+
+    def test_short_dropouts(self):
+        for start in (0.2, 1.5, 3.0):
+            out, r = rehearse(3, "--max-time", "14", task="open_door", colour=Dropout(start, 2.7))
+            self.assertIn("STOP: time limit", out, out[-1500:])
+            frames = [f for f, _ in r.expert.asked]
+            self.assertGreater(len(frames), 3)
+            self.assertTrue((np.diff(frames) > 0).all(), frames)  # never asked again on old images
+
+    def test_it_waits_at_rest(self):
+        out, r = rehearse(3, "--max-time", "14", task="open_door", colour=Dropout(0.2, 3.5))
+        self.assertIn("for the wrist camera", out, out[-1500:])
+
+    def test_gone_for_good(self):
+        out, _ = rehearse(3, "--max-time", "30", task="open_door", colour=Dropout(0.5, 1e9))
+        self.assertRegex(out, "STOP: (wrist camera images stopped|no new wrist camera image)")
+
+    def test_strict_while_the_base_may_drive(self):
+        out, r = rehearse(3, colour=lambda q: Clock.monotonic() % 6 > 1.5)
+        self.assertIn("STOP: wrist camera images stopped", out, out[-1500:])
+        self.assertFalse(r.twists[-1][0].any())
 
 
 class TestRun(unittest.TestCase):
