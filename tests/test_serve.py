@@ -502,6 +502,41 @@ class TestBoxStop(unittest.TestCase):
         self.assertFalse((rollout.stop_at_box(plan, self.Q, self.BOX, self.HEADING, self.PAST, 8, True)[:, 9] > 0.5).any())
 
 
+class TestCabinetBounds(TestBoxStop):
+    """cabinet_full: the door's boundary first, the box's after the gripper has let go of the door."""
+
+    def bounds(self):
+        from steve_il.envs.cabinet_scene import ARM_REST
+        from steve_il.policy import rollout
+
+        return rollout.CabinetBounds(0.012, self.PAST, serve.TIP, ARM_REST), np.array(ARM_REST)
+
+    def test_the_order(self):
+        b, rest = self.bounds()
+        nan, door, box = np.full(2, np.nan), (0.42, 0.795), np.array(self.BOX)
+        plan = self.chunk(np.linspace(0.015, 0.045, 16), 9)
+        np.testing.assert_array_equal(b.apply(plan, rest, True, 8), plan)  # nothing measured yet
+        b.seen(rest, True, door, self.HEADING, nan)
+        away = rest + 0.3
+        b.seen(away, False, (0.1, 0.6), 0.2, box)  # closed for the door; the arm is out: the door's place stays
+        self.assertEqual(b.door, (door, self.HEADING))
+        self.assertFalse(b.door_done)
+        self.assertEqual(b.boxes, [])
+        kept = b.apply(plan, self.Q, False, 8)  # the hand would be far inside: kept before the door
+        self.assertLess(max(self.depth(q) for q in kept[:, 3:9]), -0.1)
+        b.seen(away, True, door, self.HEADING, box + [0, 0.004])  # open again
+        self.assertTrue(b.door_done)
+        for d in (0.0, 0.002, -0.05):  # the last: half hidden
+            b.seen(rest, True, door, self.HEADING, box + [0, d])
+        np.testing.assert_allclose(b.box, box + [0, 0.001])
+        b.boxes = [box]
+        self.assertTrue((b.apply(plan, self.Q, True, 8)[:, 9] > 0.5).all())  # closes at the box
+        b.seen(self.Q, False, door, self.HEADING, box)
+        self.assertTrue(b.picked)
+        b.seen(rest, True, door, self.HEADING, box + [0, 0.3])  # let go on top: not measured again
+        self.assertEqual(len(b.boxes), 1)
+
+
 class TestViewWarp(unittest.TestCase):
     def test_small_and_the_same_for_labels_and_depth(self):
         from steve_il.policy import data as pdata

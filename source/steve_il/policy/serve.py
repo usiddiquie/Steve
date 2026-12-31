@@ -31,6 +31,7 @@ import torch
 
 from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET
 from steve_il.envs import approach_pick_scene as aps
+from steve_il.envs.cabinet_scene import ARM_REST
 from steve_il.perception.scene_masks import SearchTurns
 from steve_il.planning import arm_ik
 from steve_il.robots import base_limits as lim
@@ -223,6 +224,9 @@ class ApproachSession:
         self.skipped = 0  # frames never masked (the masker behind)
         self.mask_ms = 0.0
         self.tail: np.ndarray | None = None  # the last chunk's arm targets after its executed steps
+        self.bounds = None  # cabinet_full: both boundaries, each in its part of the task (rollout.CabinetBounds)
+        if self.policy.cfg.task == "cabinet_full" and self.door_gap and self.box_stop is not None:
+            self.bounds = rollout.CabinetBounds(self.door_gap, self.box_stop, TIP, ARM_REST)
 
     def add_frame(self, msg: dict) -> None:
         f = Frame(int(msg["index"]), np.asarray(msg["depth_mm"]), np.asarray(msg["arm_q"], np.float64),
@@ -335,7 +339,13 @@ class ApproachSession:
         k = rollout.pick_sample(chunks[:, :, pdata.ARM], self.tail, cfg.n_action_steps)
         self.tail = chunks[k, cfg.n_action_steps:, pdata.ARM].astype(np.float64)
         chunk = chunks[k]
-        if self.box_stop is not None:
+        measured = self.tower.measure(*frames[-1].tower_seen[:2]) if cfg.task == "cabinet_full" else None
+        if self.bounds is not None:
+            q, is_open = frames[-1].arm_q, frames[-1].gripper_reading < OPEN_MAX
+            m = measured
+            self.bounds.seen(q, is_open, (m["handle"][0], m["front"][0]), m["front"][1], m["box"])
+            chunk = self.bounds.apply(chunk, q, is_open, cfg.n_action_steps)
+        elif self.box_stop is not None and cfg.task != "cabinet_full":
             if self.box is None:
                 raise RuntimeError("the box has not been measured (where)")
             chunk = rollout.stop_at_box(chunk, frames[-1].arm_q, *self.box, self.box_stop, cfg.n_action_steps,
@@ -344,7 +354,7 @@ class ApproachSession:
         if self.hold_back:
             chunk = chunk.astype(np.float64)
             chunk[:, pdata.ARM] = arm_ik.along_tool(chunk[:, pdata.ARM], -self.hold_back)
-        if self.door_gap:
+        if self.door_gap and self.bounds is None:
             if self.door is None:
                 raise RuntimeError("the door has not been measured (where)")
             chunk = chunk.astype(np.float64)
@@ -360,8 +370,10 @@ class ApproachSession:
                      "tower_table_state": np.int64(last.tower_states.get("table", -1)),
                      "tower_target_state": np.int64(last.tower_states.get("target", -1))}
             if cfg.task == "cabinet_full":  # for the bridge's checks on the base's way only: the policy is not told
-                m = self.tower.measure(*last.tower_seen[:2])
-                extra |= {"handle": m["handle"], "front": m["front"]}
+                extra |= {"handle": measured["handle"], "front": measured["front"]}
+                if self.bounds is not None:
+                    box = self.bounds.box
+                    extra |= {"door_done": np.bool_(self.bounds.door_done), "box": np.full(2, np.nan) if box is None else box}
         return {**extra, "arm": chunk[:, pdata.ARM].astype(np.float64), "closed": chunk[:, pdata.GRIPPER] > 0.5,
                 "twist": base_twist(chunk[:, pdata.BASE]), "frames": np.array([f.index for f in frames]),
                 "labels": np.stack([f.labels for f in frames]),

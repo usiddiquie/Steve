@@ -295,3 +295,43 @@ def stop_at_box(chunk: np.ndarray, q_now, point, heading: float, past: float, n_
         out = np.concatenate([out[k:], np.repeat(out[-1:], k, axis=0)])
     out[:, pdata.ARM] = arm_ik.keep_off(out[:, pdata.ARM], np.asarray(point, float)[:2], heading, -past, GRIPPER_TCP)
     return out
+
+
+class CabinetBounds:
+    """cabinet_full: ``arm_ik.keep_off`` the door until the gripper, once closed, has opened again (the door is open), then
+    ``stop_at_box``. The door's face is the last one measured with the arm at rest (the base stands when the arm starts), the box
+    the median of the first ``BOXES`` measurements after that with the hand still well before it."""
+
+    BOXES, BEFORE, AT_REST = 5, 0.12, 0.1  # -, [m], [rad]
+
+    def __init__(self, door_gap: float, box_stop: float, tip: float, rest):
+        self.door_gap, self.box_stop, self.tip, self.rest = door_gap, box_stop, tip, np.asarray(rest, float)
+        self.closed_once = self.door_done = self.picked = False
+        self.door, self.boxes = None, []
+
+    @property
+    def box(self):
+        return np.median(self.boxes, axis=0) if self.boxes else None
+
+    def seen(self, q, is_open: bool, door, heading: float, box) -> None:
+        """A decision's measurements: ``door`` x, y on its face, ``heading``, ``box`` x, y (NaN: not seen), base_link."""
+        if not is_open:
+            self.closed_once, self.picked = True, self.door_done
+        elif self.closed_once:
+            self.door_done = True
+        if np.abs(np.asarray(q) - self.rest).max() < self.AT_REST and not self.door_done and np.isfinite([*door, heading]).all():
+            self.door = (float(door[0]), float(door[1])), float(heading)
+        if (self.door_done and not self.picked and self.door is not None and len(self.boxes) < self.BOXES and np.isfinite(box[:2]).all()
+                and box[1] - arm_ik.fk(q)[1, 3] > self.BEFORE):
+            self.boxes.append(np.array(box[:2], float))
+
+    def apply(self, chunk: np.ndarray, q, is_open: bool, n_exec: int) -> np.ndarray:
+        if self.door is None:
+            return chunk
+        if not self.door_done:
+            out = np.array(chunk, dtype=np.float64)
+            out[:, pdata.ARM] = arm_ik.keep_off(out[:, pdata.ARM], *self.door, self.door_gap, self.tip)
+            return out
+        if not self.boxes:
+            return chunk
+        return stop_at_box(chunk, q, self.box, self.door[1], self.box_stop, n_exec, is_open)
