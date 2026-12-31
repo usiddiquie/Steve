@@ -46,7 +46,7 @@ def demonstration(name, seed):
 
 class TestLimits(unittest.TestCase):
     def test_demonstrations_pass_smoothed_too(self):
-        for name in ("open_door", "shelf_pick", "close_door"):
+        for name in ("shelf_pick", "close_door"):  # open_door_v4's demonstrations are not made any more (the closed gripper)
             for seed in range(100, 112):
                 sc, q, ref = demonstration(name, seed)
                 if name == "shelf_pick" and cs.gap(sc.base_start) < cb.BOX_GAP:
@@ -58,6 +58,18 @@ class TestLimits(unittest.TestCase):
                     path = smooth_chunk.SmoothChunk(now, q[k:k + 8], cb.DT, 0.5, 1.0)
                     self.assertIsNone(lim.problem(path.at(np.linspace(0.05, path.duration, 20))[0]), (name, seed, k))
                     now = q[k + 7]
+
+    def test_full_demonstrations_pass(self):
+        for seed in range(100, 110):
+            sc = cs.sample_cabinet_full(np.random.default_rng(seed))
+            (x, y, a), c, s = sc.stop, np.cos(sc.stop[2]), np.sin(sc.stop[2])
+            handle = np.array([cab.handle_x(True), -0.028, (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2])
+            ref = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]]) @ (handle - [x, y, 0])
+            q = np.array(ce.plan(ce.cabinet_full_moves(0.0, sc.box_pose(), 2.0), sc.stop, sc.arm_start)[0])[2::3]
+            lim, now = cb.Limits(cb.TASKS["cabinet_full"], SimChain(), ref), np.array(sc.arm_start)
+            for k in range(0, len(q) - 8, 8):
+                self.assertIsNone(lim.check(q[k:k + 8], now), (seed, k))
+                now = q[k + 7]
 
     def test_refuses(self):
         sc, q, ref = demonstration("open_door", 3)

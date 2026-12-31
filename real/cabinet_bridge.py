@@ -10,6 +10,7 @@ images and runs the policy.
     python3 cabinet_bridge.py open_door --log RUN_DIR     # the real thing, the arm in ARM_REST, the gripper open
 
     python3 cabinet_bridge.py cabinet_full --max-drive 0.2 --log RUN_DIR   # already at the cabinet: only small corrections
+    python3 cabinet_bridge.py cabinet_full --old --max-drive 0.2 --log RUN_DIR   # with cabinet_full_v2
     python3 cabinet_bridge.py close_door --log RUN_DIR    # the door open; from ARM_REST or right after cabinet_full
 
 Runs on the robot (ROS 2 Humble, rclpy, numpy, cv2; no torch), next to ``wire.py``, ``kinematics.py``, ``smooth_chunk.py``,
@@ -79,7 +80,7 @@ YAW_MAX = np.radians(2.5)
 BOX_GAP = 0.49  # [m] shelf_pick: at least this far from the cabinet; closer the arm comes back within 1.5 cm of the robot's body
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
-# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, cabinet_full_v2, close_door_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
+# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, close_door_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
 # [rad]; ``tcp`` (x and y for the door up to 3.5 cm wider, for all 250 simulated runs): gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
 # in base_link [m] (open_door's x from 0.360, not the demonstrations' 0.336: a door that is not quite closed is noticed)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
@@ -88,11 +89,17 @@ TASKS = {
                       [-0.500, -0.555, -0.024], [0.070, 0.024, 0.329], [0.360, 0.710, 0.780], [0.558, 0.844, 0.780]),
     'shelf_pick': Task('box', [-3.241, -3.170, -2.247, -4.759, -1.807, -3.249], [-2.498, -1.478, -0.392, -1.586, -0.783, -2.720],
                        [-0.042, -0.748, -0.013], [0.247, 0.008, 0.465], [0.059, 0.884, 0.642], [0.351, 1.056, 0.642]),
-    'cabinet_full': Task('handle', [-3.394, -3.112, -2.163, -4.759, -1.881, -3.249], [-2.243, -1.503, -0.519, -1.716, -0.337, -2.569],
-                         [-0.500, -0.547, -0.148], [0.053, 0.213, 0.330], [0.377, 0.780, 0.780], [0.528, 0.849, 0.780]),
+    # cabinet_full_v3 (2026-12-31: the open gripper at the door; 1500 demonstrations)
+    'cabinet_full': Task('handle', [-3.410, -3.058, -2.202, -4.759, -1.896, -3.270], [-2.260, -1.499, -0.641, -1.681, -0.608, -2.659],
+                         [-0.560, -0.547, -0.149], [0.035, 0.201, 0.330], [0.372, 0.780, 0.780], [0.525, 0.848, 0.780]),
     'close_door': Task('handle', [-3.345, -2.654, -2.192, -4.759, -1.678, -3.225], [-2.158, -1.456, -1.175, -1.896, -0.419, -2.311],
                        [-0.072, -0.570, -0.025], [0.462, 0.023, 0.329], [-0.133, 0.774, 0.780], [0.085, 0.855, 0.780]),
 }  # (close_door's ref x is 2 cm wider than the demonstrations', which ``REF_MARGIN`` takes off again)
+# ``--old``: the policies before those
+OLD = {
+    'cabinet_full': Task('handle', [-3.394, -3.112, -2.163, -4.759, -1.881, -3.249], [-2.243, -1.503, -0.519, -1.716, -0.337, -2.569],
+                         [-0.500, -0.547, -0.148], [0.053, 0.213, 0.330], [0.377, 0.780, 0.780], [0.528, 0.849, 0.780]),  # v2
+}
 # close_door also starts where cabinet_full leaves the arm (300 sampled ends: the joints' range)
 AFTER_FULL = np.array([-3.328, -1.899, -2.182, -2.708, -1.758, -3.205]), np.array([-2.486, -1.574, -1.781, -2.412, -0.880, -3.060])
 # cabinet_full: where the arm may start to work: the handle in base_link [m] and the front's heading (the demonstrations: +-5 cm,
@@ -262,6 +269,7 @@ def change_at(want, closed):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument('task', choices=list(TASKS))
+    p.add_argument('--old', action='store_true', help='cabinet_full: the limits of cabinet_full_v2')
     p.add_argument('--where', action='store_true', help='measure the handle and the box, then end; nothing moves')
     p.add_argument('--dry', action='store_true', help='stream and ask, move nothing')
     p.add_argument('--log', default=None, help='save every frame and every chunk here')
@@ -276,6 +284,8 @@ def main():
     p.add_argument('--server-timeout', type=float, default=5.0)
     p.add_argument('--port', type=int, default=5555)
     args = p.parse_args()
+    if args.old and args.task not in OLD:
+        p.error(f'--old: only for {list(OLD)}')
     args.max_time = args.max_time or (120.0 if args.task == 'cabinet_full' else 60.0)
     run(args)
 
@@ -294,7 +304,7 @@ def run(args):  # noqa: C901
     from std_msgs.msg import String
     from trajectory_msgs.msg import JointTrajectoryPoint
 
-    task = TASKS[args.task]
+    task = (OLD if args.old else TASKS)[args.task]
     full = args.task == 'cabinet_full'
     drive = cabinet_drive.Drive(max_drive=args.max_drive) if full else None
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
