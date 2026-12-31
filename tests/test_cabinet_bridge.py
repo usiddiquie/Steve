@@ -65,6 +65,12 @@ class TestLimits(unittest.TestCase):
         jump = q[:8].copy()
         jump[3:, 0] += 0.3
         self.assertIn("jumps", lim.check(jump, np.array(sc.arm_start)))
+        # where the third real run stopped (2026-12-31): the first target 0.16 rad ahead of the resting arm
+        now = np.array([-3.2925, -1.8603, -1.9763, -2.9546, -1.4856, -3.1297])
+        ahead = now + np.outer([0.16, 0.24, 0.33, 0.42], [0, -0.35, 0, 1, 0, 0])
+        self.assertNotIn("jumps", lim.check(ahead, now) or "")
+        self.assertIn("step 0", lim.check(now + np.outer([0.25, 0.3], [0, 0, 0, 1, 0, 0]), now))
+        self.assertIn("step 1", lim.check(now + np.outer([0.1, 0.28], [0, 0, 0, 1, 0, 0]), now))
         deep = arm_ik.fk(q[len(q) // 2])
         deep[1, 3] += 0.12  # through the door
         q_deep = arm_ik.ik(deep, q[len(q) // 2])[0]

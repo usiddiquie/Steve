@@ -23,7 +23,7 @@ Safety; every stop cancels the arm's trajectory, the gripper stays as it is:
   must be where the demonstrations had it (``Task.ref_lo`` / ``ref_hi``), else the robot stands wrong and nothing runs;
 * the arm must start within ``START_TOL`` of ``ARM_REST`` (close_door: or where cabinet_full leaves it) with the gripper open;
 * every target within the demonstrations' joint range, the TCP within their range around the handle or the box, at most
-  ``MAX_STEP`` from the target before; the smoothed path too;
+  ``MAX_STEP`` from the target before (``MAX_FIRST`` from the arm to the first); the smoothed path too;
 * the wrist camera at least ``clearance.CAMERA_MIN`` from the arm, the arm ``BODY_MIN`` from the robot's body and the tower;
 * the force at the wrist: more than ``--max-force`` away from its value at the start and the run stops (the door needs ~5 N);
 * the base must not move (odometry, if there is any); camera images and joint states must keep coming; a server error or no
@@ -105,7 +105,10 @@ BASE_STILL = 0.01  # [m/s], [rad/s]
 RELEASE_BACK = 0.20  # [m] done: the TCP this far back from where it let go
 BOX_BELOW = -0.07  # [m] the gripper closes this far below the handle's middle: on the box (its centre 0.14 m below)
 TOP_UP, EMPTY = 0.15, 0.68  # [m] above the handle's middle with that gripper reading [rad]: it carries nothing
-MAX_STEP = 0.15  # [rad] per joint and 0.1 s (the demonstrations: at most 0.10)
+MAX_STEP = 0.15  # [rad] per joint and 0.1 s between two targets (the demonstrations: at most 0.11)
+# [rad] from the arm to a chunk's first target: also the arm's lag behind its targets in the simulation (420 open_door demonstrations:
+# at most 0.20, over 0.15 in half of them; a real run stopped on 0.16, 2026-12-31). The motion itself is slowed down to ``--v-max``
+MAX_FIRST = 0.22
 DT, SMOOTH_DT = 0.1, 0.05
 IMAGE, SIZE, JPEG_QUALITY = (640, 480), (128, 96), 90
 CLOSED, FORCE = 0.7929, 20.0
@@ -170,8 +173,10 @@ class Limits:
 
     def check(self, targets, q_now):
         steps = np.abs(np.diff(np.vstack([q_now, targets]), axis=0)).max(axis=1)
-        if steps.max() > MAX_STEP:
-            return f'step {int(steps.argmax())}: target jumps {steps.max():.3f} rad in 0.1 s'
+        over = steps > np.where(np.arange(len(steps)) == 0, MAX_FIRST, MAX_STEP)
+        if over.any():
+            k = int(over.argmax())
+            return f'step {k}: target jumps {steps[k]:.3f} rad in 0.1 s'
         return self.problem(targets)
 
 
