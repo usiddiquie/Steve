@@ -190,7 +190,8 @@ def points(depth_mm: np.ndarray, cam=tcam.ZED_CABINET) -> np.ndarray:
     return p + np.array(cam.mount_pos) + [TOWER_FOOT_X, 0, TOWER_FOOT_Z]
 
 
-FRONT_Z, FRONT_LEFT, FRONT_RIGHT = (0.25, 0.88), 1.2, 0.05  # [m] the doors' faces: height, and x around the handle
+FRONT_Z, FRONT_LEFT, FRONT_RIGHT = (0.25, 0.88), 0.52, 0.05  # [m] the right door's face: height, and x around its handle. Not the
+# left door too: shut, it is 2 cm further back, and one plane through both is 2 to 3 degrees off (robot, 2026-12-31)
 FRONT_FIT, FRONT_MIN = 0.008, 0.4  # [m] from the plane; so much of the points near the handle's distance must be on it
 
 

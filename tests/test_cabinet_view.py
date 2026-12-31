@@ -36,6 +36,16 @@ class TestFront(unittest.TestCase):
             self.assertAlmostEqual(y, y0, delta=0.004)
             self.assertAlmostEqual(np.degrees(yaw), deg, delta=0.4)
 
+    def test_the_left_door_further_back(self):
+        """Both doors shut: the left one is 2.3 cm further back than the right one with the handle."""
+        for deg in (0.0, 2.0, -2.0):
+            handle, yaw = np.array([0.42, 0.79, 0.78]), np.radians(deg)
+            right = plane_depth(0.82, yaw, 0.42, 0.002, 0.47)
+            left = plane_depth(0.843, yaw, 0.42, 0.002, -0.13)
+            y, found = tv.cabinet_front(np.where(left < 1.3 * right, left, right).astype(np.uint16), handle, tcam.ZED_CABINET)
+            self.assertAlmostEqual(y, 0.82, delta=0.004)
+            self.assertAlmostEqual(np.degrees(found), deg, delta=0.6)
+
     def test_nothing_there(self):
         self.assertTrue(np.isnan(tv.cabinet_front(np.zeros((144, 256), np.uint16), np.array([0.4, 0.8, 0.78]))).all())
         self.assertTrue(np.isnan(tv.cabinet_front(plane_depth(0.8, 0, 0.4, 0, 0.5), np.full(3, np.nan))).all())
