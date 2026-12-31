@@ -28,6 +28,7 @@ import select
 import socket
 import sys
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,7 +117,7 @@ def serve_approach(conn: socket.socket, session) -> None:
                     ans = session.act()
                 except Exception as e:  # the bridge stops the robot on an error answer
                     wire.send(conn, kind="error", message=f"{type(e).__name__}: {e}")
-                    print(f"act failed: {e}", flush=True)
+                    print(f"act failed: {e}\n{traceback.format_exc()}", flush=True)
                     continue
                 wire.send(conn, kind="chunk", **ans)
                 print(f"chunk from frames {ans['frames'].tolist()}: {float(ans['ms']):.0f} ms (mask "

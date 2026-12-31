@@ -51,5 +51,18 @@ class TestFront(unittest.TestCase):
         self.assertTrue(np.isnan(tv.cabinet_front(plane_depth(0.8, 0, 0.4, 0, 0.5), np.full(3, np.nan))).all())
 
 
+class TestLocate(unittest.TestCase):
+    def test_a_handle_in_two_groups(self):
+        """The arm hides most of the handle: 17 pixels, 3 of them on the arm 20 cm in front of it (robot, 2026-12-31: no
+        pixel near the percentile between the groups, an error in the middle of the run)."""
+        depth = plane_depth(0.80, 0.0, 0.45, 0.0, 0.5)
+        labels = np.zeros(depth.shape, np.uint8)
+        v, u = np.nonzero(np.abs(depth.astype(int) - np.median(depth[depth > 0])) < 100)
+        v, u = v[:17], u[:17]
+        labels[v, u] = tv.MASK_TARGET
+        depth[v[:3], u[:3]] -= 250
+        self.assertTrue(np.isfinite(tv.locate(labels, depth)["handle"]).all())
+
+
 if __name__ == "__main__":
     unittest.main()

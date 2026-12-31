@@ -231,7 +231,7 @@ def locate(labels: np.ndarray, depth_mm: np.ndarray, cam=tcam.ZED_CABINET) -> di
         out[name] = np.full(3, np.nan)
         if len(q) < 15:
             continue
-        front = np.percentile(q[:, 1], 15)
+        front = np.percentile(q[:, 1], 15, method="lower")  # a pixel's own: between two groups there may be none (robot, 2026-12-31)
         q = q[np.abs(q[:, 1] - front) < 0.03]
         z = (q[:, 2].min() + q[:, 2].max()) / 2
         out[name] = np.array([np.median(q[:, 0]), front + (BOX_DEPTH / 2 if name == "box" else 0.0), z])
