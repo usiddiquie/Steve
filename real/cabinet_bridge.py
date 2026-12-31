@@ -121,8 +121,10 @@ WRIST_STALE = 4.0
 PAIRED = 0.3  # [s] a colour image is sent only with a depth image this new
 BASE_MOVED = 0.02  # [m]
 OUT = 0.24  # [m] shelf_pick: the TCP this far back from where it closed (the demonstrations: 0.28)
-STILL, STILL_CHUNKS = 0.015, 3  # open_door: chunks that move no joint further than this [rad], in a row ...
-STILL_AFTER, STILL_BACK = 6.0, 0.05  # ... after this time [s] and the TCP this far [m] back from its deepest point
+STILL, STILL_AFTER = 0.015, 6.0  # done: chunks that move no joint further than this [rad], after this time [s] ...
+# ... so many in a row and the TCP this far [m] back from its deepest point. open_door: a run whose door stopped 1 cm before the end stood
+# still for two chunks each time, 12 cm back, then went to the handle again until the time was up (robot, 2026-12-31)
+STILL_BACK = {'open_door': (2, 0.10), 'close_door': (3, 0.05)}
 WHERE_FRAMES = 5
 CAM = '/gripper_camera/camera'
 SCANNERS = ('lidar_1', 'lidar_2')
@@ -757,8 +759,8 @@ def run(args):  # noqa: C901
                 y_close = limits.tcp(q_now)[1] if closed else None
                 print('  gripper', 'close' if closed else 'open', flush=True)
             still = still + 1 if move < STILL else 0
-            if (args.task in ('open_door', 'close_door') and still >= STILL_CHUNKS and time.monotonic() - t0 > STILL_AFTER
-                    and deepest - limits.tcp(q_now)[1] > STILL_BACK):
+            in_a_row, back = STILL_BACK.get(args.task, (np.inf, np.inf))
+            if still >= in_a_row and time.monotonic() - t0 > STILL_AFTER and deepest - limits.tcp(q_now)[1] > back:
                 why = 'door done'
                 break
             why = execute(targets, q_now, stop_when, twists, resting) or stop_when()
