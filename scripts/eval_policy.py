@@ -83,6 +83,8 @@ parser.add_argument("--reference-noise", type=float, default=1.0,
                     help="open_door, shelf_pick: the error of the measured start position (data.REFERENCE_NOISE) times this")
 parser.add_argument("--start", choices=("drive", "door", "pick"), default="drive",
                     help="cabinet_full: away from the cabinet, or at the stop with the door closed / open")
+parser.add_argument("--hold-back", type=float, default=0.0,
+                    help="[m] every arm target this far back along the hand's axis (serve_policy.py's option); negative: deeper")
 parser.add_argument("--closed-reading", type=float, default=None,
                     help="[rad] the policy is told this whenever the gripper is closed (> 0.7), as on the robot: the real reading "
                          "does not tell an empty closed gripper (sim 0.748) from one that pushes the door (0.80)")
@@ -107,6 +109,7 @@ from steve_il.collect import episode as epi  # noqa: E402
 from steve_il.collect import tasks  # noqa: E402
 from steve_il.envs.pick_place_env_cfg import WRIST_CAM, with_wrist_camera  # noqa: E402
 from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER  # noqa: E402
+from steve_il.planning import arm_ik  # noqa: E402
 from steve_il.policy import data as pdata  # noqa: E402
 from steve_il.policy import rollout  # noqa: E402
 from steve_il.policy.model import FlowMatchingPolicy  # noqa: E402
@@ -243,14 +246,15 @@ class Evaluator:
         grip_pos = p["gripper_pos"]
         if args.closed_reading is not None:
             grip_pos = np.where(np.asarray(grip_pos) > 0.7, args.closed_reading, grip_pos)
-        low = pdata.lowdim_obs(p["arm_joint_pos"], grip_pos, p.get("base_pose", zeros),
+        arm = p["arm_joint_pos"]
+        low = pdata.lowdim_obs(arm, grip_pos, p.get("base_pose", zeros),
                                p.get("base_odom_vel", zeros))
         low = torch.as_tensor(low, device=self.dev)
         if self.joints_only:
             low = low[:, : pdata.JOINTS_DIM]
         if self.reference is not None:
             low = torch.cat([low, self.reference], 1)
-        return image, low, p["arm_joint_pos"].astype(float)
+        return image, low, arm.astype(float)
 
     def late(self, mask: torch.Tensor, camera: str, instead: int) -> torch.Tensor:
         """--sight-delay: the box's and the handle's labels only once they have been in view that long."""
@@ -366,6 +370,8 @@ class Evaluator:
                     chunk = policy.sample(images, lowdim, steps=args.flow_steps, generator=gen,
                                           noise_scale=args.noise_scale)
                 chunk = pdata.absolute(chunk.float().cpu().numpy(), np.repeat(arm_q[need], S, axis=0))
+                if args.hold_back:
+                    chunk[..., pdata.ARM] = arm_ik.along_tool(chunk[..., pdata.ARM], -args.hold_back)
                 chunk = chunk.reshape(len(need), S, *chunk.shape[1:])
                 for j, i in enumerate(need):
                     if args.reduce == "mean":
@@ -593,7 +599,7 @@ def main() -> int:
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
             f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
             f"{f'_gap{args.frame_gap}' if args.frame_gap != 1 else ''}{f'_sight{args.sight_delay}' if args.sight_delay else ''}"
-            f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}{f'_closed{args.closed_reading}' if args.closed_reading is not None else ''}"
+            f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}{f'_closed{args.closed_reading}' if args.closed_reading is not None else ''}{f'_back{args.hold_back}' if args.hold_back else ''}"
             f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"

@@ -193,7 +193,7 @@ class ApproachSession:
 
     def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
                  flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True, samples: int = 1,
-                 tower=None):
+                 tower=None, hold_back: float = 0.0):
         self.two = policy.cfg.image_mode in pdata.TWO_CAMERAS
         self.cabinet = policy.cfg.image_mode == "masks_cabinet"  # box and handle, no table, the base stands still
         if self.two != (tower is not None):
@@ -203,6 +203,8 @@ class ApproachSession:
         self.fill_holes = fill_holes  # depth holes inside the masks filled (pdata.fill_depth_holes)
         self.gen, self.flow_steps, self.decode = generator, flow_steps, decode
         self.turns = SearchTurns({"open_door": "target", "close_door": "target", "shelf_pick": "cube"}.get(policy.cfg.task))  # the cabinet tasks'
+        self.hold_back = hold_back  # [m] every arm target this far back along the hand's axis. (Telling the policy a hand that
+        # reaches further instead changes nothing: it keeps its distance by the images)
         self.samples = samples  # chunks sampled per act; the one that carries on the last runs (rollout.pick_sample)
         self.reset()
 
@@ -319,6 +321,9 @@ class ApproachSession:
         k = rollout.pick_sample(chunks[:, :, pdata.ARM], self.tail, cfg.n_action_steps)
         self.tail = chunks[k, cfg.n_action_steps:, pdata.ARM].astype(np.float64)
         chunk = chunks[k, : cfg.n_action_steps]
+        if self.hold_back:
+            chunk = chunk.astype(np.float64)
+            chunk[:, pdata.ARM] = arm_ik.along_tool(chunk[:, pdata.ARM], -self.hold_back)
         last = frames[-1]
         extra = {}
         if self.two:

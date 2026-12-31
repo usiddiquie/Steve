@@ -357,6 +357,20 @@ class TestHandleOnTheRobot(unittest.TestCase):
         self.assertFalse(serve.on_the_robot(labels, depth, q))
 
 
+class TestHoldBack(unittest.TestCase):
+    def test_along_tool(self):
+        from steve_il.planning import arm_ik
+
+        q = np.array([[-3.1402, -1.5698, -1.5703, -4.73, -1.5667, -3.0655], [-2.8501, -2.3768, -1.8208, -2.0831, -0.9519, -3.1406]])
+        far = arm_ik.along_tool(q, 0.006)
+        for a, b in zip(q, far):
+            A, B = arm_ik.fk(a), arm_ik.fk(b)
+            np.testing.assert_allclose(B[:3, 3] - A[:3, 3], 0.006 * A[:3, 2], atol=1e-5)
+            np.testing.assert_allclose(A[:3, :3], B[:3, :3], atol=1e-5)
+        np.testing.assert_allclose(arm_ik.along_tool(far, -0.006), q, atol=1e-4)
+        self.assertLess(np.abs(far - q).max(), 0.02)
+
+
 class TestColours(unittest.TestCase):
     def test_the_box_is_yellow(self):
         labels = np.zeros((96, 128), np.uint8)

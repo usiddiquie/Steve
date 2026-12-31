@@ -62,6 +62,9 @@ parser.add_argument("--target-threshold", type=float, default=None,
                     help="approach_stack: the same for the red cube (default scene_masks.TARGET's); 2026-12-19: "
                     "0.42-0.48 at 1 m")
 parser.add_argument("--table-z", type=float, default=0.717, help="[m] approach_pick_side: the table top in base_link")
+parser.add_argument("--hold-back", type=float, default=0.0,
+                    help="[m] every arm target this far back along the hand's axis; open_door on the real robot, 2026-12-31: the tips "
+                    "7-9 mm from the door instead of 13, the handle's bar caught on the finger's wider part")
 args = parser.parse_args()
 
 
@@ -153,7 +156,7 @@ def main() -> None:
                                  full=cfg.task in tcam.WIDE_TASKS)
         for _ in range(3):  # the first depth images are slow
             tower.stereo(*tower.rectifier(np.zeros((720, 2560, 3), np.uint8)))
-        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples,
+        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples, hold_back=args.hold_back,
                                   tower=tower)
         print("Grounding DINO + SAM 2 loaded: box and red handle, both cameras", flush=True)
     elif cfg.task in ("approach_pick", "approach_pick_side", "approach_stack"):
@@ -179,7 +182,7 @@ def main() -> None:
             tower = TowerView.load(masker.detector, masker.segmenter, args.table_z)
             for _ in range(3):  # the first depth images are slow
                 tower.gap(np.zeros((720, 2560, 3), np.uint8))
-        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples,
+        session = ApproachSession(policy, masker, dev, generator=gen, flow_steps=args.flow_steps, samples=args.samples, hold_back=args.hold_back,
                                   tower=tower)
         print("Grounding DINO + SAM 2 loaded", flush=True)
     srv = socket.create_server(("127.0.0.1", args.port))

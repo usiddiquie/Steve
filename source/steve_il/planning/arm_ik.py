@@ -86,3 +86,16 @@ def ik(goal: np.ndarray, q0, steps: int = 20, damping: float = 1e-3, tol: float 
         dq = j.T @ np.linalg.solve(j @ j.T + damping ** 2 * np.eye(6), e)
         q += dq * min(1.0, 0.3 / max(np.abs(dq).max(), 1e-9))
     return q, err
+
+
+def along_tool(q, d: float) -> np.ndarray:
+    """The joints [..., 6] with the hand ``d`` [m] further along its approach axis, turned the same way."""
+    q = np.asarray(q, dtype=float)
+    out = np.empty_like(q)
+    for i in np.ndindex(q.shape[:-1]):
+        goal = fk(q[i])
+        goal[:3, 3] += d * goal[:3, 2]
+        out[i], err = ik(goal, q[i])
+        if err > 1e-3:
+            raise ValueError(f"no joints for the hand {d * 1000:.0f} mm along its axis")
+    return out
