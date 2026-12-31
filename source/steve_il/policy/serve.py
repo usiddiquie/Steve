@@ -131,6 +131,7 @@ def on_the_robot(labels: np.ndarray, depth_mm: np.ndarray, arm_q: np.ndarray) ->
 # first real run (2026-12-31); told 0.748, the push included, 49 of 50.
 CLOSED_EMPTY = grip.CLOSED_JOINTS["finger_joint"]
 TIP = 0.033  # [m] the closed fingertips past the TCP (cabinet_expert.TIP)
+OPEN_TIP = 0.019  # ... and the open ones (cabinet_expert.OPEN_TIP)
 HANDLE_ZONE = np.array([0.55, 0.60]), np.array([1.10, 1.00])  # [m] y and z in base_link where the red handle can be
 RED_MIN = 40  # [px] of the wrist image
 
@@ -226,7 +227,7 @@ class ApproachSession:
         self.tail: np.ndarray | None = None  # the last chunk's arm targets after its executed steps
         self.bounds = None  # cabinet_full: both boundaries, each in its part of the task (rollout.CabinetBounds)
         if self.policy.cfg.task == "cabinet_full" and self.door_gap and self.box_stop is not None:
-            self.bounds = rollout.CabinetBounds(self.door_gap, self.box_stop, TIP, ARM_REST)
+            self.bounds = rollout.CabinetBounds(self.door_gap, self.box_stop, TIP, OPEN_TIP, ARM_REST)
 
     def add_frame(self, msg: dict) -> None:
         f = Frame(int(msg["index"]), np.asarray(msg["depth_mm"]), np.asarray(msg["arm_q"], np.float64),

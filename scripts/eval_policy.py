@@ -116,6 +116,7 @@ from steve_il.collect import episode as epi  # noqa: E402
 from steve_il.collect import tasks  # noqa: E402
 from steve_il.envs.pick_place_env_cfg import WRIST_CAM, with_wrist_camera  # noqa: E402
 from steve_il.envs.steve_env_cfg import ACTION_DIM, ARM, BASE, GRIPPER  # noqa: E402
+from steve_il.envs.cabinet import handle_x  # noqa: E402
 from steve_il.envs.cabinet_scene import ARM_REST as CABINET_REST  # noqa: E402
 from steve_il.planning import arm_ik  # noqa: E402
 from steve_il.policy import data as pdata  # noqa: E402
@@ -135,6 +136,7 @@ FINAL_STEPS = round(epi.FINAL_SETTLE_TIME / pdata.POLICY_DT)
 TASK = json.loads((args.run / "run.json").read_text())["config"].get("task", "pick_place")
 LIFT_TASK = TASK in ("pick_lift", "approach_pick", "approach_pick_side")  # pick the cube and lift it (success: LiftJudge)
 SEG = "instance_id_segmentation_fast"
+HANDLE_X = handle_x(True)  # [m] world, the door shut
 FULL = TASK == "cabinet_full"  # ... after driving up to it
 CABINET = FULL or TASK in ("open_door", "shelf_pick", "close_door")  # both cameras, the base stands still
 if TASK == "pick_lift":
@@ -349,7 +351,7 @@ class Evaluator:
         n_exec = args.n_exec or policy.cfg.n_action_steps
         queue = [rollout.ActionQueue(n_exec, smooth=smooth) for _ in range(N)]
         box_first = np.zeros((N, 2))  # base_link, --box-stop
-        bounds = [rollout.CabinetBounds(args.door_gap, args.box_stop, 0.033, CABINET_REST) for _ in range(N)] if FULL and args.door_gap and args.box_stop is not None else None
+        bounds = [rollout.CabinetBounds(args.door_gap, args.box_stop, 0.033, 0.019, CABINET_REST) for _ in range(N)] if FULL and args.door_gap and args.box_stop is not None else None
         acc = [[] for _ in range(N)]
         t_stop = [None] * N  # approach: the policy time [s] the base stopped (after it had moved)
         moved = [False] * N  # the arm's joint acceleration [rad/s^2] (norm) every control step while running
@@ -406,11 +408,13 @@ class Evaluator:
                         except ValueError:
                             pass
                 if bounds:  # cabinet_full: as the server, each in its part of the task
-                    b, o = (obs["privileged"][x].cpu().numpy() for x in ("base_pose", "cube_pose"))
+                    b, o, shut = (obs["privileged"][x].cpu().numpy() for x in ("base_pose", "cube_pose", "door_pos"))
                     fingers = np.asarray(obs["policy"]["gripper_pos"].cpu().numpy()).reshape(N, -1)[:, 0]
                     for j, i in enumerate(np.repeat(need, S)):
                         c, s = np.cos(b[i, 2]), np.sin(b[i, 2])
-                        bounds[i].seen(arm_q[i], fingers[i] < 0.1, (-b[i, 1] * s, -b[i, 1] * c), -b[i, 2], np.array([[c, s], [-s, c]]) @ (o[i, :2] - b[i, :2]))
+                        to_base = np.array([[c, s], [-s, c]])
+                        handle = to_base @ ([HANDLE_X + float(shut[i].reshape(-1)[0]), 0.0] - b[i, :2])  # moves with the door, as the server sees it
+                        bounds[i].seen(arm_q[i], fingers[i] < 0.1, handle, -b[i, 2], to_base @ (o[i, :2] - b[i, :2]))
                         chunk[j] = bounds[i].apply(chunk[j], arm_q[i], fingers[i] < 0.1, n_exec)
                 elif args.door_gap:  # the door's face is the world's y = 0
                     b = obs["privileged"]["base_pose"].cpu().numpy()

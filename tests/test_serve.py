@@ -509,7 +509,7 @@ class TestCabinetBounds(TestBoxStop):
         from steve_il.envs.cabinet_scene import ARM_REST
         from steve_il.policy import rollout
 
-        return rollout.CabinetBounds(0.012, self.PAST, serve.TIP, ARM_REST), np.array(ARM_REST)
+        return rollout.CabinetBounds(0.012, self.PAST, serve.TIP, serve.OPEN_TIP, ARM_REST), np.array(ARM_REST)
 
     def test_the_order(self):
         b, rest = self.bounds()
@@ -535,6 +535,39 @@ class TestCabinetBounds(TestBoxStop):
         self.assertTrue(b.picked)
         b.seen(rest, True, door, self.HEADING, box + [0, 0.3])  # let go on top: not measured again
         self.assertEqual(len(b.boxes), 1)
+
+
+class TestOpenHandBounds(unittest.TestCase):
+    """cabinet_full from v3 on: the open hand pushes the door, the gripper first closes at the box."""
+
+    def test_on_a_demonstration(self):
+        from steve_il.envs import cabinet as cab
+        from steve_il.envs import cabinet_scene as cs
+        from steve_il.planning import cabinet_expert as ce
+        from steve_il.planning import whole_body_control as wbc
+        from steve_il.policy import rollout
+
+        self.assertAlmostEqual(serve.OPEN_TIP, ce.OPEN_TIP, delta=2e-4)
+        sc = cs.sample_cabinet_full(np.random.default_rng(3))
+        x, y, yaw = sc.stop
+        to_base = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])
+        qs, phases, _ = ce.plan(ce.cabinet_full_moves(0.0, sc.box_pose(), 2.0), sc.stop, sc.arm_start)
+        closes = phases.index(wbc.CLOSING)
+        for opens in (True, False):  # False: the hand slips past, the door stays shut
+            b, done, door = rollout.CabinetBounds(0.012, 0.005, serve.TIP, serve.OPEN_TIP, cs.ARM_REST), None, 0.0
+            for k in range(0, closes, 5):
+                tip = ce.tcp_in_world(sc.stop, qs[k])
+                tip = tip[:3, 3] + tip[:3, 2] * ce.OPEN_TIP
+                if opens and tip[1] > -0.02 and done is None:  # behind the handle: it goes along
+                    door = min(door, max(-cab.TRAVEL, tip[0] - ce.contact_x(0.0)))
+                b.seen(qs[k], True, to_base @ ([cab.handle_x(True) + door, 0.0] - np.array([x, y])), -yaw, to_base @ (sc.box_pose()[:2] - [x, y]))
+                if b.door_done and done is None:
+                    done = k
+                    self.assertEqual(phases[k], wbc.RETREAT)
+            self.assertEqual(done is not None, opens)
+            if opens:
+                self.assertEqual(len(b.boxes), b.BOXES)
+                self.assertFalse(b.picked)
 
 
 class TestViewWarp(unittest.TestCase):

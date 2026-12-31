@@ -298,16 +298,20 @@ def stop_at_box(chunk: np.ndarray, q_now, point, heading: float, past: float, n_
 
 
 class CabinetBounds:
-    """cabinet_full: ``arm_ik.keep_off`` the door until the gripper, once closed, has opened again (the door is open), then
-    ``stop_at_box``. The door's face is the last one measured with the arm at rest (the base stands when the arm starts), the box
-    the median of the first ``BOXES`` measurements after that with the hand still well before it."""
+    """cabinet_full: ``arm_ik.keep_off`` the door until it is open, then ``stop_at_box``. The door is open once the gripper, closed
+    to push it (up to cabinet_full_v2), has opened again; or once the open hand has gone ``PUSHED`` along the door at the handle
+    and is back off it, unless the handle is seen where it was. The door's face is the last one measured with the arm at rest
+    (the base stands when the arm starts), the box the median of the first ``BOXES`` measurements after the door with the hand
+    still well before it."""
 
     BOXES, BEFORE, AT_REST = 5, 0.12, 0.1  # -, [m], [rad]
+    PUSHED, STILL_SHUT = 0.30, 0.15  # [m] the hand's way along the door; the handle's, if it is seen
+    AT_DOOR, OFF_DOOR = 0.03, 0.06  # [m] the fingertips from the door's face
 
-    def __init__(self, door_gap: float, box_stop: float, tip: float, rest):
-        self.door_gap, self.box_stop, self.tip, self.rest = door_gap, box_stop, tip, np.asarray(rest, float)
+    def __init__(self, door_gap: float, box_stop: float, tip: float, open_tip: float, rest):
+        self.door_gap, self.box_stop, self.tip, self.open_tip, self.rest = door_gap, box_stop, tip, open_tip, np.asarray(rest, float)
         self.closed_once = self.door_done = self.picked = False
-        self.door, self.boxes = None, []
+        self.door, self.boxes, self.at_door = None, [], None
 
     @property
     def box(self):
@@ -317,7 +321,7 @@ class CabinetBounds:
         """A decision's measurements: ``door`` x, y on its face, ``heading``, ``box`` x, y (NaN: not seen), base_link."""
         if not is_open:
             self.closed_once, self.picked = True, self.door_done
-        elif self.closed_once:
+        elif self.closed_once or self._pushed(q, door):
             self.door_done = True
         if np.abs(np.asarray(q) - self.rest).max() < self.AT_REST and not self.door_done and np.isfinite([*door, heading]).all():
             self.door = (float(door[0]), float(door[1])), float(heading)
@@ -325,12 +329,25 @@ class CabinetBounds:
                 and box[1] - arm_ik.fk(q)[1, 3] > self.BEFORE):
             self.boxes.append(np.array(box[:2], float))
 
+    def _pushed(self, q, handle) -> bool:
+        """The open hand has pushed the door open and is back off it. ``handle``: x, y on the door behind it, as seen now."""
+        if self.door is None:
+            return False
+        (face, heading), T = self.door, arm_ik.fk(q)
+        along, into = np.array([np.cos(heading), np.sin(heading)]), np.array([-np.sin(heading), np.cos(heading)])
+        d = T[:2, 3] + self.open_tip * T[:2, 2] - face
+        if into @ d > -self.AT_DOOR:
+            self.at_door = max(self.at_door if self.at_door is not None else -np.inf, float(along @ d))  # where it began
+        if self.at_door is None or into @ d > -self.OFF_DOOR or self.at_door - along @ d < self.PUSHED:
+            return False
+        return not (np.isfinite(handle).all() and abs(along @ (np.asarray(handle, float) - face)) < self.STILL_SHUT)
+
     def apply(self, chunk: np.ndarray, q, is_open: bool, n_exec: int) -> np.ndarray:
         if self.door is None:
             return chunk
         if not self.door_done:
             out = np.array(chunk, dtype=np.float64)
-            out[:, pdata.ARM] = arm_ik.keep_off(out[:, pdata.ARM], *self.door, self.door_gap, self.tip)
+            out[:, pdata.ARM] = arm_ik.keep_off(out[:, pdata.ARM], *self.door, self.door_gap, self.open_tip if is_open else self.tip)
             return out
         if not self.boxes:
             return chunk
