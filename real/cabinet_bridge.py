@@ -80,7 +80,7 @@ YAW_MAX = np.radians(2.5)
 BOX_GAP = 0.49  # [m] shelf_pick: at least this far from the cabinet; closer the arm comes back within 1.5 cm of the robot's body
 REF_MARGIN = np.array([-0.02, 0.0, 0.03])  # [m] beyond the demonstrations' range
 
-# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2, close_door_v1 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
+# From the demonstrations of open_door_v4 (the hand turned 20 degrees: not for v1 .. v3), shelf_pick_v2 (2026-12-29; the 0.5 / 99.5 percentiles of each one's extremes): joints
 # [rad]; ``tcp`` (x and y for the door up to 3.5 cm wider, for all 250 simulated runs): gripper_tcp minus the reference point (handle of the closed door, box) [m]; ``ref``: where that point was
 # in base_link [m] (open_door's x from 0.360, not the demonstrations' 0.336: a door that is not quite closed is noticed)
 Task = namedtuple('Task', 'ref joint_lo joint_hi tcp_lo tcp_hi ref_lo ref_hi')
@@ -92,13 +92,16 @@ TASKS = {
     # cabinet_full_v3 (2026-12-31: the open gripper at the door; 1500 demonstrations)
     'cabinet_full': Task('handle', [-3.410, -3.058, -2.202, -4.759, -1.896, -3.270], [-2.260, -1.499, -0.641, -1.681, -0.608, -2.659],
                          [-0.560, -0.547, -0.149], [0.035, 0.201, 0.330], [0.372, 0.780, 0.780], [0.525, 0.848, 0.780]),
-    'close_door': Task('handle', [-3.345, -2.654, -2.192, -4.759, -1.678, -3.225], [-2.158, -1.456, -1.175, -1.896, -0.419, -2.311],
-                       [-0.072, -0.570, -0.025], [0.462, 0.023, 0.329], [-0.133, 0.774, 0.780], [0.085, 0.855, 0.780]),
+    # close_door_v2 (2026-12-31: the open gripper; 1500 demonstrations)
+    'close_door': Task('handle', [-3.496, -2.625, -2.221, -4.758, -1.794, -3.216], [-2.264, -1.457, -1.243, -1.923, -0.588, -2.445],
+                       [-0.072, -0.569, -0.025], [0.523, 0.040, 0.329], [-0.133, 0.774, 0.780], [0.085, 0.855, 0.780]),
 }  # (close_door's ref x is 2 cm wider than the demonstrations', which ``REF_MARGIN`` takes off again)
 # ``--old``: the policies before those
 OLD = {
     'cabinet_full': Task('handle', [-3.394, -3.112, -2.163, -4.759, -1.881, -3.249], [-2.243, -1.503, -0.519, -1.716, -0.337, -2.569],
                          [-0.500, -0.547, -0.148], [0.053, 0.213, 0.330], [0.377, 0.780, 0.780], [0.528, 0.849, 0.780]),  # v2
+    'close_door': Task('handle', [-3.345, -2.654, -2.192, -4.759, -1.678, -3.225], [-2.158, -1.456, -1.175, -1.896, -0.419, -2.311],
+                       [-0.072, -0.570, -0.025], [0.462, 0.023, 0.329], [-0.133, 0.774, 0.780], [0.085, 0.855, 0.780]),  # v1
 }
 # close_door also starts where cabinet_full leaves the arm (300 sampled ends: the joints' range)
 AFTER_FULL = np.array([-3.328, -1.899, -2.182, -2.708, -1.758, -3.205]), np.array([-2.486, -1.574, -1.781, -2.412, -0.880, -3.060])
@@ -222,7 +225,7 @@ def placement_problem(task, found, front):
             why.append(f'move the robot {100 * ((task.ref_lo[k] + task.ref_hi[k]) / 2 - found[k]):.0f} cm {names[k][1]}')
     if why and not lo[2] <= found[2] <= hi[2]:
         return f'the {task.ref} is measured at height {found[2]:.2f} m, expected {task.ref_lo[2]:.2f} m'
-    if task is TASKS['close_door'] and found[0] > hi[0] + 0.15:  # a shut door's handle is 0.49 m further ahead
+    if task in (TASKS['close_door'], OLD['close_door']) and found[0] > hi[0] + 0.15:  # a shut door's handle is 0.49 m further ahead
         return 'the door is not fully open'
     if why and task.ref == 'handle' and found[0] < lo[0] - 0.15:  # an open door's handle is up to 0.49 m further back
         why.insert(0, 'close the door and measure again, or')
@@ -269,7 +272,7 @@ def change_at(want, closed):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument('task', choices=list(TASKS))
-    p.add_argument('--old', action='store_true', help='cabinet_full: the limits of cabinet_full_v2')
+    p.add_argument('--old', action='store_true', help='the limits of cabinet_full_v2 and close_door_v1 (closed gripper at the door)')
     p.add_argument('--where', action='store_true', help='measure the handle and the box, then end; nothing moves')
     p.add_argument('--dry', action='store_true', help='stream and ask, move nothing')
     p.add_argument('--log', default=None, help='save every frame and every chunk here')
