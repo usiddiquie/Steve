@@ -451,6 +451,57 @@ class TestNearBox(unittest.TestCase):
         torch.testing.assert_close(pdata.near_box_noise(mask, depth, yes), depth)
 
 
+class TestBoxStop(unittest.TestCase):
+    """The first real box run: the hand beyond the box's middle, the gripper planned to close only later."""
+
+    BOX, HEADING, PAST = (0.204, 0.943), np.radians(0.4), 0.005
+    Q = np.array([-2.9424, -2.8733, -1.0867, -2.3272, -1.32, -3.1409])  # where it stopped: 11 mm past the measured middle
+
+    def depth(self, q):
+        from steve_il.planning import arm_ik
+        from steve_il.policy import rollout
+
+        T = arm_ik.fk(q)
+        return np.array([-np.sin(self.HEADING), np.cos(self.HEADING)]) @ (T[:2, 3] + rollout.GRIPPER_TCP * T[:2, 2] - self.BOX)
+
+    def chunk(self, y, closes):
+        from steve_il.planning import arm_ik
+
+        out, q = np.zeros((16, 10)), self.Q
+        for k in range(16):
+            T = arm_ik.fk(self.Q)
+            T[1, 3] += y[k] - self.depth(self.Q)
+            q, err = arm_ik.ik(T, q)
+            assert err < 1e-3
+            out[k, 3:9], out[k, 9] = q, k >= closes
+        return out
+
+    def test_on_and_on(self):
+        from steve_il.policy import rollout
+
+        plan = self.chunk(np.linspace(0.015, 0.045, 16), 9)
+        at = rollout.stop_at_box(plan, self.Q, self.BOX, self.HEADING, self.PAST, 8, True)
+        self.assertTrue((at[:, 9] > 0.5).all())  # closes at once
+        self.assertLess(max(self.depth(q) for q in at[:, 3:9]), self.PAST + 1e-3)
+        held = rollout.stop_at_box(plan, self.Q, self.BOX, self.HEADING, self.PAST, 8, False)  # closed already: only kept back
+        np.testing.assert_array_equal(held[:, 9], plan[:, 9])
+
+    def test_not_there_yet_and_on_the_way_out(self):
+        from steve_il.policy import rollout
+
+        plan = self.chunk(np.linspace(-0.10, -0.02, 16), 12)
+        q = plan[0, 3:9]
+        np.testing.assert_array_equal(rollout.stop_at_box(plan, q, self.BOX, self.HEADING, self.PAST, 8, True), plan)
+        plan = self.chunk(np.linspace(0.0, -0.1, 16), 12)  # backs off: nothing is forced
+        np.testing.assert_array_equal(rollout.stop_at_box(plan, self.Q, self.BOX, self.HEADING, self.PAST, 8, True), plan)
+
+    def test_no_closing_planned(self):
+        from steve_il.policy import rollout
+
+        plan = self.chunk(np.linspace(0.015, 0.045, 16), 99)
+        self.assertFalse((rollout.stop_at_box(plan, self.Q, self.BOX, self.HEADING, self.PAST, 8, True)[:, 9] > 0.5).any())
+
+
 class TestViewWarp(unittest.TestCase):
     def test_small_and_the_same_for_labels_and_depth(self):
         from steve_il.policy import data as pdata

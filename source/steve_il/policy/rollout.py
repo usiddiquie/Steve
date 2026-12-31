@@ -19,6 +19,7 @@ import numpy as np
 from steve_il.collect import dataset as ds
 from steve_il.collect import episode as epi
 from steve_il.envs import pick_place_scene as pps
+from steve_il.planning import arm_ik
 from steve_il.planning import whole_body_control as wbc
 from steve_il.policy import data as pdata
 from steve_il.policy import smooth_chunk
@@ -266,3 +267,31 @@ class StackJudge:
                  picked=self.t_picked is not None, t_picked=self.t_picked, t_placed=self.t_placed,
                  max_lift=self.max_lift, place_err=r["stack_err"], yaw_err=r["stack_yaw_err"])
         return r
+
+
+GRIPPER_TCP = 0.163 - 0.148324  # [m] the robot's gripper_tcp past arm_ik's TCP
+AT_STOP = 0.004  # [m] this close to the boundary the hand is there
+
+
+def stop_at_box(chunk: np.ndarray, q_now, point, heading: float, past: float, n_exec: int, is_open: bool) -> np.ndarray:
+    """A whole predicted chunk [H, ACTION_DIM] (absolute) with the gripper's TCP never more than ``past`` [m] behind ``point``
+    (the box's centre as measured before the run, x y; ``heading``: the cabinet front's). If the hand is there, still open, and
+    the policy wants on for all it would execute, its own plan is taken from where it closes the gripper: the motion before that
+    is what the boundary takes away.
+
+    Why: in the demonstrations the palm meets the box and pushes it 2.5 cm before the gripper closes. The wrist camera's picture
+    stays the same from there on; the real one differs a little, so the policy went on (robot, 2026-12-31)."""
+    out = np.array(chunk, dtype=np.float64)
+    n = np.array([-np.sin(heading), np.cos(heading)])
+
+    def depth(q):
+        T = arm_ik.fk(q)
+        return float(n @ (T[:2, 3] + GRIPPER_TCP * T[:2, 2] - np.asarray(point, float)[:2]))
+
+    closes = np.nonzero(out[:, pdata.GRIPPER] > 0.5)[0]
+    if (is_open and len(closes) and closes[0] > 0 and depth(q_now) > past - AT_STOP
+            and all(depth(q) > past - AT_STOP for q in out[:n_exec, pdata.ARM])):
+        k = closes[0]
+        out = np.concatenate([out[k:], np.repeat(out[-1:], k, axis=0)])
+    out[:, pdata.ARM] = arm_ik.keep_off(out[:, pdata.ARM], np.asarray(point, float)[:2], heading, -past, GRIPPER_TCP)
+    return out

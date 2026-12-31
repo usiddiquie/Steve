@@ -77,6 +77,8 @@ parser.add_argument("--a-max", type=float, default=smooth_chunk.A_MAX, help="[ra
 parser.add_argument("--fill-holes", action="store_true",
                     help="masks policies: fill the depth holes inside the masks (pdata.fill_depth_holes), as the "
                          "policy server does on the robot")
+parser.add_argument("--box-stop", type=float, default=None, help="[m] as serve_policy.py's")
+parser.add_argument("--view-shift", type=int, nargs=2, default=None, help="[px] down, right: the wrist picture moved by this (needs a multi-px error)")
 parser.add_argument("--near-box", choices=("empty", "far"), default=None,
                     help="cabinet policies: with a third of the box nearer than the wrist camera's minimum none of it has depth but specks "
                          "(the robot, 2026-12-31, with pdata.drop_far_readings), or its upper third reads 0.42 m (without)")
@@ -251,6 +253,9 @@ class Evaluator:
                 pick = torch.randint(len(REAL_HOLES), (self.n,), device=self.dev)
                 holes = pdata.center_crop(REAL_HOLES.to(self.dev)[pick], self.crop, h_axis=-2)
                 depth = torch.where(holes & (mask == ds.MASK_TABLE), torch.zeros_like(depth), depth)
+            if args.view_shift:  # labels and depth moved in the picture: a camera a little off
+                dy, dx = args.view_shift
+                mask, depth = (torch.roll(x, (dy, dx), (-2, -1)) for x in (mask, depth))
             if args.near_box:  # what the real D435i gives on the box right in front of it
                 depth = near_box_depth(mask, depth, args.near_box)
             if args.fill_holes:
@@ -342,6 +347,7 @@ class Evaluator:
         smooth = (args.v_max, args.a_max) if args.smooth else None
         n_exec = args.n_exec or policy.cfg.n_action_steps
         queue = [rollout.ActionQueue(n_exec, smooth=smooth) for _ in range(N)]
+        box_first = np.zeros((N, 2))  # base_link, --box-stop
         acc = [[] for _ in range(N)]
         t_stop = [None] * N  # approach: the policy time [s] the base stopped (after it had moved)
         moved = [False] * N  # the arm's joint acceleration [rad/s^2] (norm) every control step while running
@@ -398,6 +404,14 @@ class Evaluator:
                     for j, i in enumerate(np.repeat(need, S)):
                         c, s = np.cos(b[i, 2]), np.sin(b[i, 2])
                         chunk[j][:, pdata.ARM] = arm_ik.keep_off(chunk[j][:, pdata.ARM], (-b[i, 1] * s, -b[i, 1] * c), -b[i, 2], args.door_gap, 0.033)
+                if args.box_stop is not None:
+                    b, o = (obs["privileged"][x].cpu().numpy() for x in ("base_pose", "cube_pose"))
+                    fingers = np.asarray(obs["policy"]["gripper_pos"].cpu().numpy()).reshape(N, -1)[:, 0]
+                    for j, i in enumerate(np.repeat(need, S)):
+                        c, s = np.cos(b[i, 2]), np.sin(b[i, 2])
+                        if chunks[i] == 0:
+                            box_first[i] = np.array([[c, s], [-s, c]]) @ (o[i, :2] - b[i, :2])
+                        chunk[j] = rollout.stop_at_box(chunk[j], arm_q[i], box_first[i], -b[i, 2], args.box_stop, n_exec, fingers[i] < 0.1)
                 chunk = chunk.reshape(len(need), S, *chunk.shape[1:])
                 for j, i in enumerate(need):
                     if args.reduce == "mean":
@@ -627,7 +641,7 @@ def main() -> int:
             f"{f'_gap{args.frame_gap}' if args.frame_gap != 1 else ''}{f'_sight{args.sight_delay}' if args.sight_delay else ''}"
             f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}{f'_closed{args.closed_reading}' if args.closed_reading is not None else ''}{f'_back{args.hold_back}' if args.hold_back else ''}{f'_gap{args.door_gap}mm' if args.door_gap else ''}"
             f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
-            f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}{f'_near{args.near_box}' if args.near_box else ''}"
+            f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}{f'_near{args.near_box}' if args.near_box else ''}{f'_stop{args.box_stop}' if args.box_stop is not None else ''}{'_shift%d_%d' % tuple(args.view_shift) if args.view_shift else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
             f"{f'_samples{args.samples}' if args.samples > 1 else ''}{'_mean' if args.reduce == 'mean' else ''}"
             f"{f'_noise{args.noise_scale:g}' if args.noise_scale != 1 else ''}{f'_exec{args.n_exec}' if args.n_exec else ''}"

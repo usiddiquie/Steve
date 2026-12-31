@@ -194,7 +194,7 @@ class ApproachSession:
 
     def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
                  flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True, samples: int = 1,
-                 tower=None, hold_back: float = 0.0, door_gap: float = 0.0):
+                 tower=None, hold_back: float = 0.0, door_gap: float = 0.0, box_stop: float | None = None):
         self.two = policy.cfg.image_mode in pdata.TWO_CAMERAS
         self.cabinet = policy.cfg.image_mode == "masks_cabinet"  # box and handle, no table, the base stands still
         if self.two != (tower is not None):
@@ -206,6 +206,7 @@ class ApproachSession:
         self.turns = SearchTurns({"open_door": "target", "close_door": "target", "shelf_pick": "cube"}.get(policy.cfg.task))  # the cabinet tasks'
         self.hold_back = hold_back  # [m] every arm target this far back along the hand's axis. (Telling the policy a hand that
         # reaches further instead changes nothing: it keeps its distance by the images)
+        self.box_stop, self.box = box_stop, None  # [m] the TCP no further than this behind the box's measured centre (rollout.stop_at_box)
         self.door_gap, self.door = door_gap, None  # [m] the fingertips no closer to the door's face, as ``where`` last measured it
         self.samples = samples  # chunks sampled per act; the one that carries on the last runs (rollout.pick_sample)
         self.reset()
@@ -315,6 +316,9 @@ class ApproachSession:
         door = (float(where["handle"][0]), float(where["front"][0])), float(where["front"][1])
         if np.isfinite([*door[0], door[1]]).all():
             self.door = door
+        box = (float(where["box"][0]), float(where["box"][1])), float(where["front"][1])
+        if np.isfinite([*box[0], box[1]]).all():
+            self.box = box
 
     def act(self) -> dict:
         """The chunk's ``n_action_steps`` steps from the newest masked frames (masks the newest waiting one first)."""
@@ -330,7 +334,13 @@ class ApproachSession:
         chunks = pdata.absolute(chunks, np.repeat(frames[-1].arm_q.astype(np.float32)[None], S, axis=0))
         k = rollout.pick_sample(chunks[:, :, pdata.ARM], self.tail, cfg.n_action_steps)
         self.tail = chunks[k, cfg.n_action_steps:, pdata.ARM].astype(np.float64)
-        chunk = chunks[k, : cfg.n_action_steps]
+        chunk = chunks[k]
+        if self.box_stop is not None:
+            if self.box is None:
+                raise RuntimeError("the box has not been measured (where)")
+            chunk = rollout.stop_at_box(chunk, frames[-1].arm_q, *self.box, self.box_stop, cfg.n_action_steps,
+                                        frames[-1].gripper_reading < OPEN_MAX)
+        chunk = chunk[: cfg.n_action_steps]
         if self.hold_back:
             chunk = chunk.astype(np.float64)
             chunk[:, pdata.ARM] = arm_ik.along_tool(chunk[:, pdata.ARM], -self.hold_back)
