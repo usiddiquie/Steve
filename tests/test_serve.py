@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "source"))
+sys.path[:0] = [str(ROOT / "source"), str(ROOT / "real"), str(ROOT / "tests")]
 
 from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET  # noqa: E402
 from steve_il.envs import approach_pick_scene as aps  # noqa: E402
@@ -369,6 +369,41 @@ class TestHoldBack(unittest.TestCase):
             np.testing.assert_allclose(A[:3, :3], B[:3, :3], atol=1e-5)
         np.testing.assert_allclose(arm_ik.along_tool(far, -0.006), q, atol=1e-4)
         self.assertLess(np.abs(far - q).max(), 0.02)
+
+
+class TestDoorGap(unittest.TestCase):
+    STOPPED = np.array([-3.257, -2.4425, -1.6355, -2.1866, -1.3737, -3.139])  # the sixth real run: 15 mm past the door's face, beside it
+
+    def distance(self, q, point, heading):
+        from steve_il.planning import arm_ik
+
+        T = arm_ik.fk(q)
+        return np.array([-np.sin(heading), np.cos(heading)]) @ (np.array(point) - T[:2, 3] - serve.TIP * T[:2, 2])
+
+    def test_the_real_run(self):
+        from steve_il.planning import arm_ik
+
+        point, heading = (0.424, 0.795), np.radians(0.8)
+        self.assertLess(self.distance(self.STOPPED, point, heading), -0.01)
+        back = arm_ik.keep_off(self.STOPPED[None], point, heading, 0.012, serve.TIP)[0]
+        self.assertAlmostEqual(self.distance(back, point, heading), 0.012, places=4)
+        A, B = arm_ik.fk(self.STOPPED), arm_ik.fk(back)
+        np.testing.assert_allclose(A[:3, :3], B[:3, :3], atol=1e-4)
+        self.assertAlmostEqual(A[2, 3], B[2, 3], places=4)
+        rest = np.array([[-3.1402, -1.5698, -1.5703, -4.73, -1.5667, -3.0655]])  # far away: untouched
+        np.testing.assert_array_equal(arm_ik.keep_off(rest, point, heading, 0.012, serve.TIP), rest)
+
+    def test_the_heading_is_the_measured_one(self):
+        """The door's line as ``cabinet_front`` gives it for a turned robot: every point of it is on the face."""
+        from test_cabinet_drive import seen
+
+        for yaw in (-0.04, 0.05):
+            handle, front = seen(np.array([0.1, -0.8, yaw]))
+            c, s = np.cos(yaw), np.sin(yaw)
+            n = np.array([-np.sin(front[1]), np.cos(front[1])])
+            for wx in (0.2, 0.9):  # points on the face, world y = 0
+                p = np.array([c * (wx - 0.1) + s * 0.8, -s * (wx - 0.1) + c * 0.8])
+                self.assertAlmostEqual(float(n @ (p - [handle[0], front[0]])), 0.0, places=6)
 
 
 class TestColours(unittest.TestCase):

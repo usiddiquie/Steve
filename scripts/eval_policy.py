@@ -85,6 +85,8 @@ parser.add_argument("--start", choices=("drive", "door", "pick"), default="drive
                     help="cabinet_full: away from the cabinet, or at the stop with the door closed / open")
 parser.add_argument("--hold-back", type=float, default=0.0,
                     help="[m] every arm target this far back along the hand's axis (serve_policy.py's option); negative: deeper")
+parser.add_argument("--door-gap", type=float, default=0.0,
+                    help="[m] the fingertips no closer to the door's face (serve_policy.py's option), after --hold-back")
 parser.add_argument("--closed-reading", type=float, default=None,
                     help="[rad] the policy is told this whenever the gripper is closed (> 0.7), as on the robot: the real reading "
                          "does not tell an empty closed gripper (sim 0.748) from one that pushes the door (0.80)")
@@ -372,6 +374,11 @@ class Evaluator:
                 chunk = pdata.absolute(chunk.float().cpu().numpy(), np.repeat(arm_q[need], S, axis=0))
                 if args.hold_back:
                     chunk[..., pdata.ARM] = arm_ik.along_tool(chunk[..., pdata.ARM], -args.hold_back)
+                if args.door_gap:  # the door's face is the world's y = 0
+                    b = obs["privileged"]["base_pose"].cpu().numpy()
+                    for j, i in enumerate(np.repeat(need, S)):
+                        c, s = np.cos(b[i, 2]), np.sin(b[i, 2])
+                        chunk[j][:, pdata.ARM] = arm_ik.keep_off(chunk[j][:, pdata.ARM], (-b[i, 1] * s, -b[i, 1] * c), -b[i, 2], args.door_gap, 0.033)
                 chunk = chunk.reshape(len(need), S, *chunk.shape[1:])
                 for j, i in enumerate(need):
                     if args.reduce == "mean":
@@ -599,7 +606,7 @@ def main() -> int:
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
             f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
             f"{f'_gap{args.frame_gap}' if args.frame_gap != 1 else ''}{f'_sight{args.sight_delay}' if args.sight_delay else ''}"
-            f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}{f'_closed{args.closed_reading}' if args.closed_reading is not None else ''}{f'_back{args.hold_back}' if args.hold_back else ''}"
+            f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}{f'_closed{args.closed_reading}' if args.closed_reading is not None else ''}{f'_back{args.hold_back}' if args.hold_back else ''}{f'_gap{args.door_gap}mm' if args.door_gap else ''}"
             f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"

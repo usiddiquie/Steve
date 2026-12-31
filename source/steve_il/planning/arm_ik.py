@@ -99,3 +99,20 @@ def along_tool(q, d: float) -> np.ndarray:
         if err > 1e-3:
             raise ValueError(f"no joints for the hand {d * 1000:.0f} mm along its axis")
     return out
+
+
+def keep_off(q, point, heading: float, gap: float, tip: float) -> np.ndarray:
+    """The joints [n, 6] with the fingertips (``tip`` [m] past the TCP) at least ``gap`` [m] in front of a door: the hand moved
+    straight back from it where it would be closer, turned the same way, untouched elsewhere. ``point``: x, y on the door's face,
+    ``heading``: its direction inwards, [rad] from base_link's y towards -x (``tower_view.cabinet_front``)."""
+    q = np.array(q, dtype=float)
+    n = np.array([-np.sin(heading), np.cos(heading)])
+    for i in range(len(q)):
+        goal = fk(q[i])
+        short = gap - float(n @ (np.asarray(point, float) - goal[:2, 3] - tip * goal[:2, 2]))
+        if short > 1e-4:
+            goal[:2, 3] -= short * n
+            q[i], err = ik(goal, q[i])
+            if err > 1e-3:
+                raise ValueError(f"no joints for the hand {short * 1000:.0f} mm back from the door")
+    return q

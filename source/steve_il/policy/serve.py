@@ -129,6 +129,7 @@ def on_the_robot(labels: np.ndarray, depth_mm: np.ndarray, arm_q: np.ndarray) ->
 # without a push and maps to 0.80. Told 0.80 while closed the policy approached as if it were pushing: 11 of 50 in simulation and the
 # first real run (2026-12-31); told 0.748, the push included, 49 of 50.
 CLOSED_EMPTY = grip.CLOSED_JOINTS["finger_joint"]
+TIP = 0.033  # [m] the closed fingertips past the TCP (cabinet_expert.TIP)
 HANDLE_ZONE = np.array([0.55, 0.60]), np.array([1.10, 1.00])  # [m] y and z in base_link where the red handle can be
 RED_MIN = 40  # [px] of the wrist image
 
@@ -193,7 +194,7 @@ class ApproachSession:
 
     def __init__(self, policy, masker, device, generator: torch.Generator | None = None,
                  flow_steps: int | None = None, decode=decode_jpeg, fill_holes: bool = True, samples: int = 1,
-                 tower=None, hold_back: float = 0.0):
+                 tower=None, hold_back: float = 0.0, door_gap: float = 0.0):
         self.two = policy.cfg.image_mode in pdata.TWO_CAMERAS
         self.cabinet = policy.cfg.image_mode == "masks_cabinet"  # box and handle, no table, the base stands still
         if self.two != (tower is not None):
@@ -205,6 +206,7 @@ class ApproachSession:
         self.turns = SearchTurns({"open_door": "target", "close_door": "target", "shelf_pick": "cube"}.get(policy.cfg.task))  # the cabinet tasks'
         self.hold_back = hold_back  # [m] every arm target this far back along the hand's axis. (Telling the policy a hand that
         # reaches further instead changes nothing: it keeps its distance by the images)
+        self.door_gap, self.door = door_gap, None  # [m] the fingertips no closer to the door's face, as ``where`` last measured it
         self.samples = samples  # chunks sampled per act; the one that carries on the last runs (rollout.pick_sample)
         self.reset()
 
@@ -306,6 +308,12 @@ class ApproachSession:
             low = np.concatenate([low, np.tile(self.reference, (len(low), 1))], axis=1)
         return images, torch.as_tensor(low, device=self.dev)[None], frames
 
+    def measured(self, where: dict) -> None:
+        """Before a run: ``where``'s answer. The door's face behind the handle and its heading, if both were found."""
+        door = (float(where["handle"][0]), float(where["front"][0])), float(where["front"][1])
+        if np.isfinite([*door[0], door[1]]).all():
+            self.door = door
+
     def act(self) -> dict:
         """The chunk's ``n_action_steps`` steps from the newest masked frames (masks the newest waiting one first)."""
         self.mask_newest()
@@ -324,6 +332,11 @@ class ApproachSession:
         if self.hold_back:
             chunk = chunk.astype(np.float64)
             chunk[:, pdata.ARM] = arm_ik.along_tool(chunk[:, pdata.ARM], -self.hold_back)
+        if self.door_gap:
+            if self.door is None:
+                raise RuntimeError("the door has not been measured (where)")
+            chunk = chunk.astype(np.float64)
+            chunk[:, pdata.ARM] = arm_ik.keep_off(chunk[:, pdata.ARM], *self.door, self.door_gap, TIP)
         last = frames[-1]
         extra = {}
         if self.two:
