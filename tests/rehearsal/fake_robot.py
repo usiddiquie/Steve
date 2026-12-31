@@ -1,7 +1,7 @@
 """What robot.launch.py does not take from the real bringup: base, scanners, wrist camera, force, the gripper's URCap socket, and
 the policy server (the scripted demonstration). Real messages over real DDS; the world is the simulation's cabinet.
 
-Environment: TASK, SEED, STAGE (cabinet_full: drive | door), FAULT ("name@seconds after the first chunk"): camera, scanner, odom, force, push (60 N), joints (the arm's controllers die),
+Environment: TASK, SEED, STAGE (cabinet_full: drive | door), FAULT ("name@seconds after the first chunk"): camera, pause (the wrist camera silent for 2 s, every 10 s), scanner, odom, force, push (60 N), joints (the arm's controllers die),
 deaf (the base ignores /cmd_vel), empty (nothing in the gripper), blind (the camera's handle 20 cm off), server (it stops answering).
 """
 import os
@@ -218,7 +218,7 @@ def main():
     pictures = {'rgb': image('rgb8', 3, 3), 'depth': image('16UC1', 1, 2)}
 
     def camera():
-        if not base.fault('camera'):
+        if not base.fault('camera') and not (base.fault('pause') and (time.monotonic() - base.first - float(AT)) % 10 < 2):
             for k, m in pictures.items():
                 m.header.stamp = node.get_clock().now().to_msg()
                 pubs[k].publish(m)

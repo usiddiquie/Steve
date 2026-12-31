@@ -442,7 +442,7 @@ def run(args):  # noqa: C901
             rgb, depth, jt = latest.get('rgb'), latest.get('depth'), latest.get('joints_t', 0.0)
             q, g = [latest.get(n) for n in NAMES], latest.get(GRIPPER_JOINT)
         now = time.monotonic()
-        late = STALE if full else WRIST_STALE  # cabinet_full: the base may be driving by them
+        late = STALE if full and not S.get('at_work') else WRIST_STALE  # cabinet_full: the base may be driving by them
         if rgb is None or depth is None or now - rgb[1] > late or now - depth[1] > late:
             return fail('wrist camera images stopped')
         if now - jt > STALE:
@@ -677,7 +677,7 @@ def run(args):  # noqa: C901
             if S['error']:
                 why = S['error']
                 break
-            if not full:
+            if not full or S.get('at_work'):  # the base stands: the arm waits for a new image
                 late = fresh(rest_t)
                 if late > STALE:
                     print(f'  waited {late:.1f} s for the wrist camera', flush=True)
@@ -724,6 +724,9 @@ def run(args):  # noqa: C901
                         break
                     S['at_work'] = True
                     print(f'  the arm works from here: handle {np.round(handle, 3).tolist()}, turned {np.degrees(face[1]):.1f} deg', flush=True)
+            if full and 'door_done' in ans and bool(ans['door_done']) and not S.get('told') and np.isfinite(ans['box']).all():
+                S['told'] = True
+                print(f'  the door is open; the box measured at {np.round(ans["box"], 3).tolist()}', flush=True)
             resting = full and not S.get('at_work') and not away
             err = None if resting else limits.check(targets, q_now)
             move, tcp = float(np.max(np.abs(targets[-1] - q_now))), limits.tcp(q_now) - limits.ref
