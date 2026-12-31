@@ -216,8 +216,8 @@ def _approach_stack() -> Task:
 # -- the cabinet (the robot's left side, the base stands still) --------------------------------------------------
 
 
-class ClosedGripper:
-    """open_door: the fingers stay closed."""
+class OpenGripper:
+    """open_door, close_door: the fingers stay open."""
 
     close_time = 0.0
 
@@ -225,9 +225,9 @@ class ClosedGripper:
         pass
 
     def command(self, phase: str, dt: float) -> float:
-        from steve_il.robots.gripper import GRIP_TARGET
+        from steve_il.robots.gripper import GRIP_OPEN
 
-        return GRIP_TARGET
+        return GRIP_OPEN
 
 
 class BoxGripper(epi.GripperSchedule):
@@ -328,7 +328,7 @@ def _open_door_starts(rng):
     elif kind in ("push", "slipped", "end"):
         arm = ce.door_start(kind, door, sc.base_start, sc.arm_start, rng)
     seed = int(rng.integers(1, 2**31)) if rng.random() < DISTURB_P else 0
-    return dataclasses.replace(sc, door=door, disturb_seed=seed, start_closed=arm is not None and kind != "way", arm_start=sc.arm_start if arm is None else tuple(arm))
+    return dataclasses.replace(sc, door=door, disturb_seed=seed, arm_start=sc.arm_start if arm is None else tuple(arm))
 
 
 # ... the close_door ones: as cabinet_full leaves the arm; at rest; on the way; at rest, the door half closed; as ``DOOR_STARTS``
@@ -352,7 +352,7 @@ def _close_door_starts(rng):
     elif kind in ("push", "slipped", "end"):
         arm = ce.door_start(kind, door, sc.base_start, sc.arm_start, rng, close=True)
     seed = int(rng.integers(1, 2**31)) if rng.random() < DISTURB_P else 0
-    return dataclasses.replace(sc, door=door, disturb_seed=seed, start_closed=arm is not None and kind != "way",
+    return dataclasses.replace(sc, door=door, disturb_seed=seed,
                                arm_start=sc.arm_start if arm is None else tuple(float(q) for q in arm))
 
 
@@ -372,7 +372,7 @@ def _open_door() -> Task:
     return _cabinet_task("open_door", _open_door_starts, "sample_open_door",
                          lambda sc, box, base, arm, close: (ce.open_door_moves(sc.door, ce.tcp_in_world(base, arm)), base, arm,
                                                             sc.disturb_seed),
-                         open_door_outcome, ClosedGripper, {"door": cs.DOOR_SUCCESS}, "a red handle.")
+                         open_door_outcome, OpenGripper, {"door": cs.DOOR_SUCCESS}, "a red handle.")
 
 
 def _close_door() -> Task:
@@ -382,7 +382,7 @@ def _close_door() -> Task:
     return _cabinet_task("close_door", _close_door_starts, "sample_close_door",
                          lambda sc, box, base, arm, close: (ce.close_door_moves(sc.door, ce.tcp_in_world(base, arm)), base, arm,
                                                             sc.disturb_seed),
-                         close_door_outcome, ClosedGripper, {"door": cs.DOOR_SHUT}, "a red handle.")
+                         close_door_outcome, OpenGripper, {"door": cs.DOOR_SHUT}, "a red handle.")
 
 
 def _shelf_pick() -> Task:
@@ -397,14 +397,12 @@ def _shelf_pick() -> Task:
 
 
 class FullGripper(BoxGripper):
-    """cabinet_full: closed to open the door, open to take the box, closed around it, open to let go."""
+    """cabinet_full: open for the door and to the box, closed around it, open to let go."""
 
-    closed = True
+    closed = False
 
     def start(self, scenario) -> None:
-        from steve_il.planning import cabinet_expert as ce
-
-        self.closed = not ce.picking(scenario)
+        self.closed = False
 
     def command(self, phase: str, dt: float) -> float:
         from steve_il.robots.gripper import GRIP_OPEN, GRIP_TARGET
@@ -462,7 +460,7 @@ def _cabinet_full_starts(rng):
     return dataclasses.replace(
         sc, door=door, disturb_seed=seed, arm_start=sc.arm_start if arm is None else tuple(arm),
         drive=stage == "drive" or stage == "door" and arm is None,  # the arm at rest and the door not open: to the stop first
-        start_closed=arm is not None and kind in ("push", "slipped", "end"))
+        at_handle=arm is not None and kind in ("push", "slipped", "end"))
 
 
 def _cabinet_full() -> Task:

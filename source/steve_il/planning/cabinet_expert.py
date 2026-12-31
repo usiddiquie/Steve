@@ -2,10 +2,11 @@
 inverse kinematics, the base standing still. No planner: ``CabinetPool`` has the interface of ``client.ExpertPool`` and
 runs in this process.
 
-* ``open_door``: the closed fingers go in front of the door, to the right of the handle; forward beside the bar; push it
-  to the left, all the way; back out. From wherever the fingers are (``open_door_moves``): beside the bar of a half-open
-  door they push on, slipped off in front of it they go around it again.
-* ``close_door``: the same from the other side (``close_door_moves``), the closed fingers to the left of the handle.
+* ``open_door``: the open gripper goes in front of the handle; forward, the bar between the fingers; the right one's inside
+  pushes it to the left, all the way; back out. From wherever the fingers are (``open_door_moves``): around the bar of a
+  half-open door they push on, slipped off in front of it they go around it again. (Until cabinet_full_v2 and open_door_v4 the
+  closed fingers pushed from beside the bar: on the robot they met the handle or the side panel, 2026-12-31.)
+* ``close_door``: the same to the right with the left finger (``close_door_moves``).
 * ``shelf_pick``: the open gripper goes in front of the box, the fingers left and right of its thin side; forward; close;
   lift; back out of the cabinet.
 
@@ -27,6 +28,7 @@ from steve_il.planning import arm_ik
 from steve_il.planning import geometry as geo
 from steve_il.planning import whole_body_control as wbc
 from steve_il.planning.whole_body_pick import PickCommand
+from steve_il.robots import gripper
 
 DT = 1 / 30
 SPEED, TURN = 0.15, 0.6  # [m/s], [rad/s] of the TCP between waypoints
@@ -36,19 +38,22 @@ JOINT_SPEED = 1.0  # [rad/s] no joint faster than this
 IK_TOL = 2e-3
 
 TIP = 0.033  # [m] the closed fingertips reach this far past ``TCP_OFFSET`` (the robot's meshes, 2026-12-27) ...
-TIP_HALF = 0.016  # ... and are this wide to each side (along the closing axis)
+OPEN_HALF = (gripper.pad_distance(gripper.GRIP_OPEN) - gripper.PAD_THICKNESS) / 2  # [m] the open gripper's middle to a finger's inside
+OPEN_TIP = TIP - 0.0139  # [m] ``TIP`` of the open gripper: the fingers swing out on an arc (the URDF's linkage; 2026-12-31)
 FRONT = 0.10  # [m] the waypoints before the cabinet: the fingertips this far from the door / the box
-DOOR_TIP_Y = -0.012  # [m] the fingertips while pushing: between the door's face (0) and the handle's bar (-0.026)
-# [rad] the hand turned towards the handle while it pushes: pointing straight at the door, the wrist camera comes within
-# 1.4 .. 3.8 cm of the forearm (meshes, 2026-12-29; it must stay 3 cm off: the real one was once pushed round); so 5.5 cm
-DOOR_YAW = -float(np.radians(20.0))
-DOOR_SIDE = 0.025  # [m] air between the fingers and the bar before they push
+DOOR_TIP_Y = -0.013  # [m] the fingertips while pushing: between the door's face (0) and the handle's bar (-0.026)
+# [rad] the hand turned towards the handle while it pushes, or the wrist camera comes too close to the arm (it must stay 3 cm off:
+# the real one was once pushed round): 3.3 cm at 5 degrees, 2.6 cm at 0 (meshes, 2026-12-31). More, and the left fingertip meets
+# the door: it now is 4 mm nearer to it than the right one, which reaches 1 cm past the bar's outer face
+DOOR_YAW = -float(np.radians(5.0))
+DOOR_SIDE = 0.030  # [m] air between the pushing finger and the bar before it pushes (the other one: 0.044)
 DOOR_Z = (cab.HANDLE_BOTTOM + cab.HANDLE_TOP) / 2
 DOOR_END = -cab.TRAVEL + 0.004  # [m] the door's joint where the push ends (just before the stop)
 
-# [m] the box's front face to the TCP: as deep as it goes, or it swings in the grip. It meets the palm at 0.040 (simulated grasps,
-# 2026-12-29; aiming at 0.065 pushed it 2.5 cm along, and it then stood 2.5 cm further out of the hand than planned)
-GRASP_DEPTH = 0.045
+# [m] the box's front face to the TCP. The box meets the palm at 0.040 (simulated grasps, 2026-12-29); the gripper closes before
+# that: once the palm pushes the box the wrist camera's picture no longer changes, and the real policy then did not know when to
+# close (shelf_pick_v3 aimed at 0.065, 2026-12-31)
+GRASP_DEPTH = 0.033
 GRASP_Z = 0.015  # [m] the TCP above the box's middle
 LIFT = 0.05  # [m]
 OUT_Y = -0.14  # [m] the TCP's world y at the end: the box is out of the cabinet
@@ -76,16 +81,19 @@ class Move:
     blend: float = 0.0  # [m] back on the line through the goal along the world's x after this much way (0: straight there)
 
 
-def contact_x(door: float) -> float:
-    """The fingertips' world x with the closed fingers touching the handle's bar from the right."""
-    bar = cab.HANDLE_OUT + DOOR_TIP_Y  # from the tips back to the bar's outer face
-    return cab.handle_x(True) + door + cab.HANDLE_WIDTH / 2 + TIP_HALF / np.cos(DOOR_YAW) - bar * np.tan(DOOR_YAW)
+def contact_x(door: float, yaw: float = DOOR_YAW, right: bool = True) -> float:
+    """The world x of the middle between the open fingertips with the ``right`` (or left) one's inside touching the bar."""
+    across = np.array([np.cos(yaw), np.sin(yaw)])  # the way the fingers open
+    side = 1 if right else -1
+    bar = max(side * (across @ [cab.handle_x(True) + door + side * cab.HANDLE_WIDTH / 2, -out])
+              for out in (cab.HANDLE_OUT, cab.HANDLE_OUT - cab.HANDLE_BAR))
+    return float((side * (bar - OPEN_HALF) - across[1] * DOOR_TIP_Y) / across[0])
 
 
 def tip_pose(x: float, y: float) -> np.ndarray:
     """The TCP with the fingertips at x, y (world) in the handle's middle, the hand as it pushes."""
     r = hand_rotation(DOOR_YAW)
-    return pose(np.array([x, y, DOOR_Z]) - r[:, 2] * TIP, DOOR_YAW)
+    return pose(np.array([x, y, DOOR_Z]) - r[:, 2] * OPEN_TIP, DOOR_YAW)
 
 
 OUTSIDE = -cab.HANDLE_OUT - 0.002  # [m] world y: the fingertips in front of the bar, not beside it
@@ -99,7 +107,7 @@ def open_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
     push = Move(tip_pose(end, y), wbc.CARRY, 0.10, 0.3, blend=0.08)
     back = [Move(tip_pose(end + 0.02, y), wbc.RETREAT, SLOW), Move(tip_pose(end + 0.02, y - FRONT), wbc.RETREAT)]
     beside = Move(tip_pose(x + DOOR_SIDE, y), wbc.APPROACH, SLOW)
-    tip = None if tcp is None else tcp[:3, 3] + tcp[:3, 2] * TIP
+    tip = None if tcp is None else tcp[:3, 3] + tcp[:3, 2] * OPEN_TIP
     if tip is None or tip[1] < NEAR:
         return [Move(tip_pose(x + DOOR_SIDE, y - FRONT), wbc.APPROACH), beside, push, *back]
     if tip[1] < OUTSIDE:  # in front of the bar: around it
@@ -108,22 +116,20 @@ def open_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
     return back if door <= DOOR_END + AT_END else [push, *back]
 
 
-# [rad] the hand while it pushes the door shut: the fingertips lead, behind the bar; the wrist camera stays 3.9 cm and more from
-# the arm, the arm 7 cm from the body, from gaps of 0.50 .. 0.57 m (scan of 2026-12-29; at +10 degrees the camera has 1.5 cm)
-CLOSE_YAW = -float(np.radians(10.0))
+# [rad] ... while it pushes the door shut, as ``DOOR_YAW``
+CLOSE_YAW = -float(np.radians(6.0))
 CLOSE_END = -0.004  # [m] the door's joint where that push ends
 
 
 def close_contact_x(door: float) -> float:
-    """The fingertips' world x with the closed fingers touching the handle's bar from the left."""
-    bar = cab.HANDLE_OUT - cab.HANDLE_BAR + DOOR_TIP_Y  # from the tips back to the bar's inner face
-    return cab.handle_x(True) + door - cab.HANDLE_WIDTH / 2 - TIP_HALF / np.cos(CLOSE_YAW) - bar * np.tan(CLOSE_YAW)
+    """As ``contact_x``, the left finger's inside touching the bar."""
+    return contact_x(door, CLOSE_YAW, right=False)
 
 
 def close_tip_pose(x: float, y: float) -> np.ndarray:
     """``tip_pose`` with the hand as it pushes the door shut."""
     r = hand_rotation(CLOSE_YAW)
-    return pose(np.array([x, y, DOOR_Z]) - r[:, 2] * TIP, CLOSE_YAW)
+    return pose(np.array([x, y, DOOR_Z]) - r[:, 2] * OPEN_TIP, CLOSE_YAW)
 
 
 def close_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
@@ -132,7 +138,7 @@ def close_door_moves(door: float, tcp: np.ndarray | None = None) -> list[Move]:
     push = Move(close_tip_pose(end, y), wbc.CARRY, 0.10, 0.3, blend=0.08)
     back = [Move(close_tip_pose(end - 0.02, y), wbc.RETREAT, SLOW), Move(close_tip_pose(end - 0.02, y - FRONT), wbc.RETREAT)]
     beside = Move(close_tip_pose(x - DOOR_SIDE, y), wbc.APPROACH, SLOW)
-    tip = None if tcp is None else tcp[:3, 3] + tcp[:3, 2] * TIP
+    tip = None if tcp is None else tcp[:3, 3] + tcp[:3, 2] * OPEN_TIP
     if tip is None or tip[1] < NEAR:
         return [Move(close_tip_pose(x - DOOR_SIDE, y - FRONT), wbc.APPROACH), beside, push, *back]
     if tip[1] < OUTSIDE:
@@ -158,7 +164,7 @@ def shelf_pick_moves(box_pose, close_time: float, tcp: np.ndarray | None = None,
 
 # [m] cabinet_full: the TCP's world y while the box goes up in front of the cabinet: its far side 3.5 cm from the top's edge (in
 # cabinet_full_v1 0.2 .. 0.9 cm, and its policy often hit the edge), the arm 3 cm and more from the robot's own body
-CARRY_Y = -0.160
+CARRY_Y = -0.172
 OVER_TOP = 0.075  # [m] the box above the top on its way there
 OPEN_TIME = 0.7  # [s] the fingers let go
 
@@ -175,12 +181,8 @@ def place_moves(box_pose) -> list[Move]:
 
 
 def cabinet_full_moves(door: float, box_pose, close_time: float, tcp: np.ndarray | None = None, picking: bool = False) -> list[Move]:
-    """Open the door, let the fingers open in front of it, take the box, put it on top. ``picking``: the door is open and
-    the hand (``tcp``) on its way to the box."""
-    moves = []
-    if not picking:
-        moves = open_door_moves(door, tcp)
-        moves.append(Move(moves[-1].goal, wbc.OPENING, hold=OPEN_TIME))
+    """Open the door, take the box, put it on top. ``picking``: the door is open and the hand (``tcp``) on its way to the box."""
+    moves = [] if picking else open_door_moves(door, tcp)
     return [*moves, *shelf_pick_moves(box_pose, close_time, tcp if picking else None, CARRY_Y), *place_moves(box_pose)]
 
 
@@ -324,7 +326,7 @@ def door_start(kind: str, door: float, base_xy_yaw, arm_q, rng: np.random.Genera
     k = np.linalg.norm(turn)
     t = np.eye(4)
     t[:3, :3] = arm_ik._about(turn / k, k) @ hand_rotation(CLOSE_YAW if close else DOOR_YAW)
-    t[:3, 3] = np.array([close_contact_x(door) - x if close else contact_x(door) + x, y, DOOR_Z + rng.uniform(-0.025, 0.025)]) - t[:3, 2] * TIP
+    t[:3, 3] = np.array([close_contact_x(door) - x if close else contact_x(door) + x, y, DOOR_Z + rng.uniform(-0.025, 0.025)]) - t[:3, 2] * OPEN_TIP
     return start_at(t, base_xy_yaw, arm_q, (close_door_moves if close else open_door_moves)(door)[0].goal)
 
 
@@ -481,7 +483,7 @@ class CabinetPool:
 
 def picking(sc) -> bool:
     """The cabinet_full scenario starts with the door open and the hand free for the box."""
-    return sc.door <= cs.DOOR_OPEN[1] and not sc.drive and not sc.start_closed
+    return sc.door <= cs.DOOR_OPEN[1] and not sc.drive and not sc.at_handle
 
 
 class CabinetFullPool(CabinetPool):

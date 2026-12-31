@@ -44,9 +44,17 @@ class TestPaths(unittest.TestCase):
 
     def test_the_fingers_stay_off_the_door_and_the_handle(self):
         moves = ce.open_door_moves(0.0)
-        tips = [m.goal[1, 3] + ce.TIP for m in moves]
+        tips = [m.goal[1, 3] + ce.OPEN_TIP for m in moves]
         self.assertLess(max(tips), -0.005)  # the door's face is y = 0
-        self.assertGreater(moves[1].goal[0, 3] - ce.TIP_HALF, cab.handle_x(True) + cab.HANDLE_WIDTH / 2 + 0.01)
+        for m in moves[1:3]:
+            tip = m.goal[:3, 3] + m.goal[:3, 2] * ce.OPEN_TIP
+            for side in (1, -1):  # both fingertips stay off the door, and reach behind the bar
+                y = tip[1] + side * m.goal[1, 0] * ce.OPEN_HALF
+                self.assertLess(y, -0.005)
+                self.assertGreater(y, -cab.HANDLE_OUT + 0.008)
+        beside = moves[1].goal[0, 3] + moves[1].goal[0, 2] * ce.OPEN_TIP - cab.handle_x(True)
+        self.assertGreater(beside + ce.OPEN_HALF - cab.HANDLE_WIDTH / 2, 0.025)
+        self.assertGreater(ce.OPEN_HALF - beside - cab.HANDLE_WIDTH / 2, 0.025)
 
 
 class TestOutcome(unittest.TestCase):

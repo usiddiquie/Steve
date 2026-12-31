@@ -65,7 +65,8 @@ class CabinetScenario:
     arm_start: tuple[float, ...]
     door: float  # [m] the right door's joint
     box_xy_yaw: tuple[float, float, float]  # the box's centre and heading
-    start_closed: bool = False  # the gripper is closed from the start (beside the handle: opening, it would grab the bar)
+    start_closed: bool = False  # the gripper is closed from the start (until 2026-12-31: the door was pushed with closed fingers)
+    at_handle: bool = False  # the arm starts at the door's handle
     disturb_seed: int = 0  # of the arm's disturbance in a demonstration (cabinet_expert.Disturbance; 0: none)
     drive: bool = False  # cabinet_full: the base first drives to ``stop``
     stop: tuple[float, float, float] = (STOP_X, -STOP_GAP - SIDE_REACH, 0.0)

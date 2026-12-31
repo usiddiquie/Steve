@@ -74,12 +74,10 @@ class TestEpisode(unittest.TestCase):
         sc = cs.sample_cabinet_full(np.random.default_rng(3))
         out = self.run_expert(sc)
         phases = [p for k, (p, *_) in enumerate(out) if k == 0 or p != out[k - 1][0]]
-        self.assertEqual(phases, [wbc.DRIVE, wbc.APPROACH, wbc.CARRY, wbc.RETREAT, wbc.OPENING, wbc.APPROACH, wbc.CLOSING, wbc.LIFT,
+        self.assertEqual(phases, [wbc.DRIVE, wbc.APPROACH, wbc.CARRY, wbc.RETREAT, wbc.APPROACH, wbc.CLOSING, wbc.LIFT,
                                   wbc.CARRY, wbc.PLACE, wbc.OPENING, wbc.RETREAT, wbc.DONE])
-        k_open = next(k for k, o in enumerate(out) if o[0] == wbc.OPENING)
-        self.assertTrue(all(g == GRIP_TARGET for _, g, *_ in out[:k_open]))  # closed to push the door
         k_close = next(k for k, o in enumerate(out) if o[0] == wbc.CLOSING)
-        self.assertTrue(all(g == GRIP_OPEN for _, g, *_ in out[k_open:k_close]))
+        self.assertTrue(all(g == GRIP_OPEN for _, g, *_ in out[:k_close]))  # open for the door too
         k_go = next(k for k, o in enumerate(out) if k > k_close and o[0] == wbc.OPENING)
         self.assertTrue(all(g == GRIP_TARGET for p, g, *_ in out[k_close:k_go] if p != wbc.CLOSING))
         self.assertTrue(all(g == GRIP_OPEN for _, g, *_ in out[k_go:]))
@@ -97,12 +95,12 @@ class TestEpisode(unittest.TestCase):
         task, seen = tasks.get("cabinet_full"), set()
         for seed in range(60):
             sc = task.sample(np.random.default_rng(seed))
-            key = (sc.drive, sc.start_closed, sc.door < -0.45)
+            key = (sc.drive, sc.at_handle, sc.door < -0.45)
             if key in seen:
                 continue
             seen.add(key)
             out = self.run_expert(sc)
-            self.assertEqual(out[0][1], GRIP_OPEN if ce.picking(sc) else GRIP_TARGET)
+            self.assertEqual(out[0][1], GRIP_OPEN)
             if ce.picking(sc):
                 self.assertNotIn(wbc.OPENING, [o[0] for o in out[: len(out) // 2]])
             self.assertIn(out[0][0], (wbc.DRIVE,) if sc.drive else (wbc.APPROACH, wbc.CARRY, wbc.RETREAT))
