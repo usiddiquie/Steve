@@ -77,6 +77,9 @@ parser.add_argument("--a-max", type=float, default=smooth_chunk.A_MAX, help="[ra
 parser.add_argument("--fill-holes", action="store_true",
                     help="masks policies: fill the depth holes inside the masks (pdata.fill_depth_holes), as the "
                          "policy server does on the robot")
+parser.add_argument("--near-box", choices=("empty", "far"), default=None,
+                    help="cabinet policies: with a third of the box nearer than the wrist camera's minimum none of it has depth but specks "
+                         "(the robot, 2026-12-31, with pdata.drop_far_readings), or its upper third reads 0.42 m (without)")
 parser.add_argument("--blank", choices=("wrist", "tower"), default=None,
                     help="approach_pick_side: this camera sees nothing at all (the policy must do with the other)")
 parser.add_argument("--reference-noise", type=float, default=1.0,
@@ -196,6 +199,20 @@ def checkpoints(run: Path, which: list[str]) -> list[Path]:
     return out
 
 
+
+def near_box_depth(mask: torch.Tensor, depth_mm: torch.Tensor, how: str) -> torch.Tensor:
+    """``--near-box``: [N, H, W] labels and depth (0: none)."""
+    box = mask == ds.MASK_CUBE
+    n = box.sum((1, 2))
+    near = (box & (depth_mm == 0)).sum((1, 2)) > 0.3 * n.clamp(min=1)
+    keep = torch.rand(box.shape, device=box.device) < 0.02
+    out = torch.where(near[:, None, None] & box & ~keep, torch.zeros_like(depth_mm), depth_mm)
+    if how == "far":
+        rank = box.any(2).cumsum(1) / box.any(2).sum(1, keepdim=True).clamp(min=1)  # the box's rows from its top, 0 .. 1
+        out = torch.where(near[:, None, None] & box & (rank[..., None] < 0.35), torch.full_like(depth_mm, 420), out)
+    return out
+
+
 class Evaluator:
     def __init__(self, env):
         self.env, self.dev, self.n = env, env.device, env.num_envs
@@ -234,6 +251,8 @@ class Evaluator:
                 pick = torch.randint(len(REAL_HOLES), (self.n,), device=self.dev)
                 holes = pdata.center_crop(REAL_HOLES.to(self.dev)[pick], self.crop, h_axis=-2)
                 depth = torch.where(holes & (mask == ds.MASK_TABLE), torch.zeros_like(depth), depth)
+            if args.near_box:  # what the real D435i gives on the box right in front of it
+                depth = near_box_depth(mask, depth, args.near_box)
             if args.fill_holes:
                 depth = pdata.fill_depth_holes(mask, depth)
             image = pdata.masks_tensor(self.image_mode, mask, depth)
@@ -608,7 +627,7 @@ def main() -> int:
             f"{f'_gap{args.frame_gap}' if args.frame_gap != 1 else ''}{f'_sight{args.sight_delay}' if args.sight_delay else ''}"
             f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}{f'_closed{args.closed_reading}' if args.closed_reading is not None else ''}{f'_back{args.hold_back}' if args.hold_back else ''}{f'_gap{args.door_gap}mm' if args.door_gap else ''}"
             f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
-            f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
+            f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}{f'_near{args.near_box}' if args.near_box else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"
             f"{f'_samples{args.samples}' if args.samples > 1 else ''}{'_mean' if args.reduce == 'mean' else ''}"
             f"{f'_noise{args.noise_scale:g}' if args.noise_scale != 1 else ''}{f'_exec{args.n_exec}' if args.n_exec else ''}"

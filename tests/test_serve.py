@@ -406,6 +406,72 @@ class TestDoorGap(unittest.TestCase):
                 self.assertAlmostEqual(float(n @ (p - [handle[0], front[0]])), 0.0, places=6)
 
 
+class TestNearBox(unittest.TestCase):
+    """The box right in front of the wrist camera (robot, 2026-12-31)."""
+
+    def frame(self, near=0.83, far=0.15):
+        mask = torch.zeros(1, 20, 20, dtype=torch.int32)
+        mask[:, :, 10:] = 2
+        depth = torch.full((1, 20, 20), 180, dtype=torch.int32)
+        depth[:, :, :10] = 450  # the cabinet's back beside it
+        box = depth[0, :, 10:].reshape(-1)
+        box[: int(near * 200)] = 0
+        box[int(near * 200): int((near + far) * 200)] = 420
+        depth[0, :, 10:] = box.reshape(20, 10)
+        return mask, depth
+
+    def test_readings_behind_the_box_go(self):
+        from steve_il.policy import data as pdata
+
+        mask, depth = self.frame()
+        self.assertTrue((pdata.fill_depth_holes(mask, depth, labels=(2, 3))[mask == 2] > 400).float().mean() > 0.5)  # as it was
+        clean = pdata.drop_far_readings(mask, depth)
+        self.assertFalse(((clean > 300) & (mask == 2)).any())
+        self.assertTrue((clean[mask == 0] == 450).all())
+        self.assertTrue((clean[(mask == 2) & (depth == 180)] == 180).all())
+        self.assertFalse((pdata.fill_depth_holes(mask, clean, labels=(2, 3))[mask == 2] > 300).any())
+
+    def test_a_box_further_away_stays(self):
+        from steve_il.policy import data as pdata
+
+        mask, depth = self.frame(near=0.0, far=0.95)
+        depth[mask == 2] = 420
+        torch.testing.assert_close(pdata.drop_far_readings(mask, depth), depth)
+
+    def test_noise_only_on_a_near_box(self):
+        from steve_il.policy import data as pdata
+
+        mask, depth = self.frame(near=0.8, far=0.0)
+        yes, no = torch.tensor([[0.0, 0.0]]), torch.tensor([[0.99, 0.0]])
+        out = pdata.near_box_noise(mask, depth, yes)
+        self.assertFalse((out[mask == 2] > 0).any())
+        self.assertTrue((out[mask == 0] == 450).all())
+        torch.testing.assert_close(pdata.near_box_noise(mask, depth, no), depth)
+        mask, depth = self.frame(near=0.1, far=0.0)
+        torch.testing.assert_close(pdata.near_box_noise(mask, depth, yes), depth)
+
+
+class TestViewWarp(unittest.TestCase):
+    def test_small_and_the_same_for_labels_and_depth(self):
+        from steve_il.policy import data as pdata
+
+        mask = torch.zeros(3, 96, 128, dtype=torch.int32)
+        mask[:, 20:80, 50:90] = 2
+        depth = torch.where(mask == 2, 300, 0)
+        half = torch.full((3, 7), 0.5)
+        half[1, 0] = 0.95  # not this one, whatever the others are
+        half[1, 1:] = 1.0
+        half[2, 0], half[2, 1:] = 0.0, 1.0
+        m, d = pdata.view_warp(mask, depth, half)
+        for i in (0, 1):
+            torch.testing.assert_close(m[i], mask[i])
+            torch.testing.assert_close(d[i], depth[i])
+        self.assertTrue(((m == 2) == (d == 300)).all())
+        rows = (m[2] == 2).any(1).nonzero()
+        self.assertGreater(((m[2] == 2) != (mask[2] == 2)).sum(), 100)
+        self.assertLess(abs(int(rows.min()) - 20), 14)
+
+
 class TestColours(unittest.TestCase):
     def test_the_box_is_yellow(self):
         labels = np.zeros((96, 128), np.uint8)

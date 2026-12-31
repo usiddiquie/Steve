@@ -212,6 +212,65 @@ def fill_depth_holes(mask: torch.Tensor, depth_mm: torch.Tensor, labels=(1,), it
     return out.reshape(shape).to(depth_mm.dtype)
 
 
+NEAR_MISSING, NEAR_MM, OBJECT_MM = 0.3, 155, 200
+
+
+def drop_far_readings(mask: torch.Tensor, depth_mm: torch.Tensor, label: int = 2) -> torch.Tensor:
+    """Depth [..., H, W] without the readings inside the box's mask (``label``) that lie behind the box: more than
+    ``OBJECT_MM`` behind its near side, which is at the camera's minimum ``NEAR_MM`` once more than ``NEAR_MISSING`` of
+    its pixels have no depth, else at the 10th percentile of its readings.
+
+    Closer than its minimum the real D435i gives no depth on most of the box and 0.35 .. 0.5 m on 17 % of it.
+    ``fill_depth_holes`` spread those over the whole box, so the shelf_pick policy saw it far away, went on and never
+    closed the gripper (robot, 2026-12-31). In training those pixels are simply empty."""
+    shape = depth_mm.shape
+    m, out = mask.reshape(-1, *shape[-2:]) == label, depth_mm.reshape(-1, *shape[-2:]).clone()
+    for i in range(len(out)):
+        n = int(m[i].sum())
+        seen = out[i][m[i] & (out[i] > 0)]
+        if not len(seen):
+            continue
+        near = NEAR_MM if len(seen) < (1 - NEAR_MISSING) * n else float(torch.quantile(seen.float(), 0.1))
+        out[i][m[i] & (out[i] > near + OBJECT_MM)] = 0
+    return out.reshape(shape)
+
+
+NEAR_BOX_P, NEAR_BOX_KEEP = 0.7, 0.3  # near_box_noise: this often, up to this much of the box's depth left
+
+
+def near_box_noise(mask: torch.Tensor, depth_mm: torch.Tensor, draws: torch.Tensor, label: int = 2) -> torch.Tensor:
+    """The wrist camera's depth [N, H, W] (nearer than its minimum already 0) without most of what the renderer still gives on
+    the box's top and side once more than ``NEAR_MISSING`` of the box is too near: there the real D435i sees only specks
+    (robot, 2026-12-31; its false far readings go by ``drop_far_readings``). ``draws`` [N, 2] uniform: whether, how much stays."""
+    box = mask == label
+    near = (box & (depth_mm == 0)).sum((1, 2)) > NEAR_MISSING * box.sum((1, 2)).clamp(min=1)
+    keep = torch.rand(box.shape, device=box.device) < (draws[:, 1] ** 2 * NEAR_BOX_KEEP)[:, None, None]
+    return torch.where((near & (draws[:, 0] < NEAR_BOX_P))[:, None, None] & box & ~keep, torch.zeros_like(depth_mm), depth_mm)
+
+
+WARP_P, WARP_SCALE, WARP_ROT, WARP_SHEAR, WARP_SHIFT = 0.8, 0.07, 0.05, 0.08, 3.0  # -, -, [rad], -, [px], each +-
+
+
+def view_warp(mask: torch.Tensor, depth_mm: torch.Tensor, draws: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The wrist camera's labels and depth [N, H, W] slightly scaled, turned, sheared and shifted (nearest pixel; ``draws`` [N, 7]
+    uniform): a camera or a hand a few millimetres and a degree from the demonstrations'. The shelf_pick policy closed the
+    gripper by the box's upper right edge to within 5 px (robot, 2026-12-31: that much higher, and it never closed)."""
+    H, W = mask.shape[-2:]
+    on = (draws[:, 0] < WARP_P).float()
+    f, r, sx, sy, dy, dx = ((2 * draws[:, 1 + i] - 1) * on * m for i, m in
+                            enumerate((WARP_SCALE, WARP_ROT, WARP_SHEAR, WARP_SHEAR, WARP_SHIFT, WARP_SHIFT)))
+    c, s, f = torch.cos(r), torch.sin(r), 1 + f
+    y, x = torch.meshgrid(torch.arange(H, device=mask.device) - (H - 1) / 2, torch.arange(W, device=mask.device) - (W - 1) / 2,
+                          indexing="ij")
+    v = lambda a: a[:, None, None]  # noqa: E731
+    col = (v(c * f) * x + v(sx - s) * y + v(dx) + (W - 1) / 2).round().long()
+    row = (v(sy + s) * x + v(c * f) * y + v(dy) + (H - 1) / 2).round().long()
+    out = (row < 0) | (row >= H) | (col < 0) | (col >= W)
+    k = torch.arange(len(mask), device=mask.device)[:, None, None]
+    row, col = row.clamp(0, H - 1), col.clamp(0, W - 1)
+    return tuple(torch.where(out, torch.zeros_like(a), a[k, row, col]) for a in (mask, depth_mm))
+
+
 def masks_tensor(image_mode: str, mask: torch.Tensor, depth_mm: torch.Tensor,
                  max_depth: float = wcam.DEPTH_MAX, near: float = 0.0) -> torch.Tensor:
     """``mask_image_tensor`` for a mask image mode (``MASK_MODES``)."""
@@ -572,6 +631,9 @@ class ChunkDataset:
             if jitter and self.cabinet_depth and frames is self.packed[1]:
                 draws = torch.rand(B, 4, device=self.device, generator=generator).to(out)
                 mask = cabinet_mask_noise(mask, depth, draws.repeat_interleave(To, 0), self.tower_cam)
+            if jitter and self.cabinet_depth and frames is self.packed[0]:
+                draws = torch.rand(B, 7, device=self.device, generator=generator).to(out)
+                mask, depth = view_warp(mask, depth, draws.repeat_interleave(To, 0))
             H, W = mask.shape[1:]
             ch, cw = crop_hw(crop)
             if random_crop:
@@ -587,6 +649,9 @@ class ChunkDataset:
                 mask, depth = mask_noise(mask, depth, generator=generator if out == self.device else None, edge=edge,
                                          target=self.image_mode == "masks_cabinet")
                 mask[gone.repeat_interleave(To)] = 0
+            if jitter and self.cabinet_depth and frames is self.packed[0]:
+                draws = torch.rand(B, 2, device=self.device, generator=generator).to(out)
+                depth = near_box_noise(mask, depth, draws.repeat_interleave(To, 0))
             x = to_tensor(self.image_mode, mask, depth) if to_tensor is masks_tensor else to_tensor(mask, depth, self.image_mode, self.cabinet_depth)
             images.append(x.reshape(B, To, 3, ch, cw))
         return Batch(tuple(images), lowdim, action)

@@ -284,6 +284,8 @@ class ApproachSession:
             depth = torch.where(depth < cfg.min_depth_mm, torch.zeros_like(depth), depth)
         mask, depth = pdata.center_crop(mask, cfg.crop, h_axis=-2), pdata.center_crop(depth, cfg.crop, h_axis=-2)
         if self.fill_holes:  # the D435i's stereo shadow along the gripper (pdata.fill_depth_holes)
+            if self.cabinet:
+                depth = pdata.drop_far_readings(mask, depth, MASK_CUBE)
             depth = pdata.fill_depth_holes(mask, depth, labels=(MASK_CUBE, MASK_TARGET) if self.cabinet else (MASK_TABLE,))
         images = pdata.masks_tensor(cfg.image_mode, mask, depth)[None]
         if self.two:
