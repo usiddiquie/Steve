@@ -83,6 +83,9 @@ parser.add_argument("--reference-noise", type=float, default=1.0,
                     help="open_door, shelf_pick: the error of the measured start position (data.REFERENCE_NOISE) times this")
 parser.add_argument("--start", choices=("drive", "door", "pick"), default="drive",
                     help="cabinet_full: away from the cabinet, or at the stop with the door closed / open")
+parser.add_argument("--closed-reading", type=float, default=None,
+                    help="[rad] the policy is told this whenever the gripper is closed (> 0.7), as on the robot: the real reading "
+                         "does not tell an empty closed gripper (sim 0.748) from one that pushes the door (0.80)")
 parser.add_argument("--frame-gap", type=int, default=1,
                     help="steps between the two frames the policy sees (the robot's server skips frames when it is behind)")
 parser.add_argument("--sight-delay", type=int, default=0,
@@ -237,7 +240,10 @@ class Evaluator:
             image = pdata.image_tensor(pdata.center_crop(out["rgb"][..., :3], self.crop, h_axis=-3), depth)
         p = {k: v.cpu().numpy() for k, v in obs["policy"].items()}
         zeros = np.zeros((self.n, 3), np.float32)  # pick_lift: the base stands still, no base observations
-        low = pdata.lowdim_obs(p["arm_joint_pos"], p["gripper_pos"], p.get("base_pose", zeros),
+        grip_pos = p["gripper_pos"]
+        if args.closed_reading is not None:
+            grip_pos = np.where(np.asarray(grip_pos) > 0.7, args.closed_reading, grip_pos)
+        low = pdata.lowdim_obs(p["arm_joint_pos"], grip_pos, p.get("base_pose", zeros),
                                p.get("base_odom_vel", zeros))
         low = torch.as_tensor(low, device=self.dev)
         if self.joints_only:
@@ -587,7 +593,7 @@ def main() -> int:
             f"{'_cap' if args.base_cap else f'_lead{args.lead:g}' if args.base_stop is not None else ''}"
             f"{f'_delay{args.base_delay:g}' if args.base_delay else ''}"
             f"{f'_gap{args.frame_gap}' if args.frame_gap != 1 else ''}{f'_sight{args.sight_delay}' if args.sight_delay else ''}"
-            f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}"
+            f"{f'_blank{args.blank}' if args.blank else ''}{f'_from_{args.start}' if args.start != 'drive' else ''}{f'_closed{args.closed_reading}' if args.closed_reading is not None else ''}"
             f"{f'_ref{args.reference_noise:g}' if args.reference_noise != 1 else ''}"
             f"{'_realholes' if args.real_holes else ''}{'_filled' if args.fill_holes else ''}"
             f"{f'_flow{args.flow_steps}' if args.flow_steps else ''}"

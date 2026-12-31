@@ -271,6 +271,8 @@ class TestTwoCameras(unittest.TestCase):
         tower[60:80, 100:110], tower[40:70, 130] = MASK_CUBE, MASK_TARGET
 
         class Masker:
+            target = type("Tracker", (), {"searching": False, "reset": lambda self: None})()
+            cube = target
             trackers = {}
 
             def reset(self):
@@ -292,13 +294,16 @@ class TestTwoCameras(unittest.TestCase):
             def finish(self, tracked):
                 return tower, np.full(tower.shape, 1500, np.uint16), {"ok": False}
 
-        s = serve.ApproachSession(policy, Masker(), "cpu", decode=lambda x: np.zeros((4, 4, 3), np.uint8), tower=Tower())
+        s = serve.ApproachSession(policy, Masker(), "cpu", decode=lambda x: np.full((480, 640, 3), (230, 190, 30), np.uint8), tower=Tower())
         s.add_frame(dict(index=0, depth_mm=np.full((H, W), 600, np.uint16), arm_q=np.zeros(6), gripper_reading=0.0,
                          odom=np.zeros(3), jpeg=0, tower_jpeg=0, cam_T=np.eye(4)))
         s.mask_newest()
         (w, t), _, _ = s.observation()
         self.assertEqual((w.shape[1:], t.shape[1:]), ((2, 3, 88, 116), (2, 3, 132, 236)))
         self.assertEqual([int(x) for x in w[0, 1, :2].sum((1, 2))], [100, 120])
+        s.masked[-1].gripper_reading = 0.712  # the real gripper closed, nothing in it
+        self.assertAlmostEqual(float(s.observation()[1][0, -1, 6]), 0.748, places=5)
+        s.masked[-1].gripper_reading = 0.0
         self.assertEqual([int(x) for x in t[0, 1, :2].sum((1, 2))], [200, 30])
         self.assertAlmostEqual(float(t[0, 1, 2].max()), 0.5, places=5)
         self.assertEqual(pdata.IMAGE_MODES["masks_cabinet"], w.shape[2])
@@ -350,6 +355,26 @@ class TestHandleOnTheRobot(unittest.TestCase):
         x = serve.handle_seen_at(labels, depth, q)
         self.assertGreater(x[1], serve.BODY[1])
         self.assertFalse(serve.on_the_robot(labels, depth, q))
+
+
+class TestColours(unittest.TestCase):
+    def test_the_box_is_yellow(self):
+        labels = np.zeros((96, 128), np.uint8)
+        labels[40:60, 40:70] = serve.MASK_CUBE
+        for rgb, yes in (((230, 190, 30), True), ((90, 70, 20), True), ((235, 230, 225), False), ((25, 28, 24), False),
+                         ((205, 195, 180), False)):  # lit, in the shelf, the robot, the gripper, the cabinet
+            self.assertEqual(serve.is_yellow(labels, np.full((480, 640, 3), rgb, np.uint8)), yes, rgb)
+        self.assertTrue(serve.is_yellow(np.zeros_like(labels), np.zeros((480, 640, 3), np.uint8)))
+
+    def test_the_handle_hint(self):
+        q = np.array([-3.0852, -2.3032, -1.8824, -2.4124, -1.2444, -3.1339])  # where the first real run stopped
+        rgb = np.full((480, 640, 3), (205, 195, 180), np.uint8)
+        depth = np.full((96, 128), 230, np.uint16)
+        self.assertIsNone(serve.red_handle_box(rgb, depth, q))
+        rgb[0:200, 480:520] = (150, 30, 40)
+        self.assertEqual(serve.red_handle_box(rgb, depth, q), [480.0, 0.0, 520.0, 200.0])
+        rest = TestHandleOnTheRobot.REST
+        self.assertIsNone(serve.red_handle_box(rgb, np.full((96, 128), 570, np.uint16), rest))  # red on the robot
 
 
 if __name__ == "__main__":

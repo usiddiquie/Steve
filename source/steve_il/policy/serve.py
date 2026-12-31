@@ -124,6 +124,53 @@ def on_the_robot(labels: np.ndarray, depth_mm: np.ndarray, arm_q: np.ndarray) ->
     return x is not None and bool((np.abs(x[:2]) < BODY).all())
 
 
+# [rad] the simulated finger_joint of a closed, empty gripper. In the door tasks' demonstrations it is above 0.77 in 98 % of the
+# steps in which the door moves (the handle presses on the fingers) and hardly ever before; the real reading is the same with and
+# without a push and maps to 0.80. Told 0.80 while closed the policy approached as if it were pushing: 11 of 50 in simulation and the
+# first real run (2026-12-31); told 0.748, the push included, 49 of 50.
+CLOSED_EMPTY = grip.CLOSED_JOINTS["finger_joint"]
+HANDLE_ZONE = np.array([0.55, 0.60]), np.array([1.10, 1.00])  # [m] y and z in base_link where the red handle can be
+RED_MIN = 40  # [px] of the wrist image
+
+
+def red_handle_box(rgb: np.ndarray, depth_mm: np.ndarray, arm_q: np.ndarray) -> list[float] | None:
+    """The box (x0, y0, x1, y1) around the largest red spot in the wrist image if it lies where the cabinet's handle can be:
+    a hint for the tracker. In the first real run the detector found the handle only once most of it was in view, five
+    decisions later than the simulated masks have it."""
+    import cv2
+
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    red = (((hsv[..., 0] < 8) | (hsv[..., 0] > 168)) & (hsv[..., 1] > 100) & (hsv[..., 2] > 50)).astype(np.uint8)
+    n, spots, stats, _ = cv2.connectedComponentsWithStats(red)
+    if n < 2:
+        return None
+    k = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+    if stats[k, cv2.CC_STAT_AREA] < RED_MIN:
+        return None
+    small = cv2.resize((spots == k).astype(np.float32), depth_mm.shape[::-1], interpolation=cv2.INTER_AREA) > 0.2
+    at = handle_seen_at(small * np.uint8(MASK_TARGET), depth_mm, arm_q)
+    if at is None or (at[1:] < HANDLE_ZONE[0]).any() or (at[1:] > HANDLE_ZONE[1]).any():
+        return None
+    x, y, w, h = stats[k, :4]
+    return [float(x), float(y), float(x + w), float(y + h)]
+
+
+YELLOW_LO, YELLOW_HI, YELLOW_MIN = (10, 70, 25), (42, 255, 255), 0.15  # OpenCV's HSV; this much of the mask at least
+
+
+def is_yellow(labels: np.ndarray, rgb: np.ndarray) -> bool:
+    """Whether what is labelled as the yellow box has its colour. In the first real run (2026-12-31) the detector took the
+    robot's white side and the black gripper for the box: 0 % yellow, the box in four real pictures 35 to 84 %."""
+    import cv2
+
+    box = labels == MASK_CUBE
+    if not box.any():
+        return True
+    small = cv2.resize(rgb, labels.shape[::-1], interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)[box]
+    return float(((hsv >= YELLOW_LO) & (hsv <= YELLOW_HI)).all(1).mean()) >= YELLOW_MIN
+
+
 @dataclass
 class Frame:
     index: int
@@ -188,8 +235,12 @@ class ApproachSession:
         self.waiting = []
         t0 = time.perf_counter()
         turns = self.turns({"wrist": self.masker, "tower": self.tower.masker}) if self.cabinet else {}
-        _, f.labels, f.states = (self.masker.step(self.decode(f.jpeg), search=turns["wrist"]) if turns
-                                 else self.masker.step(self.decode(f.jpeg)))
+        rgb = self.decode(f.jpeg)
+        hint = red_handle_box(rgb, f.depth_mm, f.arm_q) if self.cabinet and self.masker.target.searching else None
+        if hint is not None:
+            _, f.labels, f.states = self.masker.step(rgb, hints={"target": hint}, search=turns["wrist"] | {"target"})
+        else:
+            _, f.labels, f.states = self.masker.step(rgb, search=turns["wrist"]) if turns else self.masker.step(rgb)
         if self.two:
             cube = None  # for the tower camera's tracker, should its detector not find it (white side, white desk)
             if not self.cabinet and f.states["cube"] and f.gripper_reading < OPEN_MAX:
@@ -203,6 +254,10 @@ class ApproachSession:
             if not on_table:
                 self.masker.table.reset()  # search again
                 f.states = {**f.states, "table": 0}
+            if self.cabinet and not is_yellow(f.labels, rgb):
+                f.labels = np.where(f.labels == MASK_CUBE, 0, f.labels)
+                self.masker.cube.reset()  # search again
+                f.states = {**f.states, "cube": 0}
             if self.cabinet and on_the_robot(f.labels, f.depth_mm, f.arm_q):
                 f.labels = np.where(f.labels == MASK_TARGET, 0, f.labels)
                 self.masker.target.reset()  # search again
@@ -237,6 +292,8 @@ class ApproachSession:
             images = (images, pdata.tower_image_tensor(mask, depth, cfg.image_mode, cfg.cabinet_depth)[None])
         arm_q = np.stack([f.arm_q for f in frames]).astype(np.float32)
         finger = np.array([[grip.sim_angle_from_real(f.gripper_reading)] for f in frames], np.float32)
+        if self.cabinet:
+            finger = np.minimum(finger, CLOSED_EMPTY)
         low = pdata.lowdim_obs(arm_q, finger, np.zeros((len(frames), 3), np.float32),
                                np.stack([f.odom for f in frames]).astype(np.float32))
         if cfg.joints_only:
