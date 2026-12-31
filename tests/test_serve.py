@@ -328,5 +328,29 @@ class TestTwoCameras(unittest.TestCase):
         with self.assertRaises(ValueError):
             serve.ApproachSession(policy, FakeMasker(), "cpu")
 
+class TestHandleOnTheRobot(unittest.TestCase):
+    """The arm at rest; a red battery terminal in the robot's side, as the detector had it on 2026-12-31."""
+
+    REST = np.array([-3.1402, -1.5698, -1.5703, -4.7300, -1.5667, -3.0655])
+
+    def frame(self, depth_mm):
+        labels, depth = np.zeros((96, 128), np.uint8), np.full((96, 128), 900, np.uint16)
+        labels[25:28, 21:26], depth[25:28, 21:26] = serve.MASK_TARGET, depth_mm
+        return labels, depth
+
+    def test_the_battery_terminal_is_on_the_robot(self):
+        labels, depth = self.frame(570)
+        self.assertTrue(serve.on_the_robot(labels, depth, self.REST))
+        self.assertFalse(serve.on_the_robot(np.zeros_like(labels), depth, self.REST))
+        self.assertFalse(serve.on_the_robot(labels, np.zeros_like(depth), self.REST))  # no depth: not known
+
+    def test_the_cabinet_handle_is_not(self):
+        q = np.array([-2.7, -2.1, -1.9, -2.4, -1.2, -3.13])  # the hand in front of the door
+        labels, depth = self.frame(300)
+        x = serve.handle_seen_at(labels, depth, q)
+        self.assertGreater(x[1], serve.BODY[1])
+        self.assertFalse(serve.on_the_robot(labels, depth, q))
+
+
 if __name__ == "__main__":
     unittest.main()

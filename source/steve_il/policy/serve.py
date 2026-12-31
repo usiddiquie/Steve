@@ -32,6 +32,7 @@ import torch
 from steve_il.collect.dataset import MASK_CUBE, MASK_TABLE, MASK_TARGET
 from steve_il.envs import approach_pick_scene as aps
 from steve_il.perception.scene_masks import SearchTurns
+from steve_il.planning import arm_ik
 from steve_il.robots import base_limits as lim
 from steve_il.robots import gripper as grip
 from steve_il.robots import wrist_camera as wcam
@@ -99,6 +100,28 @@ def decode_jpeg(data: np.ndarray) -> np.ndarray:
     if bgr is None:
         raise ValueError("not a JPEG image")
     return bgr[..., ::-1].copy()
+
+
+BODY = np.array([0.45, 0.45])  # [m] base_link, |x| and |y|: the robot itself (its left edge at y 0.29); the handle is at y > 0.65
+
+
+def handle_seen_at(labels: np.ndarray, depth_mm: np.ndarray, arm_q: np.ndarray, cam=wcam.D435I) -> np.ndarray | None:
+    """Where in base_link [m] the wrist camera has the red handle (its labels' median point), or None."""
+    v, u = np.nonzero((labels == MASK_TARGET) & (depth_mm > 0))
+    if len(v) < 3:
+        return None
+    d = depth_mm[v, u] / 1000.0
+    p = np.median(np.stack([(u - cam.cx) / cam.fx * d, (v - cam.cy) / cam.fy * d, d], 1), 0)
+    T = arm_ik.fk(np.asarray(arm_q, np.float64)) @ np.linalg.inv(arm_ik._TOOL)  # tool0 in base_link
+    x = T[:3, 3] + T[:3, :3] @ (cam.mount_rotation() @ p + np.asarray(cam.mount_pos))
+    return x
+
+
+def on_the_robot(labels: np.ndarray, depth_mm: np.ndarray, arm_q: np.ndarray) -> bool:
+    """True if what the wrist camera has as the red handle lies on the robot. On 2026-12-31, the arm at rest, the detector
+    took a red battery terminal in the robot's open side for it."""
+    x = handle_seen_at(labels, depth_mm, arm_q)
+    return x is not None and bool((np.abs(x[:2]) < BODY).all())
 
 
 @dataclass
@@ -180,6 +203,10 @@ class ApproachSession:
             if not on_table:
                 self.masker.table.reset()  # search again
                 f.states = {**f.states, "table": 0}
+            if self.cabinet and on_the_robot(f.labels, f.depth_mm, f.arm_q):
+                f.labels = np.where(f.labels == MASK_TARGET, 0, f.labels)
+                self.masker.target.reset()  # search again
+                f.states = {**f.states, "target": 0}
         self.mask_ms = (time.perf_counter() - t0) * 1000
         f.jpeg = None
         self.masked = (self.masked + [f])[-self.policy.cfg.obs_horizon:]
