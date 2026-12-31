@@ -32,7 +32,9 @@ BOX = TrackerConfig(prompt="a small yellow box.", box_threshold=0.42, max_area_f
 HANDLE = TrackerConfig(prompt="a red handle.", box_threshold=0.40, max_area_frac=0.15, min_area=30)
 # the whole cabinet, tower camera only: 0.69-0.79 on six pictures of 2026-12-27 (door open, no arm in view); the mask has the
 # doors, the frame, the inside and mostly the blocks, not the wall behind
-CABINET = TrackerConfig(prompt="a cabinet with sliding doors.", box_threshold=0.5, max_area_frac=1.01, min_area=8000)
+# 2026-12-31, standing at it (the view cuts it off on the left): 0.41-0.72 in 32 pictures of five runs, always the right box; at 0.5 two
+# runs began without it. Without a cabinet in view up to 0.5: the robot has to stand at one
+CABINET = TrackerConfig(prompt="a cabinet with sliding doors.", box_threshold=0.35, max_area_frac=1.01, min_area=8000)
 SAME_OBJECT = 0.5  # the red cube's mask overlapping the green one's by more than this fraction of it: the same cube
 
 
