@@ -63,6 +63,8 @@ parser.add_argument("--reference", action="store_true",
 parser.add_argument("--cabinet-depth", action="store_true",
                     help="open_door, shelf_pick: the tower camera's depth of the whole cabinet (render_dataset.py --cabinet-mask)")
 parser.add_argument("--joints-only", action="store_true", help="the state is the arm joints and the gripper, nothing of the base")
+parser.add_argument("--view-warp", type=float, default=1.0,
+                    help="--cabinet-depth: how much of the wrist picture's random distortion (policy.data.view_warp); 0: none")
 parser.add_argument("--device", default="cuda")
 parser.add_argument("--data-device", default=None,
                     help="where the dataset lives (default: --device if it fits, ~24 MB per episode, else cpu)")
@@ -154,7 +156,7 @@ def main() -> int:
     t0 = time.perf_counter()
     train = pdata.ChunkDataset(train_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode,
                                reference=task if cfg.reference else None, cabinet_depth=cfg.cabinet_depth,
-                               joints_only=cfg.joints_only, tower_cam=tcam.cabinet_camera(task))
+                               joints_only=cfg.joints_only, tower_cam=tcam.cabinet_camera(task), view_warp=args.view_warp)
     val = pdata.ChunkDataset(val_paths, data_dev, cfg.obs_horizon, cfg.horizon, cfg.min_depth_mm, cfg.image_mode,
                                reference=task if cfg.reference else None, cabinet_depth=cfg.cabinet_depth,
                                joints_only=cfg.joints_only, tower_cam=tcam.cabinet_camera(task))

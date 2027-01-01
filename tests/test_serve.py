@@ -589,6 +589,12 @@ class TestViewWarp(unittest.TestCase):
         rows = (m[2] == 2).any(1).nonzero()
         self.assertGreater(((m[2] == 2) != (mask[2] == 2)).sum(), 100)
         self.assertLess(abs(int(rows.min()) - 20), 14)
+        m, d = pdata.view_warp(mask, depth, half, 0.0)  # none
+        torch.testing.assert_close(m, mask)
+        torch.testing.assert_close(d, depth)
+        few = ((pdata.view_warp(mask, depth, half, 0.2)[0][2] == 2) != (mask[2] == 2)).sum()
+        self.assertGreater(few, 0)
+        self.assertLess(few, ((pdata.view_warp(mask, depth, half)[0][2] == 2) != (mask[2] == 2)).sum() / 2)
 
 
 class TestColours(unittest.TestCase):

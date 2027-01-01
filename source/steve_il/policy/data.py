@@ -251,12 +251,14 @@ def near_box_noise(mask: torch.Tensor, depth_mm: torch.Tensor, draws: torch.Tens
 WARP_P, WARP_SCALE, WARP_ROT, WARP_SHEAR, WARP_SHIFT = 0.8, 0.07, 0.05, 0.08, 3.0  # -, -, [rad], -, [px], each +-
 
 
-def view_warp(mask: torch.Tensor, depth_mm: torch.Tensor, draws: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def view_warp(mask: torch.Tensor, depth_mm: torch.Tensor, draws: torch.Tensor, amount: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
     """The wrist camera's labels and depth [N, H, W] slightly scaled, turned, sheared and shifted (nearest pixel; ``draws`` [N, 7]
     uniform): a camera or a hand a few millimetres and a degree from the demonstrations'. The shelf_pick policy closed the
-    gripper by the box's upper right edge to within 5 px (robot, 2026-12-31: that much higher, and it never closed)."""
+    gripper by the box's upper right edge to within 5 px (robot, 2026-12-31: that much higher, and it never closed).
+    ``amount`` scales all of it: at 1 cabinet_full_v3 no longer lined the hand up with the box (1.2 cm and 4 degrees off,
+    cabinet_full_v2 without it 0.4 cm and 1 degree; 2027-01-01)."""
     H, W = mask.shape[-2:]
-    on = (draws[:, 0] < WARP_P).float()
+    on = (draws[:, 0] < WARP_P).float() * amount
     f, r, sx, sy, dy, dx = ((2 * draws[:, 1 + i] - 1) * on * m for i, m in
                             enumerate((WARP_SCALE, WARP_ROT, WARP_SHEAR, WARP_SHEAR, WARP_SHIFT, WARP_SHIFT)))
     c, s, f = torch.cos(r), torch.sin(r), 1 + f
@@ -478,12 +480,12 @@ class ChunkDataset:
     def __init__(self, paths: list[Path], device: str | torch.device = "cpu", obs_horizon: int = OBS_HORIZON,
                  horizon: int = HORIZON, min_depth_mm: int = 0, image_mode: str = "rgbd",
                  reference: str | None = None, cabinet_depth=False, joints_only: bool = False,
-                 tower_cam=tcam.ZED_CABINET):
+                 tower_cam=tcam.ZED_CABINET, view_warp: float = 1.0):
         """``min_depth_mm``: nearer depth becomes "no hit" (0), as the real camera gives none there (the D435i:
         155 mm; the renderer sees everything, the fingers included). ``image_mode``: ``rgbd`` keeps the RGB, ``masks``
         the scene masks instead (``render/wrist_mask``). ``reference``: the task whose ``episode_reference`` is added to
         the low-dimensional state. ``cabinet_depth``, ``joints_only``: see ``PolicyConfig``;
-        ``tower_cam``: ``tower_camera.cabinet_camera`` of the task."""
+        ``tower_cam``: ``tower_camera.cabinet_camera`` of the task; ``view_warp``: the function's ``amount``."""
         if image_mode not in IMAGE_MODES:
             raise ValueError(f"image_mode {image_mode!r}: one of {list(IMAGE_MODES)}")
         self.image_mode = image_mode
@@ -499,7 +501,7 @@ class ChunkDataset:
         if self.packed is None:
             self.rgb = torch.empty((n, H, W, 3) if not masks else (n, H, W), dtype=torch.uint8, device=dev)  # or the masks
             self.depth = torch.empty((n, H, W), dtype=torch.int16, device=dev)
-        self.reference, self.cabinet_depth, self.tower_cam = reference, cabinet_depth, tower_cam
+        self.reference, self.cabinet_depth, self.tower_cam, self.view_warp = reference, cabinet_depth, tower_cam, view_warp
         self.lowdim = torch.empty((n, lowdim_dim(reference, joints_only)), device=dev)
         self.arm_q = torch.empty((n, 6), device=dev)
         self.action = torch.empty((n, ACTION_DIM), device=dev)
@@ -633,7 +635,7 @@ class ChunkDataset:
                 mask = cabinet_mask_noise(mask, depth, draws.repeat_interleave(To, 0), self.tower_cam)
             if jitter and self.cabinet_depth and frames is self.packed[0]:
                 draws = torch.rand(B, 7, device=self.device, generator=generator).to(out)
-                mask, depth = view_warp(mask, depth, draws.repeat_interleave(To, 0))
+                mask, depth = view_warp(mask, depth, draws.repeat_interleave(To, 0), self.view_warp)
             H, W = mask.shape[1:]
             ch, cw = crop_hw(crop)
             if random_crop:
