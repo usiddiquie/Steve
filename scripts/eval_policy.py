@@ -89,7 +89,8 @@ parser.add_argument("--reference-noise", type=float, default=1.0,
 parser.add_argument("--start", choices=("drive", "door", "pick"), default="drive",
                     help="cabinet_full: away from the cabinet, or at the stop with the door closed / open")
 parser.add_argument("--hold-back", type=float, default=0.0,
-                    help="[m] every arm target this far back along the hand's axis (serve_policy.py's option); negative: deeper")
+                    help="[m] every arm target this far back along the hand's axis (serve_policy.py's option); negative: deeper; "
+                         "cabinet_full: once the arm has left its rest")
 parser.add_argument("--door-gap", type=float, default=0.0,
                     help="[m] the fingertips no closer to the door's face (serve_policy.py's option), after --hold-back")
 parser.add_argument("--closed-reading", type=float, default=None,
@@ -402,7 +403,11 @@ class Evaluator:
                                           noise_scale=args.noise_scale)
                 chunk = pdata.absolute(chunk.float().cpu().numpy(), np.repeat(arm_q[need], S, axis=0))
                 if args.hold_back:
-                    for c in chunk:  # a chunk the arm cannot follow so (far from the cabinet) stays as it is
+                    for c, i in zip(chunk, np.repeat(need, S)):  # a chunk the arm cannot follow so (far from the cabinet) stays as it is
+                        # cabinet_full: only once the arm works. Else it creeps out of its rest while the base still drives, and the
+                        # door's face (CabinetBounds) is an old one; on the robot the base is locked from there on (2027-01-01)
+                        if FULL and np.abs(arm_q[i] - CABINET_REST).max() < rollout.CabinetBounds.AT_REST:
+                            continue
                         try:
                             c[:, pdata.ARM] = arm_ik.along_tool(c[:, pdata.ARM], -args.hold_back)
                         except ValueError:
