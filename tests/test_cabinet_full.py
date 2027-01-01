@@ -145,6 +145,19 @@ class TestInput(unittest.TestCase):
                     self.assertTrue(10 <= u < 246 and 2 <= v < 142, (seed, p, u, v))
                     self.assertTrue(pdata.FULL_DEPTH[0] < z < pdata.FULL_DEPTH[1], z)
 
+    def test_the_wrist_camera_sees_the_whole_box_before_the_way_to_it(self):
+        from steve_il.robots import wrist_camera as wcam
+
+        look = ce.look_move().goal
+        for seed in range(60):
+            b = cs.sample_cabinet_full(np.random.default_rng(seed), stage="door").box_pose()
+            yaw = 2 * np.arctan2(b[6], b[3])
+            turn = np.array([[np.cos(yaw), -np.sin(yaw), 0], [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
+            for k in np.ndindex(2, 2, 2):
+                corner = b[:3] + turn @ ((np.array(k) - 0.5) * cs.BOX_SIZE)
+                u, v, _ = wcam.D435I.project((corner - look[:3, 3]) @ look[:3, :3] + [0, 0, 0.148324])
+                self.assertTrue(6 + 8 < u < 122 - 8 and 4 + 8 < v < 92 - 8, (seed, k, u, v))  # 8 px inside the policy's crop
+
     def test_depth_range(self):
         mask = torch.full((1, 4, 4), ds.MASK_TABLE, dtype=torch.uint8)
         im = pdata.tower_image_tensor(mask, torch.full((1, 4, 4), 1500, dtype=torch.int32), "masks_cabinet", pdata.FULL_DEPTH)

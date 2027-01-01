@@ -180,9 +180,20 @@ def place_moves(box_pose) -> list[Move]:
             Move(pose((x, CARRY_Y - 0.02, z)), wbc.RETREAT, 0.10, hold=1.5)]
 
 
+# After the door the hand turns to the opening, so that the wrist camera has the whole box in its picture, wherever it stands (16 px and
+# more from the edge), before the way to it begins. cabinet_full_v2 pushed the door with the hand turned 20 degrees and saw the box all
+# along; in v3 and v4 (5 degrees) the picture's edge cut it until 1 s before the hand had to be in line with it, and their policies
+# followed only half of the box's turn (2027-01-01)
+LOOK_BY, LOOK_YAW, LOOK_TIME = (0.15, -0.04, -0.05), -float(np.radians(30.0)), 0.4  # [m] from ``open_door_moves``' end, [rad], [s]
+
+
+def look_move() -> Move:
+    return Move(pose(open_door_moves(0.0)[-1].goal[:3, 3] + LOOK_BY, LOOK_YAW), wbc.RETREAT, hold=LOOK_TIME)
+
+
 def cabinet_full_moves(door: float, box_pose, close_time: float, tcp: np.ndarray | None = None, picking: bool = False) -> list[Move]:
-    """Open the door, take the box, put it on top. ``picking``: the door is open and the hand (``tcp``) on its way to the box."""
-    moves = [] if picking else open_door_moves(door, tcp)
+    """Open the door, look at the box, take it, put it on top. ``picking``: the door is open and the hand (``tcp``) on its way to the box."""
+    moves = [] if picking else [*open_door_moves(door, tcp), look_move()]
     return [*moves, *shelf_pick_moves(box_pose, close_time, tcp if picking else None, CARRY_Y), *place_moves(box_pose)]
 
 
